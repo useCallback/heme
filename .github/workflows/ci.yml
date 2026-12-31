@@ -24,7 +24,7 @@ jobs:
           echo "6722f48ec0407017595c0539682077132385607710f1657e3766884a6483365b  ${file}" | sha256sum -c
           mkdir -p "$RUNNER_TEMP/blood"
           tar -xzf "$file" -C "$RUNNER_TEMP/blood"
-          blood="$(find "$RUNNER_TEMP/blood" -type f -name blood -path '*bin*' | head -1)"
+          blood="$(find "$RUNNER_TEMP/blood" -type f -name blood | head -1)"
           dirname "$blood" >> "$GITHUB_PATH"
           rm "$file"
       - run: blood --version

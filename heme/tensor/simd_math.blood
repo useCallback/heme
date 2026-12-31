@@ -87,7 +87,7 @@ pub fn softmax_row(x: [f32], mut out: [f32], at: u64, width: u64) {
         total += e
         i += 1
     }
-    for lane in 0..8u64 { total += std.simd.f32x8.lane(acc, lane) }
+    total += sum8(acc)
     let inverse = 1.0 / total
     let scale = std.simd.f32x8.splat(inverse)
     let j: u64 = 0

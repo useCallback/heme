@@ -29,16 +29,12 @@ pub fn AdamW.step(mut o: AdamW, mut params: Params, grads: [Tensor]) {
     let correct1 = (1.0 - std.f64.pow(o.beta1.to_f64(), t)).to_f32()
     let correct2 = (1.0 - std.f64.pow(o.beta2.to_f64(), t)).to_f32()
     let decay = 1.0 - o.lr * o.weight_decay
+    let step = AdamStep { beta1: o.beta1, beta2: o.beta2, eps: o.eps, decay, step: o.lr / correct1, correct2 }
     for i in 0..params.tensors.len() {
-        for k in 0..params.tensors[i].data.len() {
-            let grad = grads[i].data[k]
-            let m = o.beta1 * o.m[i].data[k] + (1.0 - o.beta1) * grad
-            let v = o.beta2 * o.v[i].data[k] + (1.0 - o.beta2) * grad * grad
-            o.m[i].data[k] = m
-            o.v[i].data[k] = v
-            let update = (m / correct1) / ((v / correct2).sqrt() + o.eps)
-            params.tensors[i].data[k] = params.tensors[i].data[k] * decay - o.lr * update
-        }
+        let n = params.tensors[i].data.len()
+        assert grads[i].data.len() == n
+        adam_slices(step, grads[i].data.view_of(), mut o.m[i].data.items.slice_mut(0, n),
+            mut o.v[i].data.items.slice_mut(0, n), mut params.tensors[i].data.items.slice_mut(0, n))
     }
 }
 

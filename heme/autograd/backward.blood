@@ -13,6 +13,27 @@ fn accumulate(needs_grad: [bool], mut grads: [Option<Tensor>], id: u64, move del
     }
 }
 
+/// Adds the gradient of `narrow(node, axis, start, ..)` straight into that slice
+/// of the node's gradient, without building a full-sized tensor for each slice.
+fn accumulate_slice(needs_grad: [bool], values: [Tensor], mut grads: [Option<Tensor>], id: u64, axis: u64,
+    start: u64, grad: Tensor) {
+    if !needs_grad[id] { return }
+    let full = match std.mem.replace(mut grads[id], Option.None) {
+        .Some(total) => total
+        .None => Tensor.zeros(values[id].shape)
+    }
+    let (outer, size, inner) = split_at(values[id].shape, axis)
+    let taken = grad.shape[axis]
+    {
+        let target: [f32] = full.data.items.slice_mut(0, full.data.len())
+        let source: [f32] = grad.data.view_of()
+        for o in 0..outer {
+            add_into(mut target, (o * size + start) * inner, source, o * taken * inner, taken * inner)
+        }
+    }
+    grads[id] = Option.Some(move full)
+}
+
 /// d(out)/d(x) of an elementwise op, given its input and output.
 fn unary_slope(op: Unary, x: f32, y: f32) -> f32 {
     match op {
@@ -93,8 +114,12 @@ fn propagate(values: [Tensor], op: Op, i: u64, grad: Tensor, needs_grad: [bool],
         }
         .Map(kind, a) => {
             let d = grad.dup()
-            for k in 0..d.data.len() {
-                d.data[k] *= unary_slope(kind, values[a].data[k], values[i].data[k])
+            if kind == .Silu {
+                silu_slope_in_place(values[a].data.view_of(), mut d.data.items.slice_mut(0, d.data.len()))
+            } else {
+                for k in 0..d.data.len() {
+                    d.data[k] *= unary_slope(kind, values[a].data[k], values[i].data[k])
+                }
             }
             accumulate(needs_grad, mut grads, a, d)
         }
@@ -130,17 +155,7 @@ fn propagate(values: [Tensor], op: Op, i: u64, grad: Tensor, needs_grad: [bool],
             accumulate(needs_grad, mut grads, a, grad.permute(inverse))
         }
         .Reshape(a) => accumulate(needs_grad, mut grads, a, grad.reshape(values[a].shape))
-        .Narrow(axis, start, a) => {
-            let full = Tensor.zeros(values[a].shape)
-            let (outer, size, inner) = split_at(values[a].shape, axis)
-            let taken = grad.shape[axis]
-            for o in 0..outer {
-                for k in 0..(taken * inner) {
-                    full.data[(o * size + start) * inner + k] = grad.data[o * taken * inner + k]
-                }
-            }
-            accumulate(needs_grad, mut grads, a, full)
-        }
+        .Narrow(axis, start, a) => accumulate_slice(needs_grad, values, mut grads, a, axis, start, grad),
         .Concat(ids, axis) => {
             let at: u64 = 0
             for id in ids {
@@ -211,19 +226,17 @@ fn propagate(values: [Tensor], op: Op, i: u64, grad: Tensor, needs_grad: [bool],
             let width = values[weight].len()
             let dx = Tensor.zeros(values[x].shape)
             let dw = Tensor.zeros(values[weight].shape)
-            for row in 0..(dx.len() / width) {
-                let at = row * width
-                let scale = inverse_rms(values[x].data, at, width, eps)
-                let dot: f32 = 0.0
-                for j in 0..width {
-                    let unit = values[x].data[at + j] * scale
-                    dw.data[j] += grad.data[at + j] * unit
-                    dot += grad.data[at + j] * values[weight].data[j] * unit
-                }
-                for j in 0..width {
-                    let unit = values[x].data[at + j] * scale
-                    let upstream = grad.data[at + j] * values[weight].data[j]
-                    dx.data[at + j] = scale * (upstream - unit * dot / width.to_f32())
+            {
+                let data: [f32] = values[x].data.view_of()
+                let scales: [f32] = values[weight].data.view_of()
+                let upstream: [f32] = grad.data.view_of()
+                let rows = dx.len() / width
+                let to_x: [f32] = dx.data.items.slice_mut(0, dx.data.len())
+                let to_weight: [f32] = dw.data.items.slice_mut(0, width)
+                for row in 0..rows {
+                    let at = row * width
+                    rms_norm_row_grad(data, upstream, at, inverse_rms(data, at, width, eps), scales, mut to_x,
+                        mut to_weight)
                 }
             }
             accumulate(needs_grad, mut grads, x, dx)
@@ -234,26 +247,18 @@ fn propagate(values: [Tensor], op: Op, i: u64, grad: Tensor, needs_grad: [bool],
             let dx = Tensor.zeros(values[x].shape)
             let dw = Tensor.zeros(values[weight].shape)
             let db = Tensor.zeros(values[bias].shape)
-            let unit: Vec<f32> = Vec.filled(width, 0.0)
-            let upstream: Vec<f32> = Vec.filled(width, 0.0)
-            for row in 0..(dx.len() / width) {
-                let at = row * width
-                let (mean, inv_std) = row_stats(values[x].data, at, width, eps)
-                let sum_g: f32 = 0.0
-                let sum_gu: f32 = 0.0
-                for j in 0..width {
-                    let u = (values[x].data[at + j] - mean) * inv_std
-                    let gj = grad.data[at + j]
-                    unit[j] = u
-                    upstream[j] = gj * values[weight].data[j]
-                    dw.data[j] += gj * u
-                    db.data[j] += gj
-                    sum_g += upstream[j]
-                    sum_gu += upstream[j] * u
-                }
-                let n = width.to_f32()
-                for j in 0..width {
-                    dx.data[at + j] = inv_std * (upstream[j] - sum_g / n - unit[j] * sum_gu / n)
+            {
+                let data: [f32] = values[x].data.view_of()
+                let scales: [f32] = values[weight].data.view_of()
+                let upstream: [f32] = grad.data.view_of()
+                let rows = dx.len() / width
+                let to_x: [f32] = dx.data.items.slice_mut(0, dx.data.len())
+                let to_weight: [f32] = dw.data.items.slice_mut(0, width)
+                let to_bias: [f32] = db.data.items.slice_mut(0, width)
+                for row in 0..rows {
+                    let at = row * width
+                    let (mean, inv_std) = row_stats(data, at, width, eps)
+                    layer_norm_row_grad(data, upstream, at, mean, inv_std, scales, mut to_x, mut to_weight, mut to_bias)
                 }
             }
             accumulate(needs_grad, mut grads, x, dx)

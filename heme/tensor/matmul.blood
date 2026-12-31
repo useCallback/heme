@@ -66,28 +66,35 @@ fn kernel(a: [f32], a_at: u64, b: [f32], b_at: u64, depth: u64, mut c: [f32], at
     let r41 = z
     let r50 = z
     let r51 = z
-    for p in 0..depth {
-        let b0 = std.simd.f32x8.load_slice(b, b_at + p * NR)
-        let b1 = std.simd.f32x8.load_slice(b, b_at + p * NR + 8)
-        let i = a_at + p * MR
-        let x0 = std.simd.f32x8.splat(a[i])
+    // One slice per operand and step: the fixed lengths let the compiler drop
+    // the checks on the eight accesses inside.
+    let a_next = a_at
+    let b_next = b_at
+    for _p in 0..depth {
+        let row = a[a_next..(a_next + MR)]
+        let strip = b[b_next..(b_next + NR)]
+        let b0 = std.simd.f32x8.load_slice(strip, 0)
+        let b1 = std.simd.f32x8.load_slice(strip, 8)
+        let x0 = std.simd.f32x8.splat(row[0])
         r00 = std.simd.f32x8.fma(x0, b0, r00)
         r01 = std.simd.f32x8.fma(x0, b1, r01)
-        let x1 = std.simd.f32x8.splat(a[i + 1])
+        let x1 = std.simd.f32x8.splat(row[1])
         r10 = std.simd.f32x8.fma(x1, b0, r10)
         r11 = std.simd.f32x8.fma(x1, b1, r11)
-        let x2 = std.simd.f32x8.splat(a[i + 2])
+        let x2 = std.simd.f32x8.splat(row[2])
         r20 = std.simd.f32x8.fma(x2, b0, r20)
         r21 = std.simd.f32x8.fma(x2, b1, r21)
-        let x3 = std.simd.f32x8.splat(a[i + 3])
+        let x3 = std.simd.f32x8.splat(row[3])
         r30 = std.simd.f32x8.fma(x3, b0, r30)
         r31 = std.simd.f32x8.fma(x3, b1, r31)
-        let x4 = std.simd.f32x8.splat(a[i + 4])
+        let x4 = std.simd.f32x8.splat(row[4])
         r40 = std.simd.f32x8.fma(x4, b0, r40)
         r41 = std.simd.f32x8.fma(x4, b1, r41)
-        let x5 = std.simd.f32x8.splat(a[i + 5])
+        let x5 = std.simd.f32x8.splat(row[5])
         r50 = std.simd.f32x8.fma(x5, b0, r50)
         r51 = std.simd.f32x8.fma(x5, b1, r51)
+        a_next += MR
+        b_next += NR
     }
     if rows == MR && cols == NR {
         add8(r00, mut c, at)
@@ -166,8 +173,8 @@ fn gemm(a: [f32], a_base: u64, b: [f32], b_base: u64, m: u64, k: u64, n: u64, mu
         if m * k * n < PARALLEL_MIN {
             block_rows(a, a_base + k0, k, packed_b, depth, n, 0, mut out)
         } else {
-            // About two tasks per thread, in whole strips of `MR` rows.
-            let share = m / (2 * std.tasks.Tasks.width())
+            // About four tasks per thread, in whole strips of `MR` rows.
+            let share = m / (4 * std.tasks.Tasks.width())
             let rows = if share < MR { MR } else { share / MR * MR }
             std.tasks.par_for_chunks_mut(mut out, rows * n, |index: u64, mut chunk: [f32]| -> () {
                 block_rows(a, a_base + k0, k, packed_b, depth, n, index * rows, mut chunk)

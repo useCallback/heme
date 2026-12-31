@@ -209,11 +209,15 @@ pub fn Graph.layer_norm(mut g: Graph, x: Var, weight: Var, bias: Var, eps: f32) 
     let width = shape[shape.len() - 1]
     assert g.values[weight.id].len() == width && g.values[bias.id].len() == width
     let out = Tensor.zeros(shape)
-    for row in 0..(out.len() / width) {
-        let (mean, inv_std) = row_stats(g.values[x.id].data, row * width, width, eps)
-        for j in 0..width {
-            let unit = (g.values[x.id].data[row * width + j] - mean) * inv_std
-            out.data[row * width + j] = unit * g.values[weight.id].data[j] + g.values[bias.id].data[j]
+    {
+        let data: [f32] = g.values[x.id].data.view_of()
+        let scales: [f32] = g.values[weight.id].data.view_of()
+        let shifts: [f32] = g.values[bias.id].data.view_of()
+        let rows = out.len() / width
+        let target: [f32] = out.data.items.slice_mut(0, out.data.len())
+        for row in 0..rows {
+            let (mean, inv_std) = row_stats(data, row * width, width, eps)
+            layer_norm_row(data, row * width, mean, inv_std, scales, shifts, mut target)
         }
     }
     let needs = g.needs_grad[x.id] || g.needs_grad[weight.id] || g.needs_grad[bias.id]
@@ -226,35 +230,17 @@ pub fn Graph.rms_norm(mut g: Graph, x: Var, weight: Var, eps: f32) -> Var {
     let width = shape[shape.len() - 1]
     assert g.values[weight.id].len() == width
     let out = Tensor.zeros(shape)
-    for row in 0..(out.len() / width) {
-        let scale = inverse_rms(g.values[x.id].data, row * width, width, eps)
-        for j in 0..width {
-            out.data[row * width + j] = g.values[x.id].data[row * width + j] * scale * g.values[weight.id].data[j]
+    {
+        let data: [f32] = g.values[x.id].data.view_of()
+        let scales: [f32] = g.values[weight.id].data.view_of()
+        let rows = out.len() / width
+        let target: [f32] = out.data.items.slice_mut(0, out.data.len())
+        for row in 0..rows {
+            rms_norm_row(data, row * width, inverse_rms(data, row * width, width, eps), scales, mut target)
         }
     }
     let needs = g.needs_grad[x.id] || g.needs_grad[weight.id]
     g.push(out, .RmsNorm(eps, x.id, weight.id), needs)
-}
-
-/// `1 / sqrt(mean(x^2) + eps)` of `data[at..at + width]`.
-pub fn inverse_rms(data: [f32], at: u64, width: u64, eps: f32) -> f32 {
-    let total: f32 = 0.0
-    for j in 0..width { total += data[at + j] * data[at + j] }
-    1.0 / (total / width.to_f32() + eps).sqrt()
-}
-
-/// Mean and `1 / sqrt(variance + eps)` of `data[at..at + width]`.
-pub fn row_stats(data: [f32], at: u64, width: u64, eps: f32) -> (f32, f32) {
-    let mean: f32 = 0.0
-    for j in 0..width { mean += data[at + j] }
-    mean /= width.to_f32()
-    let variance: f32 = 0.0
-    for j in 0..width {
-        let d = data[at + j] - mean
-        variance += d * d
-    }
-    variance /= width.to_f32()
-    (mean, 1.0 / (variance + eps).sqrt())
 }
 
 /// Causal mask over `[.., queries, keys]` scores, where the queries are the last

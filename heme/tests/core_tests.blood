@@ -189,3 +189,30 @@ test "malformed model files are errors, not crashes" {
         }
     }
 }
+
+test "vectorised kernels match their scalar definitions" {
+    let n: u64 = 19
+    let x: Vec<f32> = []
+    let y: Vec<f32> = []
+    for i in 0..n {
+        x.push(i.to_f32() * 0.7 - 6.0)
+        y.push(1.5 + i.to_f32() * 0.25)
+    }
+    let a = heme.Tensor.from_vec([n], x.clone())
+    let b = heme.Tensor.from_vec([n], y.clone())
+    let sum = a.add(b)
+    let quotient = a.div(b)
+    let silu = a.map(.Silu)
+    for i in 0..n {
+        assert sum.data[i] == x[i] + y[i]
+        assert quotient.data[i] == x[i] / y[i]
+        assert std.f32.abs(silu.data[i] - x[i] * heme.sigmoid_f32(x[i])) < 0.00001
+    }
+    let (mean, inv_std) = heme.row_stats(x.view_of(), 0, n, 0.0)
+    let total: f32 = 0.0
+    let squares: f32 = 0.0
+    for i in 0..n { total += x[i] }
+    for i in 0..n { squares += (x[i] - total / n.to_f32()) * (x[i] - total / n.to_f32()) }
+    assert std.f32.abs(mean - total / n.to_f32()) < 0.00001
+    assert std.f32.abs(inv_std - 1.0 / (squares / n.to_f32()).sqrt()) < 0.00001
+}

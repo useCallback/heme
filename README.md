@@ -98,14 +98,15 @@ How to run them: [docs/testing.md](docs/testing.md).
 
 ## Speed
 
-Heme is slower than PyTorch. On an AMD Ryzen 5 PRO 5650U, CPU only:
+Heme's large matrix multiplies are close to PyTorch's; a training step takes
+about twice as long. On an AMD Ryzen 5 PRO 5650U, Windows, CPU only, two runs:
 
 | Workload | Heme | PyTorch |
 |---|---|---|
-| matmul 256 | 35 GFLOP/s | 117 GFLOP/s |
-| matmul 1024 | 92 GFLOP/s | 141 GFLOP/s |
-| matmul 2048 | 118 GFLOP/s | 145 GFLOP/s |
-| training step, 3.3M parameters, batch 8x128 | 1009 ms | 381 ms |
+| matmul 256 | 39-45 GFLOP/s | 55-101 GFLOP/s |
+| matmul 1024 | 112-138 GFLOP/s | 135-151 GFLOP/s |
+| matmul 2048 | 128-137 GFLOP/s | 150-153 GFLOP/s |
+| training step, 3.3M parameters, batch 8x128 | 695-741 ms | 322-393 ms |
 
 [Why, and what would help](docs/roadmap.md#speed).
 

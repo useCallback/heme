@@ -5,18 +5,19 @@ NumPy or pandas.
 
 ## Speed
 
-Heme is about 2.7x slower than PyTorch per training step and 1.2x to 3x slower at
-matrix multiply on the measured machine. Known costs:
+A training step is about twice as slow as PyTorch on the measured machine
+(Windows), and small matrix multiplies are further behind. Known costs:
 
-- the matmul kernel is well short of MKL/oneDNN, most of all for small matrices;
+- every step allocates its tensors afresh, and on Windows a new buffer over about
+  1 MB costs several times a reused one in page faults;
 - gradients of matmul materialise transposed copies;
-- elementwise ops and normalisation are mostly single-threaded and scalar;
+- elementwise ops and normalisation run on one thread;
 - every graph copies the parameters into itself, which also makes generation with
   large models slow and memory hungry.
 
 ## Missing, roughly in order of usefulness
 
-1. Speed: borrowed parameters in the graph, parallel elementwise ops, better GEMM.
+1. Speed: reused tensor buffers, borrowed parameters in the graph, parallel elementwise ops.
 2. More tokenizers: pre-tokenizer sequences, WordPiece, SentencePiece.
 3. f16 / bf16 and quantized tensors in memory.
 4. GPU training, and CUDA tested on hardware.

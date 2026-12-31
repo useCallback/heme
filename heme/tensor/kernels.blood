@@ -1,0 +1,349 @@
+namespace heme
+
+// Eight-lane loops behind the tensor ops, the autograd tape and the optimizer.
+// Each takes offsets into whole slices, so a caller can work on one row or block.
+
+/// Sum of the eight lanes.
+@inline(always)
+pub fn sum8(v: simd<f32, 8>) -> f32 {
+    let lanes = std.simd.f32x8.to_array(v)
+    ((lanes[0] + lanes[4]) + (lanes[2] + lanes[6])) + ((lanes[1] + lanes[5]) + (lanes[3] + lanes[7]))
+}
+
+/// `out[at + i] = a[a_at + i] + b[b_at + i]` for `i < n`.
+pub fn add_slices(a: [f32], a_at: u64, b: [f32], b_at: u64, mut out: [f32], at: u64, n: u64) {
+    let i: u64 = 0
+    while i + 8 <= n {
+        let v = std.simd.f32x8.load_slice(a, a_at + i) + std.simd.f32x8.load_slice(b, b_at + i)
+        std.simd.f32x8.store_slice(v, mut out, at + i)
+        i += 8
+    }
+    while i < n {
+        out[at + i] = a[a_at + i] + b[b_at + i]
+        i += 1
+    }
+}
+
+/// [[add_slices]] for `-`.
+pub fn sub_slices(a: [f32], a_at: u64, b: [f32], b_at: u64, mut out: [f32], at: u64, n: u64) {
+    let i: u64 = 0
+    while i + 8 <= n {
+        let v = std.simd.f32x8.load_slice(a, a_at + i) - std.simd.f32x8.load_slice(b, b_at + i)
+        std.simd.f32x8.store_slice(v, mut out, at + i)
+        i += 8
+    }
+    while i < n {
+        out[at + i] = a[a_at + i] - b[b_at + i]
+        i += 1
+    }
+}
+
+/// [[add_slices]] for `*`.
+pub fn mul_slices(a: [f32], a_at: u64, b: [f32], b_at: u64, mut out: [f32], at: u64, n: u64) {
+    let i: u64 = 0
+    while i + 8 <= n {
+        let v = std.simd.f32x8.load_slice(a, a_at + i) * std.simd.f32x8.load_slice(b, b_at + i)
+        std.simd.f32x8.store_slice(v, mut out, at + i)
+        i += 8
+    }
+    while i < n {
+        out[at + i] = a[a_at + i] * b[b_at + i]
+        i += 1
+    }
+}
+
+/// [[add_slices]] for `/`.
+pub fn div_slices(a: [f32], a_at: u64, b: [f32], b_at: u64, mut out: [f32], at: u64, n: u64) {
+    let i: u64 = 0
+    while i + 8 <= n {
+        let v = std.simd.f32x8.load_slice(a, a_at + i) / std.simd.f32x8.load_slice(b, b_at + i)
+        std.simd.f32x8.store_slice(v, mut out, at + i)
+        i += 8
+    }
+    while i < n {
+        out[at + i] = a[a_at + i] / b[b_at + i]
+        i += 1
+    }
+}
+
+/// `acc[at + i] += x[x_at + i]` for `i < n`.
+pub fn add_into(mut acc: [f32], at: u64, x: [f32], x_at: u64, n: u64) {
+    let i: u64 = 0
+    while i + 8 <= n {
+        let v = std.simd.f32x8.load_slice(acc, at + i) + std.simd.f32x8.load_slice(x, x_at + i)
+        std.simd.f32x8.store_slice(v, mut acc, at + i)
+        i += 8
+    }
+    while i < n {
+        acc[at + i] += x[x_at + i]
+        i += 1
+    }
+}
+
+/// `out[i] = x[i] * k`.
+pub fn scale_into(x: [f32], k: f32, mut out: [f32]) {
+    let n = x.len()
+    let factor = std.simd.f32x8.splat(k)
+    let i: u64 = 0
+    while i + 8 <= n {
+        std.simd.f32x8.store_slice(std.simd.f32x8.load_slice(x, i) * factor, mut out, i)
+        i += 8
+    }
+    while i < n {
+        out[i] = x[i] * k
+        i += 1
+    }
+}
+
+/// `out[i] = x[i] * sigmoid(x[i])`.
+pub fn silu_into(x: [f32], mut out: [f32]) {
+    let n = x.len()
+    let one = std.simd.f32x8.splat(1.0)
+    let zero = std.simd.f32x8.splat(0.0)
+    let i: u64 = 0
+    while i + 8 <= n {
+        let v = std.simd.f32x8.load_slice(x, i)
+        std.simd.f32x8.store_slice(v / (one + exp8(zero - v)), mut out, i)
+        i += 8
+    }
+    while i < n {
+        out[i] = x[i] * sigmoid_f32(x[i])
+        i += 1
+    }
+}
+
+/// `d[i] *= silu'(x[i])`.
+pub fn silu_slope_in_place(x: [f32], mut d: [f32]) {
+    let n = x.len()
+    let one = std.simd.f32x8.splat(1.0)
+    let zero = std.simd.f32x8.splat(0.0)
+    let i: u64 = 0
+    while i + 8 <= n {
+        let v = std.simd.f32x8.load_slice(x, i)
+        let s = one / (one + exp8(zero - v))
+        let slope = std.simd.f32x8.fma(v * s, one - s, s)
+        std.simd.f32x8.store_slice(std.simd.f32x8.load_slice(d, i) * slope, mut d, i)
+        i += 8
+    }
+    while i < n {
+        let s = sigmoid_f32(x[i])
+        d[i] *= s + x[i] * s * (1.0 - s)
+        i += 1
+    }
+}
+
+/// `1 / sqrt(mean(x^2) + eps)` of `data[at..at + width]`.
+pub fn inverse_rms(data: [f32], at: u64, width: u64, eps: f32) -> f32 {
+    let squares = std.simd.f32x8.splat(0.0)
+    let total: f32 = 0.0
+    let i: u64 = 0
+    while i + 8 <= width {
+        let v = std.simd.f32x8.load_slice(data, at + i)
+        squares = std.simd.f32x8.fma(v, v, squares)
+        i += 8
+    }
+    while i < width {
+        total += data[at + i] * data[at + i]
+        i += 1
+    }
+    1.0 / ((total + sum8(squares)) / width.to_f32() + eps).sqrt()
+}
+
+/// Mean and `1 / sqrt(variance + eps)` of `data[at..at + width]`.
+pub fn row_stats(data: [f32], at: u64, width: u64, eps: f32) -> (f32, f32) {
+    let sums = std.simd.f32x8.splat(0.0)
+    let mean: f32 = 0.0
+    let i: u64 = 0
+    while i + 8 <= width {
+        sums = sums + std.simd.f32x8.load_slice(data, at + i)
+        i += 8
+    }
+    while i < width {
+        mean += data[at + i]
+        i += 1
+    }
+    mean = (mean + sum8(sums)) / width.to_f32()
+
+    let center = std.simd.f32x8.splat(mean)
+    let squares = std.simd.f32x8.splat(0.0)
+    let variance: f32 = 0.0
+    let j: u64 = 0
+    while j + 8 <= width {
+        let d = std.simd.f32x8.load_slice(data, at + j) - center
+        squares = std.simd.f32x8.fma(d, d, squares)
+        j += 8
+    }
+    while j < width {
+        let d = data[at + j] - mean
+        variance += d * d
+        j += 1
+    }
+    variance = (variance + sum8(squares)) / width.to_f32()
+    (mean, 1.0 / (variance + eps).sqrt())
+}
+
+/// `out = (x - mean) * inv_std * weight + bias` for one row at `at`.
+pub fn layer_norm_row(x: [f32], at: u64, mean: f32, inv_std: f32, weight: [f32], bias: [f32], mut out: [f32]) {
+    let width = weight.len()
+    let center = std.simd.f32x8.splat(mean)
+    let factor = std.simd.f32x8.splat(inv_std)
+    let j: u64 = 0
+    while j + 8 <= width {
+        let unit = (std.simd.f32x8.load_slice(x, at + j) - center) * factor
+        let v = std.simd.f32x8.fma(unit, std.simd.f32x8.load_slice(weight, j), std.simd.f32x8.load_slice(bias, j))
+        std.simd.f32x8.store_slice(v, mut out, at + j)
+        j += 8
+    }
+    while j < width {
+        out[at + j] = (x[at + j] - mean) * inv_std * weight[j] + bias[j]
+        j += 1
+    }
+}
+
+/// Backward pass of one layer-norm row: writes `dx[at..]` and adds into `dw` and `db`.
+pub fn layer_norm_row_grad(x: [f32], grad: [f32], at: u64, mean: f32, inv_std: f32, weight: [f32], mut dx: [f32],
+    mut dw: [f32], mut db: [f32]) {
+    let width = weight.len()
+    let center = std.simd.f32x8.splat(mean)
+    let factor = std.simd.f32x8.splat(inv_std)
+    let up_sums = std.simd.f32x8.splat(0.0)
+    let dot_sums = std.simd.f32x8.splat(0.0)
+    let sum_g: f32 = 0.0
+    let sum_gu: f32 = 0.0
+    let j: u64 = 0
+    while j + 8 <= width {
+        let u = (std.simd.f32x8.load_slice(x, at + j) - center) * factor
+        let g = std.simd.f32x8.load_slice(grad, at + j)
+        let up = g * std.simd.f32x8.load_slice(weight, j)
+        std.simd.f32x8.store_slice(std.simd.f32x8.fma(g, u, std.simd.f32x8.load_slice(dw, j)), mut dw, j)
+        std.simd.f32x8.store_slice(std.simd.f32x8.load_slice(db, j) + g, mut db, j)
+        up_sums = up_sums + up
+        dot_sums = std.simd.f32x8.fma(up, u, dot_sums)
+        j += 8
+    }
+    while j < width {
+        let u = (x[at + j] - mean) * inv_std
+        let up = grad[at + j] * weight[j]
+        dw[j] += grad[at + j] * u
+        db[j] += grad[at + j]
+        sum_g += up
+        sum_gu += up * u
+        j += 1
+    }
+    let n = width.to_f32()
+    let mean_up = (sum_g + sum8(up_sums)) / n
+    let mean_dot = (sum_gu + sum8(dot_sums)) / n
+    let shift = std.simd.f32x8.splat(mean_up)
+    let dot = std.simd.f32x8.splat(mean_dot)
+    let k: u64 = 0
+    while k + 8 <= width {
+        let u = (std.simd.f32x8.load_slice(x, at + k) - center) * factor
+        let up = std.simd.f32x8.load_slice(grad, at + k) * std.simd.f32x8.load_slice(weight, k)
+        std.simd.f32x8.store_slice(factor * (up - shift - u * dot), mut dx, at + k)
+        k += 8
+    }
+    while k < width {
+        let u = (x[at + k] - mean) * inv_std
+        dx[at + k] = inv_std * (grad[at + k] * weight[k] - mean_up - u * mean_dot)
+        k += 1
+    }
+}
+
+/// `out = x * scale * weight` for one row at `at`.
+pub fn rms_norm_row(x: [f32], at: u64, scale: f32, weight: [f32], mut out: [f32]) {
+    let width = weight.len()
+    let factor = std.simd.f32x8.splat(scale)
+    let j: u64 = 0
+    while j + 8 <= width {
+        let v = std.simd.f32x8.load_slice(x, at + j) * factor * std.simd.f32x8.load_slice(weight, j)
+        std.simd.f32x8.store_slice(v, mut out, at + j)
+        j += 8
+    }
+    while j < width {
+        out[at + j] = x[at + j] * scale * weight[j]
+        j += 1
+    }
+}
+
+/// Backward pass of one RMS-norm row: writes `dx[at..]` and adds into `dw`.
+pub fn rms_norm_row_grad(x: [f32], grad: [f32], at: u64, scale: f32, weight: [f32], mut dx: [f32], mut dw: [f32]) {
+    let width = weight.len()
+    let factor = std.simd.f32x8.splat(scale)
+    let dot_sums = std.simd.f32x8.splat(0.0)
+    let dot: f32 = 0.0
+    let j: u64 = 0
+    while j + 8 <= width {
+        let unit = std.simd.f32x8.load_slice(x, at + j) * factor
+        let g = std.simd.f32x8.load_slice(grad, at + j)
+        std.simd.f32x8.store_slice(std.simd.f32x8.fma(g, unit, std.simd.f32x8.load_slice(dw, j)), mut dw, j)
+        dot_sums = std.simd.f32x8.fma(g * std.simd.f32x8.load_slice(weight, j), unit, dot_sums)
+        j += 8
+    }
+    while j < width {
+        let unit = x[at + j] * scale
+        dw[j] += grad[at + j] * unit
+        dot += grad[at + j] * weight[j] * unit
+        j += 1
+    }
+    let mean_dot = (dot + sum8(dot_sums)) / width.to_f32()
+    let pull = std.simd.f32x8.splat(mean_dot)
+    let k: u64 = 0
+    while k + 8 <= width {
+        let unit = std.simd.f32x8.load_slice(x, at + k) * factor
+        let up = std.simd.f32x8.load_slice(grad, at + k) * std.simd.f32x8.load_slice(weight, k)
+        std.simd.f32x8.store_slice(factor * (up - unit * pull), mut dx, at + k)
+        k += 8
+    }
+    while k < width {
+        let unit = x[at + k] * scale
+        dx[at + k] = scale * (grad[at + k] * weight[k] - unit * mean_dot)
+        k += 1
+    }
+}
+
+/// The constants of one AdamW update. `step` is `lr / correct1`.
+@derive(Copy)
+pub struct AdamStep {
+    pub beta1: f32
+    pub beta2: f32
+    pub eps: f32
+    pub decay: f32
+    pub step: f32
+    pub correct2: f32
+}
+
+/// One AdamW update of a parameter tensor `p` and its moments `m` and `v`.
+pub fn adam_slices(c: AdamStep, grad: [f32], mut m: [f32], mut v: [f32], mut p: [f32]) {
+    let n = grad.len()
+    let keep1: f32 = 1.0 - c.beta1
+    let keep2: f32 = 1.0 - c.beta2
+    let beta1 = std.simd.f32x8.splat(c.beta1)
+    let beta2 = std.simd.f32x8.splat(c.beta2)
+    let new1 = std.simd.f32x8.splat(keep1)
+    let new2 = std.simd.f32x8.splat(keep2)
+    let inverse2: f32 = 1.0 / c.correct2
+    let unbias = std.simd.f32x8.splat(inverse2)
+    let eps = std.simd.f32x8.splat(c.eps)
+    let decay = std.simd.f32x8.splat(c.decay)
+    let step = std.simd.f32x8.splat(c.step)
+    let i: u64 = 0
+    while i + 8 <= n {
+        let g = std.simd.f32x8.load_slice(grad, i)
+        let first = std.simd.f32x8.fma(beta1, std.simd.f32x8.load_slice(m, i), new1 * g)
+        let second = std.simd.f32x8.fma(beta2, std.simd.f32x8.load_slice(v, i), new2 * g * g)
+        std.simd.f32x8.store_slice(first, mut m, i)
+        std.simd.f32x8.store_slice(second, mut v, i)
+        let update = first / (std.simd.f32x8.sqrt(second * unbias) + eps)
+        std.simd.f32x8.store_slice(std.simd.f32x8.load_slice(p, i) * decay - step * update, mut p, i)
+        i += 8
+    }
+    while i < n {
+        let g = grad[i]
+        let first = c.beta1 * m[i] + keep1 * g
+        let second = c.beta2 * v[i] + keep2 * g * g
+        m[i] = first
+        v[i] = second
+        p[i] = p[i] * c.decay - c.step * (first / ((second * inverse2).sqrt() + c.eps))
+        i += 1
+    }
+}

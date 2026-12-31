@@ -51,6 +51,11 @@ pub fn apply_unary(op: Unary, x: f32) -> f32 {
 
 pub fn Tensor.map(t: Tensor, op: Unary) -> Tensor {
     let n = t.data.len()
+    if op == .Silu {
+        let out = Tensor.zeros(t.shape)
+        silu_into(t.data.view_of(), mut out.data.items.slice_mut(0, n))
+        return out
+    }
     let data: Vec<f32> = Vec.with_capacity<f32>(n)
     for i in 0..n { data.push(apply_unary(op, t.data[i])) }
     Tensor { shape: t.shape.clone(), data }
@@ -87,7 +92,32 @@ pub fn is_suffix(short: [u64], long: [u64]) -> bool {
     shape_eq(short, long[pad..long.len()])
 }
 
+/// `add`, `sub`, `mul` or `div` of `b` repeated along `a`, eight lanes at a time.
+/// `None` for the other ops and for shapes that need general broadcasting.
+fn zip_blocks(a: Tensor, b: Tensor, op: Binary) -> Option<Tensor> {
+    if op != .Add && op != .Sub && op != .Mul && op != .Div { return .None }
+    if !a.same_shape(b) && !is_suffix(b.shape, a.shape) { return .None }
+    let n = a.data.len()
+    let m = b.data.len()
+    let out = Tensor.zeros(a.shape)
+    let left: [f32] = a.data.view_of()
+    let right: [f32] = b.data.view_of()
+    let target: [f32] = out.data.items.slice_mut(0, n)
+    let start: u64 = 0
+    while start < n {
+        match op {
+            .Add => add_slices(left, start, right, 0, mut target, start, m)
+            .Sub => sub_slices(left, start, right, 0, mut target, start, m)
+            .Mul => mul_slices(left, start, right, 0, mut target, start, m)
+            _ => div_slices(left, start, right, 0, mut target, start, m)
+        }
+        start += m
+    }
+    .Some(out)
+}
+
 pub fn Tensor.zip(a: Tensor, b: Tensor, op: Binary) -> Tensor {
+    if zip_blocks(a, b, op) is .Some(done) { return done }
     let n = a.data.len()
     let m = b.data.len()
     if a.same_shape(b) {
@@ -136,27 +166,16 @@ pub fn Tensor.mul(a: Tensor, b: Tensor) -> Tensor { a.zip(b, .Mul) }
 pub fn Tensor.div(a: Tensor, b: Tensor) -> Tensor { a.zip(b, .Div) }
 
 pub fn Tensor.scale(t: Tensor, k: f32) -> Tensor {
-    let n = t.data.len()
-    let data: Vec<f32> = Vec.with_capacity<f32>(n)
-    for i in 0..n { data.push(t.data[i] * k) }
-    Tensor { shape: t.shape.clone(), data }
+    let out = Tensor.zeros(t.shape)
+    scale_into(t.data.view_of(), k, mut out.data.items.slice_mut(0, out.data.len()))
+    out
 }
 
 /// `acc += x`, shapes equal.
 pub fn Tensor.add_in_place(mut acc: Tensor, x: Tensor) {
     assert acc.data.len() == x.data.len()
     let n = acc.data.len()
-    let out: [f32] = acc.data.items.slice_mut(0, n)
-    let src: [f32] = x.data.view_of()
-    let i: u64 = 0
-    while i + 8 <= n {
-        std.simd.f32x8.store_slice(std.simd.f32x8.load_slice(out, i) + std.simd.f32x8.load_slice(src, i), mut out, i)
-        i += 8
-    }
-    while i < n {
-        out[i] += src[i]
-        i += 1
-    }
+    add_into(mut acc.data.items.slice_mut(0, n), 0, x.data.view_of(), 0, n)
 }
 
 /// Sums `t` down to `shape`, the reverse of broadcasting.

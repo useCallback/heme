@@ -16,7 +16,7 @@ jobs:
     runs-on: ubuntu-24.04
     timeout-minutes: 30
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v5
       - name: Install Blood
         run: |
           file="blood-${BLOOD_VERSION}-linux-x86_64.tar.gz"
@@ -48,3 +48,30 @@ jobs:
           for name in parity compat onnx_check data_check; do python "tools/$name.py" make; done
           for check in parity compat onnx data; do ./build/heme-checks "$check"; done
           for name in parity compat onnx_check data_check; do python "tools/$name.py" verify; done
+
+  windows:
+    runs-on: windows-2025
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v5
+      - name: Install Blood
+        shell: bash
+        run: |
+          file="blood-${BLOOD_VERSION}-windows-x86_64.zip"
+          curl -fsSLO "https://github.com/anomalyco/blood/releases/download/v${BLOOD_VERSION}/${file}"
+          echo "096ab95093b94792736121437f43f5eed7a240d14030196c126db79dd1f6aa0b  ${file}" | sha256sum -c
+          unzip -q "$file" -d "$(cygpath -u "$RUNNER_TEMP")/blood"
+          cygpath -w "$(cygpath -u "$RUNNER_TEMP")/blood/bin" >> "$GITHUB_PATH"
+          echo 'BLOOD_CC=C:\Program Files\LLVM\bin\clang.exe' >> "$GITHUB_ENV"
+          rm "$file"
+      - run: blood --version
+      - run: blood check
+      - run: blood test
+      - name: Build every program
+        shell: pwsh
+        run: |
+          .\scripts\install.ps1
+          blood build heme_checks.main -o build/heme-checks.exe
+          blood build heme_gpu_check.main -o build/heme-gpu-check.exe
+          if (-not (Test-Path build\heme-gpu-check.exe)) { throw 'build failed' }
+          & "$env:LOCALAPPDATA\heme\bin\heme.exe" version

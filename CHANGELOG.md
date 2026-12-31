@@ -2,6 +2,9 @@
 
 ## Unreleased
 
+- Tokenizers: WordPiece, Unigram, Metaspace, normalizers, pre-tokenizer
+  sequences and chat templates for common formats. `Tokenizer.encode` now adds
+  the post-processor's special tokens, as Hugging Face does.
 - `Engine`: inference without the autograd graph, int8 weights, continuous
   batching, reusable sessions. SmolLM2 generation went from 1.5 s a token to
   about 26 tokens a second (53 with int8).

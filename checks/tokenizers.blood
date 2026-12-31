@@ -1,0 +1,115 @@
+namespace heme_checks.tokenizers
+
+fn parsed(path: str) -> std.json.Value needs { std.sys.Fs } fails { std.sys.IoError, heme.FormatError } {
+    let text = std.sys.decode_utf8_lossy(std.sys.Fs.read(path)?)
+    let value = std.json.Value.parse(text) catch {
+        std.json.Bad { .. } => { fail heme.FormatError { message: "bad JSON in $path" } }
+    }
+    value
+}
+
+fn strings(list: std.json.Value) -> Vec<str> {
+    let out: Vec<str> = []
+    for i in 0..list.len() {
+        if list.at_view(i) is .Some(item) { out.push(item.as_str() ?? "") }
+    }
+    out
+}
+
+fn push_ids(mut out: std.bytes.Bytes, ids: [u64]) {
+    out.push_str("[")
+    for k in 0..ids.len() {
+        if k > 0 { out.push_str(",") }
+        out.push_u64(ids[k])
+    }
+    out.push_str("]")
+}
+
+fn push_text(mut out: std.bytes.Bytes, text: str) {
+    let quoted = std.json.encode(text.clone())
+    out.push_str(quoted)
+}
+
+/// Encodes and decodes every sample with the tokenizer in `build/hf/<name>`.
+fn encode_all(name: str, samples: [str]) needs { std.sys.Fs } fails { std.sys.IoError, heme.FormatError } {
+    let tokenizer = heme.Tokenizer.load("build/hf/$name/tokenizer.json")?
+    let out = std.bytes.Bytes.new()
+    out.push_str("{\"rows\":[")
+    for i in 0..samples.len() {
+        if i > 0 { out.push_str(",") }
+        let ids = tokenizer.encode(samples[i])
+        out.push_str("[")
+        push_ids(mut out, ids.view_of())
+        out.push_str(",")
+        let raw = tokenizer.encode_raw(samples[i])
+        push_ids(mut out, raw.view_of())
+        out.push_str(",")
+        let all = tokenizer.decode(ids.view_of())
+        push_text(mut out, all)
+        out.push_str(",")
+        let text = tokenizer.decode_text(ids.view_of())
+        push_text(mut out, text)
+        out.push_str("]")
+    }
+    out.push_str("]}")
+    std.sys.Fs.write("build/tok/$name.json", std.bytes.Bytes.into_vec(move out))?
+}
+
+/// Renders each conversation with each template `make` wrote.
+fn render_all() needs { std.sys.Fs } fails { std.sys.IoError, heme.FormatError } {
+    let templates = parsed("build/tok/templates.json")?
+    let chats = parsed("build/tok/chats.json")?
+    let out = std.bytes.Bytes.new()
+    out.push_str("[")
+    for t in 0..templates.len() {
+        if t > 0 { out.push_str(",") }
+        let .Some(config) = templates.at_view(t) else { fail heme.FormatError { message: "bad templates" } }
+        let template = heme.ChatTemplate.from_config(config.encode())?
+        out.push_str("[")
+        for c in 0..chats.len() {
+            let .Some(chat) = chats.at_view(c) else { fail heme.FormatError { message: "bad chats" } }
+            let messages: Vec<heme.ChatMessage> = []
+            for m in 0..chat.len() {
+                let .Some(pair) = chat.at_view(m) else { fail heme.FormatError { message: "bad chats" } }
+                let parts = strings(pair)
+                messages.push(heme.ChatMessage { role: parts[0].clone(), content: parts[1].clone() })
+            }
+            for prompt in 0..2u64 {
+                if c > 0 || prompt > 0 { out.push_str(",") }
+                try {
+                    let text = template.render(messages.view_of(), prompt == 1)?
+                    push_text(mut out, text)
+                } catch {
+                    heme.FormatError { .. } => out.push_str("null")
+                }
+            }
+        }
+        out.push_str("]")
+    }
+    out.push_str("]")
+    std.sys.Fs.write("build/tok/rendered.json", std.bytes.Bytes.into_vec(move out))?
+}
+
+fn all() needs { std.sys.Fs } fails { std.sys.IoError, heme.FormatError } {
+    let samples = strings(parsed("build/tok/samples.json")?)
+    let names = strings(parsed("build/tok/names.json")?)
+    for i in 0..names.len() { encode_all(names[i], samples.view_of())? }
+    render_all()?
+}
+
+/// Tokenizers and chat templates against Hugging Face.
+pub fn run() -> u8 needs { std.sys.Stdio, std.sys.Fs } fails { std.sys.IoError } {
+    let failure = ""
+    try {
+        all()?
+    } catch {
+        heme.FormatError { message } => failure = message.clone()
+        std.sys.IoError { .. } => failure = "file error (run `python tools/tokenizer_check.py make` first)"
+    }
+    if !failure.is_empty() {
+        std.sys.Stdio.eprintln("tokenizer check failed: $failure")
+        return 1
+    }
+    std.sys.Stdio.write_out("wrote results; now run `python tools/tokenizer_check.py verify`\n")?
+    0
+}

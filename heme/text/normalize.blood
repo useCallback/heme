@@ -1,0 +1,264 @@
+namespace heme
+
+// Text normalizers, matching the ones Hugging Face tokenizers applies before
+// splitting. The character classes come from unicode_tables.blood.
+
+enum Normalizer {
+    Nfc,
+    Nfd,
+    Lowercase,
+    StripAccents,
+    Bert { clean: bool, chinese: bool, accents: bool, lower: bool },
+    Prepend { text: str },
+    Replace { pattern: str, content: str },
+    /// SentencePiece's character map: a double-array trie over UTF-8 and the
+    /// NUL-terminated strings its leaves point at.
+    Precompiled { trie: Vec<u32>, mapped: Vec<u8> },
+}
+
+/// Whether `code` falls in one of the inclusive `[first, last]` pairs.
+fn in_ranges(table: [u32], code: u32) -> bool {
+    let low: u64 = 0
+    let high = table.len() / 2
+    while low < high {
+        let middle = (low + high) / 2
+        if code < table[middle * 2] {
+            high = middle
+        } else if code > table[middle * 2 + 1] {
+            low = middle + 1
+        } else {
+            return true
+        }
+    }
+    false
+}
+
+fn is_space_char(c: std.text.Char) -> bool { std.text.is_whitespace(c) }
+
+fn is_letter(c: std.text.Char) -> bool {
+    let code: u32 = c
+    in_ranges(LETTERS, code)
+}
+
+fn is_number(c: std.text.Char) -> bool {
+    let code: u32 = c
+    in_ranges(NUMBERS, code)
+}
+
+fn is_ideograph(code: u32) -> bool {
+    (code >= 0x4E00 && code <= 0x9FFF) || (code >= 0x3400 && code <= 0x4DBF)
+        || (code >= 0x20000 && code <= 0x2A6DF) || (code >= 0x2A700 && code <= 0x2B73F)
+        || (code >= 0x2B740 && code <= 0x2B81F) || (code >= 0x2B920 && code <= 0x2CEAF)
+        || (code >= 0xF900 && code <= 0xFAFF) || (code >= 0x2F800 && code <= 0x2FA1F)
+}
+
+/// The combining class, as far as the Hugging Face library knows it.
+fn class_of(c: std.text.Char) -> u8 {
+    let code: u32 = c
+    if in_ranges(REORDERING, code) { std.text.combining_class(c) } else { 0 }
+}
+
+fn decomposes(c: std.text.Char) -> bool {
+    let code: u32 = c
+    in_ranges(DECOMPOSING, code)
+}
+
+fn decompose_into(mut out: Vec<std.text.Char>, c: std.text.Char) {
+    if !decomposes(c) {
+        out.push(c)
+        return
+    }
+    match std.text.decompose(c) {
+        .None => out.push(c)
+        .Some(.Single(a)) => decompose_into(mut out, a)
+        .Some(.Pair(a, b)) => {
+            decompose_into(mut out, a)
+            decompose_into(mut out, b)
+        }
+    }
+}
+
+/// Canonical decomposition, with combining marks in canonical order.
+fn decomposed(text: str) -> Vec<std.text.Char> {
+    let out: Vec<std.text.Char> = []
+    for c in text.chars() { decompose_into(mut out, c) }
+    // Stable-sort each run of marks by combining class. Runs are sorted as a
+    // whole, so a crafted run of marks costs n log n, not n squared.
+    let i: u64 = 0
+    let n = out.len()
+    while i < n {
+        if class_of(out[i]) == 0 {
+            i += 1
+            continue
+        }
+        let end = i
+        let keys: Vec<u64> = []
+        let ordered = true
+        let previous: u8 = 0
+        while end < n && class_of(out[end]) != 0 {
+            let class = class_of(out[end])
+            if class < previous { ordered = false }
+            previous = class
+            keys.push(class.to_u64() * 0x1_0000_0000 + keys.len())
+            end += 1
+        }
+        if !ordered {
+            keys.sort()
+            let run: Vec<std.text.Char> = []
+            for key in keys { run.push(out[i + (key & 0xFFFF_FFFF)]) }
+            for k in 0..run.len() { out[i + k] = run[k] }
+        }
+        i = end
+    }
+    out
+}
+
+fn text_from(chars: [std.text.Char]) -> str {
+    let out = ""
+    for c in chars { out.push_char(c) }
+    out
+}
+
+fn composed(text: str) -> str {
+    let out: Vec<std.text.Char> = []
+    // Position of the last starter, and the class of the last mark kept after it.
+    let starter: Option<u64> = .None
+    let last: u8 = 0
+    for c in decomposed(text) {
+        let class = class_of(c)
+        if starter is .Some(at) {
+            let adjacent = at + 1 == out.len()
+            if adjacent || (last < class) {
+                if std.text.compose(out[at], c) is .Some(joined) && decomposes(joined) {
+                    out[at] = joined
+                    continue
+                }
+            }
+        }
+        if class == 0 {
+            starter = .Some(out.len())
+            last = 0
+        } else {
+            last = class
+        }
+        out.push(c)
+    }
+    text_from(out.view_of())
+}
+
+fn lowered(text: str) -> str {
+    // U+0130 is the one character whose full lowercase is two characters.
+    let dotted = text.replace("İ", "i̇")
+    std.text.lower(dotted)
+}
+
+priv fn bert_normalize(text: str, clean: bool, chinese: bool, accents: bool, lower: bool) -> str {
+    let out = ""
+    for c in text.chars() {
+        let code: u32 = c
+        if clean {
+            if code == 0 || code == 0xFFFD || in_ranges(REMOVED, code) { continue }
+            if is_space_char(c) {
+                out.push(" ")
+                continue
+            }
+        }
+        if chinese && is_ideograph(code) {
+            out.push(" ")
+            out.push_char(c)
+            out.push(" ")
+        } else {
+            out.push_char(c)
+        }
+    }
+    if accents {
+        let kept = ""
+        for c in decomposed(out) {
+            let code: u32 = c
+            if !in_ranges(NONSPACING, code) { kept.push_char(c) }
+        }
+        out = kept
+    }
+    if lower { out = lowered(out) }
+    out
+}
+
+/// The string the trie maps the shortest matching prefix of `key` to.
+fn trie_lookup(trie: [u32], mapped: [u8], key: [u8]) -> Option<str> {
+    if trie.len() == 0 { return .None }
+    let node = offset_of(trie[0])
+    for i in 0..key.len() {
+        let c = key[i].to_u64()
+        node = node ^ c
+        if node >= trie.len() { return .None }
+        let unit = trie[node].to_u64()
+        if (unit & 0x8000_00FF) != c { return .None }
+        node = node ^ offset_of(trie[node])
+        if (unit >> 8) & 1 == 1 {
+            if node >= trie.len() { return .None }
+            let start = trie[node].to_u64() & 0x7FFF_FFFF
+            if start >= mapped.len() { return .None }
+            let end = start
+            while end < mapped.len() && mapped[end] != 0 { end += 1 }
+            let found = std.text.from_utf8_slice(mapped[start..end]) catch {
+                std.Malformed { .. } => { return .None }
+            }
+            return .Some(found)
+        }
+    }
+    .None
+}
+
+fn offset_of(unit: u32) -> u64 {
+    let u = unit.to_u64()
+    (u >> 10) << ((u & 512) >> 6)
+}
+
+fn precompiled(text: str, trie: [u32], mapped: [u8]) -> str {
+    let out = ""
+    let at: u64 = 0
+    while at < text.len() {
+        let end = std.text.next_grapheme(text, at)
+        let cluster = text[at..end].clone()
+        at = end
+        if cluster.len() < 6 {
+            if trie_lookup(trie, mapped, cluster) is .Some(found) {
+                out.push(found)
+                continue
+            }
+        }
+        for c in cluster.chars() {
+            let single = ""
+            single.push_char(c)
+            match trie_lookup(trie, mapped, single) {
+                .Some(found) => out.push(found)
+                .None => out.push(single)
+            }
+        }
+    }
+    out
+}
+
+fn normalize_with(steps: [Normalizer], move text: str) -> str {
+    let out = text
+    for i in 0..steps.len() {
+        if out.is_empty() { break }
+        out = match steps[i] {
+            .Nfc => composed(out)
+            .Nfd => text_from(decomposed(out).view_of())
+            .Lowercase => lowered(out)
+            .StripAccents => {
+                let kept = ""
+                for c in out.chars() {
+                    if std.text.mark_kind(c) is .None { kept.push_char(c) }
+                }
+                kept
+            }
+            .Bert { clean, chinese, accents, lower } => bert_normalize(out, clean, chinese, accents, lower)
+            .Prepend { text: prefix } => "$prefix$out"
+            .Replace { pattern, content } => out.replace(pattern, content)
+            .Precompiled { trie, mapped } => precompiled(out, trie.view_of(), mapped.view_of())
+        }
+    }
+    out
+}

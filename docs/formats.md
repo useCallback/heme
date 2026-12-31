@@ -26,10 +26,38 @@ Anything unsupported is refused with a message rather than loaded approximately.
 
 ## Tokenizers
 
-`tokenizer.json` with a BPE model and the `ByteLevel` pre-tokenizer (GPT-2 style),
-including added special tokens. Other kinds (WordPiece, SentencePiece, Sequence
-pre-tokenizers such as SmolLM2's digit splitting) are refused. Such a model still
-loads and runs on token ids.
+`Tokenizer.load` reads a Hugging Face `tokenizer.json`.
+
+| Part | Supported |
+|---|---|
+| model | BPE (including byte fallback), WordPiece, Unigram |
+| normalizer | Sequence, NFC, NFD, Lowercase, StripAccents, BertNormalizer, Prepend, Replace (plain string), Precompiled (SentencePiece) |
+| pre_tokenizer | Sequence, ByteLevel, Digits, BertPreTokenizer, WhitespaceSplit, Metaspace, Split (only the Llama 3 and Qwen2 patterns) |
+| post_processor | Sequence, TemplateProcessing, BertProcessing, RobertaProcessing, ByteLevel |
+| decoder | Sequence, ByteLevel, WordPiece, Metaspace, Replace, ByteFallback, Fuse, Strip |
+| added tokens | with `lstrip`, `rstrip`, `normalized` and `special` |
+
+Anything else is refused, as are `single_word` added tokens, truncation and
+padding settings, BPE dropout, and WordPiece or Unigram tokens over 1024 bytes.
+Such a model still loads and runs on token ids.
+
+`encode` adds the ids of the post-processor (`<s>`, `[CLS]`, ...), as Hugging
+Face does; `encode_raw` does not. `decode` keeps special tokens, `decode_text`
+leaves them out. `to_json` gives back the file a tokenizer was read from.
+
+`tools/tokenizer_check.py` compares ids and decoded text with `tokenizers`
+for SmolLM2-135M (base and Instruct), Qwen2-0.5B-Instruct, Llama 3 8B Instruct,
+bert-base-uncased and -cased, t5-small, TinyLlama 1.1B Chat (the LLaMA 2
+tokenizer) and Mistral 7B Instruct v0.3.
+
+### Chat templates
+
+`ChatTemplate.from_config` takes the text of `tokenizer_config.json`, and
+`render` gives the prompt, to be encoded with `encode_raw`. Jinja is not
+interpreted. These templates are recognised by their exact text: plain ChatML,
+SmolLM2, Qwen2, Llama 3 Instruct, Mistral 7B (`[INST]`) and Mistral 7B
+Instruct v0.3 (without tool calls). Any other is refused, as is a template kept
+in a separate `chat_template.jinja`.
 
 ## ONNX operators
 

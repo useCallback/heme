@@ -1,0 +1,257 @@
+namespace heme
+
+// Pre-tokenizers: each turns a list of pieces into a finer one.
+
+enum Splitter {
+    /// Bytes as printable symbols, optionally splitting first as GPT-2 does.
+    ByteLevel { prefix_space: bool, regex: bool },
+    Digits { individual: bool },
+    Bert,
+    Whitespace,
+    /// `prepend` is 0 never, 1 on the first piece of the text, 2 always.
+    Metaspace { mark: str, prepend: u64, split: bool },
+    /// The split regex of Llama 3 (`digits` 3) and Qwen2 (`digits` 1).
+    Words { digits: u64 },
+}
+
+/// A stretch of text on its way to the model. `first` marks the one that
+/// begins the input.
+struct Piece {
+    text: str
+    first: bool
+}
+
+fn chars_of(text: str) -> (Vec<std.text.Char>, Vec<u64>) {
+    let chars: Vec<std.text.Char> = []
+    let starts: Vec<u64> = []
+    let at: u64 = 0
+    for c in text.chars() {
+        let code: u32 = c
+        chars.push(c)
+        starts.push(at)
+        at += if code < 0x80 { 1 } else if code < 0x800 { 2 } else if code < 0x10000 { 3 } else { 4 }
+    }
+    starts.push(at)
+    (chars, starts)
+}
+
+fn code_at(chars: [std.text.Char], at: u64) -> u32 {
+    if at >= chars.len() { return 0 }
+    let code: u32 = chars[at]
+    code
+}
+
+fn is_newline(code: u32) -> bool { code == 10 || code == 13 }
+
+fn is_symbol(c: std.text.Char) -> bool { !is_space_char(c) && !is_letter(c) && !is_number(c) }
+
+/// Length of the contraction `'s 't 're 've 'm 'll 'd` at `at`, or 0.
+fn contraction(chars: [std.text.Char], at: u64, any_case: bool) -> u64 {
+    if code_at(chars, at) != 39 { return 0 }
+    let a = code_at(chars, at + 1)
+    let b = code_at(chars, at + 2)
+    if any_case {
+        if a >= 65 && a <= 90 { a += 32 }
+        if b >= 65 && b <= 90 { b += 32 }
+        // U+017F, the long s, folds to s.
+        if a == 0x17F { a = 115 }
+    }
+    // d = 100, e = 101, l = 108, m = 109, r = 114, s = 115, t = 116, v = 118.
+    if a == 115 || a == 116 || a == 109 || a == 100 { return 2 }
+    if ((a == 114 || a == 118) && b == 101) || (a == 108 && b == 108) { return 3 }
+    0
+}
+
+/// The end of the run of characters from `at` that `kind` accepts.
+fn run_end(chars: [std.text.Char], at: u64, kind: std.text.Char -> bool) -> u64 {
+    let end = at
+    while end < chars.len() && kind(chars[end]) { end += 1 }
+    end
+}
+
+/// `\s+(?!\S)|\s+` at the whitespace character `at`.
+fn space_end(chars: [std.text.Char], at: u64) -> u64 {
+    let end = run_end(chars, at) { c => is_space_char(c) }
+    // A run followed by a word leaves its last space to lead that word.
+    if end < chars.len() && end - at > 1 { end - 1 } else { end }
+}
+
+/// GPT-2: `'s|'t|'re|'ve|'m|'ll|'d| ?\p{L}+| ?\p{N}+| ?[^\s\p{L}\p{N}]+|\s+(?!\S)|\s+`
+fn gpt2_end(chars: [std.text.Char], i: u64) -> u64 {
+    let short = contraction(chars, i, false)
+    if short > 0 { return i + short }
+    let from = i
+    if code_at(chars, i) == 32 && i + 1 < chars.len() && !is_space_char(chars[i + 1]) { from += 1 }
+    let c = chars[from]
+    if is_letter(c) { return run_end(chars, from) { x => is_letter(x) } }
+    if is_number(c) { return run_end(chars, from) { x => is_number(x) } }
+    if !is_space_char(c) { return run_end(chars, from) { x => is_symbol(x) } }
+    space_end(chars, i)
+}
+
+/// `(?i:'s|'t|'re|'ve|'m|'ll|'d)|[^\r\n\p{L}\p{N}]?\p{L}+|\p{N}{1,digits}|`
+/// ` ?[^\s\p{L}\p{N}]+[\r\n]*|\s*[\r\n]+|\s+(?!\S)|\s+`
+fn words_end(chars: [std.text.Char], i: u64, digits: u64) -> u64 {
+    let short = contraction(chars, i, true)
+    if short > 0 { return i + short }
+    let c = chars[i]
+    let code = code_at(chars, i)
+    let lead = !is_newline(code) && !is_letter(c) && !is_number(c)
+    if lead && i + 1 < chars.len() && is_letter(chars[i + 1]) {
+        return run_end(chars, i + 1) { x => is_letter(x) }
+    }
+    if is_letter(c) { return run_end(chars, i) { x => is_letter(x) } }
+    if is_number(c) {
+        let end = i + 1
+        while end < chars.len() && end - i < digits && is_number(chars[end]) { end += 1 }
+        return end
+    }
+    let from = if code == 32 && i + 1 < chars.len() && is_symbol(chars[i + 1]) { i + 1 } else { i }
+    if is_symbol(chars[from]) {
+        let end = run_end(chars, from) { x => is_symbol(x) }
+        while end < chars.len() && is_newline(code_at(chars, end)) { end += 1 }
+        return end
+    }
+    // Whitespace: up to the last line break of the run, if it has one.
+    let end = i
+    let broken: u64 = 0
+    while end < chars.len() && is_space_char(chars[end]) {
+        if is_newline(code_at(chars, end)) { broken = end + 1 }
+        end += 1
+    }
+    if broken > 0 { return broken }
+    space_end(chars, i)
+}
+
+/// Appends the pieces of `text` that the regex numbered `digits` finds, where
+/// 0 is GPT-2's.
+fn split_words(mut out: Vec<str>, text: str, digits: u64) {
+    let (chars, starts) = chars_of(text)
+    let i: u64 = 0
+    while i < chars.len() {
+        let end = if digits == 0 { gpt2_end(chars.view_of(), i) } else { words_end(chars.view_of(), i, digits) }
+        out.push(text[starts[i]..starts[end]].clone())
+        i = end
+    }
+}
+
+/// Splits text into the words BPE is applied to, as GPT-2 does.
+pub fn pre_tokenize(text: str) -> Vec<str> {
+    let out: Vec<str> = []
+    split_words(mut out, text, 0)
+    out
+}
+
+/// Printable stand-ins for the bytes of `text`.
+fn symbolized(symbols: [str], text: str) -> str {
+    let bytes: [u8] = text
+    let out = ""
+    for b in bytes { out.push(symbols[b.to_u64()]) }
+    out
+}
+
+/// Cuts `text` around characters for which `kind` is true; `whole` keeps a run
+/// of them together.
+fn isolate(mut out: Vec<str>, text: str, table: [u32], whole: bool) {
+    let word = ""
+    let inside = false
+    for c in text.chars() {
+        let code: u32 = c
+        let special = in_ranges(table, code)
+        if !word.is_empty() && (special != inside || (special && !whole)) {
+            out.push(std.mem.take(mut word))
+        }
+        inside = special
+        word.push_char(c)
+    }
+    if !word.is_empty() { out.push(word) }
+}
+
+/// Splits on whitespace, dropping it.
+fn without_space(mut out: Vec<str>, text: str) {
+    let word = ""
+    for c in text.chars() {
+        if is_space_char(c) {
+            if !word.is_empty() { out.push(std.mem.take(mut word)) }
+        } else {
+            word.push_char(c)
+        }
+    }
+    if !word.is_empty() { out.push(word) }
+}
+
+priv fn metaspace(mut out: Vec<str>, text: str, first: bool, mark: str, prepend: u64, split: bool) {
+    let marked = text.replace(" ", mark)
+    if (prepend == 2 || (prepend == 1 && first)) && !marked.starts_with(mark) { marked = "$mark$marked" }
+    if !split {
+        out.push(marked)
+        return
+    }
+    let from: u64 = 0
+    while from < marked.len() {
+        let end = marked.find_from(mark, from + 1) catch { NotFound { .. } => marked.len() }
+        out.push(marked[from..end].clone())
+        from = end
+    }
+}
+
+fn apply_splitter(step: Splitter, piece: Piece, symbols: [str]) -> Vec<str> {
+    let out: Vec<str> = []
+    match step {
+        .ByteLevel { prefix_space, regex } => {
+            let text = piece.text.clone()
+            if prefix_space {
+                let spaced = false
+                for c in text.chars() {
+                    spaced = is_space_char(c)
+                    break
+                }
+                if !spaced { text = " $text" }
+            }
+            if regex {
+                let words = pre_tokenize(text)
+                for i in 0..words.len() { out.push(symbolized(symbols, words[i])) }
+            } else {
+                out.push(symbolized(symbols, text))
+            }
+        }
+        .Digits { individual } => isolate(mut out, piece.text, DIGITS, !individual)
+        .Bert => {
+            let words: Vec<str> = []
+            without_space(mut words, piece.text)
+            for i in 0..words.len() { isolate(mut out, words[i], PUNCTUATION, false) }
+        }
+        .Whitespace => without_space(mut out, piece.text)
+        .Metaspace { mark, prepend, split } => metaspace(mut out, piece.text, piece.first, mark, prepend, split)
+        .Words { digits } => split_words(mut out, piece.text, digits)
+    }
+    out
+}
+
+fn split_all(steps: [Splitter], symbols: [str], move text: str, first: bool) -> Vec<Piece> {
+    // A piece stays the first of the input only if nothing before it was dropped.
+    let leading = first
+    if leading {
+        for c in text.chars() {
+            leading = !is_space_char(c)
+            break
+        }
+    }
+    let pieces: Vec<Piece> = []
+    pieces.push(Piece { text, first })
+    for s in 0..steps.len() {
+        let next: Vec<Piece> = []
+        for p in 0..pieces.len() {
+            let parts = apply_splitter(steps[s], pieces[p], symbols)
+            let keeps = match steps[s] {
+                .Bert | .Whitespace => leading
+                _ => true
+            }
+            for i in 0..parts.len() {
+                next.push(Piece { text: parts[i].clone(), first: i == 0 && pieces[p].first && keeps })
+            }
+        }
+        pieces = next
+    }
+    pieces
+}

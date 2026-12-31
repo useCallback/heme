@@ -25,7 +25,7 @@ decoding, constrained output, and chat completions in the server.
 2. More tokenizers: pre-tokenizer sequences, WordPiece, SentencePiece.
 3. f16 / bf16 and quantized tensors in memory.
 4. GPU training, and CUDA tested on hardware.
-5. Data loaders, optimizer checkpoints, LoRA.
+5. LoRA with DoRA, dropout or biases; adapters in `generate`.
 6. Bidirectional and stateful recurrent layers, attention dropout, transposed
    convolution, group norm.
 7. More architectures (T5), rotary scaling, sliding windows.

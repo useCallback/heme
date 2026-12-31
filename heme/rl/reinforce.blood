@@ -1,0 +1,90 @@
+namespace heme
+
+// REINFORCE (Williams 1992) with the mean return as baseline.
+
+/// Discounted reward-to-go of every step of an episode.
+pub fn discounted_returns(rewards: [f32], gamma: f32) -> Vec<f32> {
+    let out: Vec<f32> = Vec.filled(rewards.len(), 0.0)
+    let running: f32 = 0.0
+    let i = rewards.len()
+    while i > 0 {
+        i -= 1
+        running = rewards[i] + gamma * running
+        out[i] = running
+    }
+    out
+}
+
+/// Shifts to mean 0 and scales to standard deviation 1.
+pub fn standardize(mut values: Vec<f32>) {
+    if values.len() < 2 { return }
+    let sum: f64 = 0.0
+    for i in 0..values.len() { sum += values[i].to_f64() }
+    let mean = sum / values.len().to_f64()
+    let squares: f64 = 0.0
+    for i in 0..values.len() {
+        let d = values[i].to_f64() - mean
+        squares += d * d
+    }
+    let spread = (squares / values.len().to_f64()).sqrt() + 0.00000001
+    for i in 0..values.len() { values[i] = ((values[i].to_f64() - mean) / spread).to_f32() }
+}
+
+pub struct Reinforce {
+    pub policy: PolicyNet
+    pub optimizer: Optimizer
+    pub gamma: f32
+    /// Episodes per update.
+    pub episodes: u64
+    pub rng: Rng
+}
+
+pub fn Reinforce.new(observations: u64, actions: u64, seed: u64) -> Reinforce {
+    let rng = Rng.new(seed)
+    let policy = PolicyNet.new([observations, 32, actions], 0.01, mut rng)
+    let optimizer = Optimizer.new(.AdamW, policy.params, 0.02, 0.0)
+    Reinforce { policy, optimizer, gamma: 0.99, episodes: 8, rng }
+}
+
+/// Plays `episodes` episodes, makes one update, and returns their mean reward.
+pub fn Reinforce.update<E: Environment>(mut r: Reinforce, mut env: E) -> f32 needs { std.tasks.Tasks } {
+    let states: Vec<f32> = []
+    let actions: Vec<u64> = []
+    let weights: Vec<f32> = []
+    let total: f32 = 0.0
+    let width = env.observation_size()
+    for _episode in 0..r.episodes {
+        let state = env.reset(mut r.rng)
+        let rewards: Vec<f32> = []
+        while true {
+            let logits = r.policy.predict(state.view_of(), width)
+            let action = draw_action(logits.data.view_of(), mut r.rng)
+            for k in 0..width { states.push(state[k]) }
+            actions.push(action)
+            let t = env.step(action)
+            rewards.push(t.reward)
+            total += t.reward
+            let Transition { state: next, terminated, truncated, .. } = move t
+            state = next
+            if terminated || truncated { break }
+        }
+        let returns = discounted_returns(rewards.view_of(), r.gamma)
+        for i in 0..returns.len() { weights.push(returns[i]) }
+    }
+    standardize(mut weights)
+
+    let g = Graph.new()
+    let vars = r.policy.params.bind(mut g)
+    let x = g.input(Tensor.from_vec([actions.len(), width], states))
+    let logits = r.policy.forward(mut g, vars.view_of(), x)
+    let log_probs = g.log_softmax(logits)
+    let picked = chosen(mut g, log_probs, actions.view_of())
+    let scale = g.input(column(move weights))
+    let weighted = g.mul(picked, scale)
+    let mean = g.mean(weighted)
+    let loss = g.scale(mean, -1.0)
+    g.backward(loss)
+    let grads = g.grads_of(vars.view_of())
+    r.optimizer.step(mut r.policy.params, grads.view_of())
+    total / r.episodes.to_f32()
+}

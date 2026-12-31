@@ -1,0 +1,260 @@
+namespace heme
+
+fn close(a: f32, b: f32, tolerance: f32) -> bool { (a - b).abs() <= tolerance }
+
+fn identical(a: Params, b: Params) -> bool {
+    if a.tensors.len() != b.tensors.len() { return false }
+    for i in 0..a.tensors.len() {
+        for k in 0..a.tensors[i].len() {
+            if std.f32.to_bits(a.tensors[i].data[k]) != std.f32.to_bits(b.tensors[i].data[k]) { return false }
+        }
+    }
+    true
+}
+
+fn small_gpt() -> CausalLm { .Gpt2(Gpt.new(.{ vocab: 23, context: 12, width: 16, heads: 2, layers: 2 }, 5)) }
+
+fn small_llama() -> CausalLm {
+    .Llama(Llama.new(.{ vocab: 23, context: 12, width: 16, hidden: 24, heads: 4, kv_heads: 2, head_width: 4, layers: 2 }, 5))
+}
+
+fn sequences() -> Dataset {
+    let d = Dataset { examples: [] }
+    let _ = d.add(Example { tokens: [1, 2, 3, 4, 5, 6] })
+    let _ = d.add(Example { tokens: [9, 8, 7, 6], masked: 2 })
+    let _ = d.add(Example { tokens: [4, 4, 2, 2, 1, 1, 3, 3] })
+    d
+}
+
+fn run_of(steps: u64) -> TrainConfig { TrainConfig { steps, batch_size: 2, accumulate: 2, lr: 0.01, seed: 3 } }
+
+fn steps(mut t: Trainer, data: Dataset, count: u64) -> f32 needs { std.tasks.Tasks } {
+    let loss: f32 = 0.0
+    for _i in 0..count { loss = t.train_step(data) }
+    loss
+}
+
+fn logits_of(t: Trainer, ids: [u64]) -> Tensor needs { std.tasks.Tasks } {
+    let g = Graph.new()
+    let vars = t.weights.freeze(mut g)
+    if t.lora is .Some(lora) {
+        let base = t.frozen.freeze(mut g)
+        lora.apply(mut g, mut base, vars.view_of())
+        vars = base
+    }
+    let logits = t.model.logits(mut g, vars.view_of(), ids, 1)
+    g.values[logits.id].dup()
+}
+
+fn optimized(kind: OptimizerKind) -> Tensor {
+    let params = Params.new()
+    let _ = params.add("p", Tensor.from_vec([2], [1.0, -2.0]))
+    let optimizer = Optimizer.new(kind, params, 0.1, 0.1)
+    let first: [f32; 3] = [0.5, 0.25, -1.0]
+    let second: [f32; 3] = [-1.0, 2.0, 0.5]
+    for i in 0..3u64 {
+        let grads: Vec<Tensor> = []
+        grads.push(Tensor.from_vec([2], [first[i], second[i]]))
+        optimizer.step(mut params, grads.view_of())
+    }
+    params.tensors[0].dup()
+}
+
+test "SGD, RMSprop and Adagrad match torch.optim" {
+    // Values from torch 2.14 for the same three gradients.
+    let sgd = optimized(.Sgd)
+    assert close(sgd.data[0], 0.863524, 0.00001) && close(sgd.data[1], -2.049548, 0.00001)
+    let rms = optimized(.RmsProp)
+    assert close(rms.data[0], 0.463627, 0.00001) && close(rms.data[1], -1.986538, 0.00001)
+    let adagrad = optimized(.Adagrad)
+    assert close(adagrad.data[0], 0.930554, 0.00001) && close(adagrad.data[1], -1.997105, 0.00001)
+}
+
+test "schedules warm up and then decay" {
+    let linear = Schedule { kind: .Linear, base: 1.0, warmup: 4, total: 12 }
+    assert close(linear.at(0), 0.25, 0.000001) && close(linear.at(3), 1.0, 0.000001)
+    assert close(linear.at(8), 0.5, 0.000001) && linear.at(12) == 0.0
+    let stepped = Schedule { kind: .Step, base: 1.0, total: 8 }
+    assert stepped.at(1) == 1.0 && stepped.at(2) == 0.5 && stepped.at(7) == 0.125
+    assert Schedule { kind: .Constant, base: 0.5, total: 3 }.at(100) == 0.5
+}
+
+test "accumulated micro-batches give the gradient of the whole batch" {
+    provide { std.tasks.PoolTasks } {
+        let data = sequences()
+        let config = TrainConfig { steps: 1, batch_size: 3, lr: 0.01, optimizer: .Sgd, clip: 0.0 }
+        let whole = Trainer.full(small_gpt(), config)
+        let parts = Trainer.full(small_gpt(), config)
+        let accumulator = GradAccumulator.new()
+        for i in 0..3u64 {
+            let batch = data.collate([i], 0)
+            let g = Graph.new()
+            let (loss, vars) = parts.forward(mut g, batch, true)
+            g.backward(loss)
+            let grads = g.grads_of(vars.view_of())
+            accumulator.add(grads.view_of(), batch.learned())
+        }
+        let g = Graph.new()
+        let (loss, vars) = whole.forward(mut g, data.collate([0, 1, 2], 0), true)
+        g.backward(loss)
+        let want = g.grads_of(vars.view_of())
+        let got = accumulator.take()
+        for i in 0..want.len() {
+            for k in 0..want[i].len() { assert close(got[i].data[k], want[i].data[k], 0.00001) }
+        }
+    }
+}
+
+test "batches are shuffled by seed, padded, and mask what is not learned" {
+    let order = epoch_order(20, 7, 0)
+    let again = epoch_order(20, 7, 0)
+    let next = epoch_order(20, 7, 1)
+    let seen: Vec<bool> = Vec.filled(20, false)
+    let same: u64 = 0
+    for i in 0..20u64 {
+        assert order[i] == again[i]
+        if order[i] == next[i] { same += 1 }
+        seen[order[i]] = true
+    }
+    assert same < 20
+    for i in 0..20u64 { assert seen[i] }
+
+    let data = sequences()
+    let batch = data.collate([1, 0], 0)
+    assert batch.rows == 2 && batch.time == 5
+    // Row 0 is [9, 8 | 7, 6]: predicting 8 is masked, then two targets, then padding.
+    let want: [u64; 5] = [IGNORE_INDEX, 7, 6, IGNORE_INDEX, IGNORE_INDEX]
+    for t in 0..5u64 { assert batch.targets[t] == want[t] }
+    assert batch.inputs[0] == 9 && batch.inputs[3] == 0
+    assert batch.learned() == 7
+    // Three examples in batches of two: the second batch of an epoch holds one.
+    assert data.batch_at(2, 1, 0, 0).rows == 2 && data.batch_at(2, 1, 1, 0).rows == 1
+    assert data.batch_at(2, 1, 2, 0).rows == 2
+}
+
+test "text and JSON lines become examples" {
+    let tokenizer = Tokenizer.train("the cat sat on the mat. the cat sat on the mat.", 300)
+    let lines = "{\"text\": \"the cat\"}\n\n{\"prompt\": \"the \", \"completion\": \"mat\"}\n"
+    let data = Dataset.from_jsonl(lines, tokenizer, 64, .Some(0))?
+    assert data.len() == 2
+    assert data.examples[0].masked == 0
+    assert data.examples[1].masked == tokenizer.encode("the ").len()
+    assert data.examples[1].tokens[data.examples[1].tokens.len() - 1] == 0
+
+    let ids: Vec<u64> = []
+    for i in 0..10u64 { ids.push(i) }
+    let windows = Dataset.from_tokens(ids.view_of(), 4)
+    assert windows.len() == 3
+    assert windows.examples[1].tokens[0] == 4 && windows.examples[2].tokens.len() == 2
+
+    for bad in ["{", "{\"prompt\": \"a\"}", "{\"label\": 1}"] {
+        let refused = false
+        let _ = Dataset.from_jsonl(bad, tokenizer, 64, .None) catch {
+            FormatError { .. } => {
+                refused = true
+                Dataset { examples: [] }
+            }
+        }
+        assert refused
+    }
+}
+
+test "new adapters change nothing, training changes only them, merging keeps the logits" {
+    provide { std.tasks.PoolTasks } {
+        let ids: [u64; 4] = [1, 2, 3, 4]
+        for kind in 0..2u64 {
+            let model = if kind == 0 { small_gpt() } else { small_llama() }
+            let original = Trainer.full(model.dup(), run_of(1))
+            let plain = logits_of(original, ids)
+            let targets = default_lora_targets(model)
+            let t = Trainer.adapters(model, LoraConfig { rank: 2, alpha: 4.0, targets }, run_of(4))?
+            let start = logits_of(t, ids)
+            for k in 0..plain.len() { assert start.data[k] == plain.data[k] }
+
+            let data = sequences()
+            let first = steps(mut t, data, 1)
+            let last = steps(mut t, data, 3)
+            assert last < first
+            assert identical(t.frozen, original.weights)
+            let adapted = logits_of(t, ids)
+            let moved = false
+            for k in 0..plain.len() {
+                if !close(adapted.data[k], plain.data[k], 0.001) { moved = true }
+            }
+            assert moved
+
+            // The saved files read back to the same adapter.
+            let .Some(lora) = t.lora else { assert false
+                return }
+            let config = parse_lora_config(lora.config_json("base"))?
+            let file = parse_safetensors(encode_safetensors(t.weights).view_of())?
+            let (_, loaded) = Lora.from_weights(t.model, t.frozen, move config, file)?
+            assert identical(loaded, t.weights)
+
+            let merged = Trainer.full(t.into_model(), run_of(1))
+            let after = logits_of(merged, ids)
+            for k in 0..adapted.len() { assert close(after.data[k], adapted.data[k], 0.0001) }
+        }
+    }
+}
+
+test "adapter settings that would be computed wrongly are refused" {
+    let good = "{\"peft_type\":\"LORA\",\"r\":2,\"lora_alpha\":4,\"target_modules\":[\"q_proj\"],\"bias\":\"none\",\"rank_pattern\":{},\"use_dora\":false}"
+    let config = parse_lora_config(good)?
+    assert config.rank == 2 && config.scale() == 2.0 && !config.rslora
+    for bad in [good.replace("false", "true"), good.replace("\"none\"", "\"all\""), good.replace("LORA", "IA3"),
+        good.replace("\"r\":2", "\"r\":0"), good.replace("[\"q_proj\"]", "\"all-linear\"")] {
+        let refused = false
+        let _ = parse_lora_config(bad) catch {
+            ModelError { .. } => {
+                refused = true
+                LoraConfig { rank: 1, alpha: 1.0, targets: [] }
+            }
+        }
+        assert refused
+    }
+}
+
+test "a resumed run is bit identical to an uninterrupted one" {
+    provide { std.tasks.PoolTasks } {
+        let data = sequences()
+        for kind in 0..2u64 {
+            let targets: Vec<str> = ["c_attn"]
+            let straight = if kind == 0 {
+                Trainer.full(small_gpt(), run_of(6))
+            } else {
+                Trainer.adapters(small_gpt(), LoraConfig { rank: 2, alpha: 2.0, targets: targets.clone() }, run_of(6))?
+            }
+            let halted = if kind == 0 {
+                Trainer.full(small_gpt(), run_of(6))
+            } else {
+                Trainer.adapters(small_gpt(), LoraConfig { rank: 2, alpha: 2.0, targets: targets.clone() }, run_of(6))?
+            }
+            let _ = steps(mut straight, data, 6)
+            let _ = steps(mut halted, data, 3)
+            let saved = encode_training_state(halted.weights, halted.optimizer, halted.step, halted.fingerprint(data))
+
+            // A new process: fresh weights and optimizer, then the checkpoint.
+            let resumed = if kind == 0 {
+                Trainer.full(small_gpt(), run_of(6))
+            } else {
+                Trainer.adapters(small_gpt(), LoraConfig { rank: 2, alpha: 2.0, targets: targets.clone() }, run_of(6))?
+            }
+            resumed.step = decode_training_state(saved.view_of(), mut resumed.weights, mut resumed.optimizer,
+                resumed.fingerprint(data))?
+            assert resumed.step == 3
+            let _ = steps(mut resumed, data, 3)
+            assert identical(resumed.weights, straight.weights)
+
+            let other = Trainer.full(small_gpt(), run_of(7))
+            let refused = false
+            try {
+                let _ = decode_training_state(saved.view_of(), mut other.weights, mut other.optimizer,
+                    other.fingerprint(data))?
+            } catch {
+                FormatError { .. } => refused = true
+            }
+            assert refused
+        }
+    }
+}

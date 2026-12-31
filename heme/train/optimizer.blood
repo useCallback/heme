@@ -1,0 +1,188 @@
+namespace heme
+
+// Optimizers and schedules for training loops that must be saved and resumed.
+
+/// The update rule of an [[Optimizer]], with PyTorch's defaults and formulas.
+@derive(Copy, Eq)
+pub enum OptimizerKind {
+    AdamW,
+    Sgd,
+    RmsProp,
+    Adagrad,
+}
+
+pub fn OptimizerKind.name(k: OptimizerKind) -> str {
+    match k {
+        .AdamW => "adamw"
+        .Sgd => "sgd"
+        .RmsProp => "rmsprop"
+        .Adagrad => "adagrad"
+    }
+}
+
+pub fn OptimizerKind.parse(name: str) -> Option<OptimizerKind> {
+    match name {
+        "adamw" => .Some(.AdamW)
+        "sgd" => .Some(.Sgd)
+        "rmsprop" => .Some(.RmsProp)
+        "adagrad" => .Some(.Adagrad)
+        _ => .None
+    }
+}
+
+/// One optimizer of any kind. `adam` holds the learning rate, the weight decay,
+/// the update count and the two state tensors per parameter, which each kind
+/// uses in its own way: AdamW's moments, SGD's velocity (`m`), RMSprop's square
+/// average and Adagrad's sum of squares (both `v`).
+pub struct Optimizer {
+    pub kind: OptimizerKind
+    pub adam: AdamW
+    /// SGD only.
+    pub momentum: f32
+}
+
+/// `torch.optim`'s defaults apart from `weight_decay`, which is given here.
+pub fn Optimizer.new(kind: OptimizerKind, params: Params, lr: f32, weight_decay: f32) -> Optimizer {
+    let adam = AdamW.new(params, lr)
+    adam.weight_decay = weight_decay
+    let momentum: f32 = 0.0
+    match kind {
+        .AdamW => {}
+        .Sgd => momentum = 0.9
+        .RmsProp => adam.beta2 = 0.99
+        .Adagrad => adam.eps = 0.0000000001
+    }
+    Optimizer { kind, adam, momentum }
+}
+
+pub fn Optimizer.step(mut o: Optimizer, mut params: Params, grads: [Tensor]) {
+    if o.kind == .AdamW {
+        o.adam.step(mut params, grads)
+        return
+    }
+    assert grads.len() == params.tensors.len()
+    o.adam.steps += 1
+    let lr = o.adam.lr
+    let decay = o.adam.weight_decay
+    let eps = o.adam.eps
+    let alpha = o.adam.beta2
+    for i in 0..params.tensors.len() {
+        assert grads[i].len() == params.tensors[i].len()
+        for k in 0..params.tensors[i].len() {
+            // These three add the decay to the gradient; AdamW does not.
+            let g = grads[i].data[k] + decay * params.tensors[i].data[k]
+            let change = match o.kind {
+                .Sgd => {
+                    let velocity = o.momentum * o.adam.m[i].data[k] + g
+                    o.adam.m[i].data[k] = velocity
+                    velocity
+                }
+                .RmsProp => {
+                    let average = alpha * o.adam.v[i].data[k] + (1.0 - alpha) * g * g
+                    o.adam.v[i].data[k] = average
+                    g / (average.sqrt() + eps)
+                }
+                _ => {
+                    let total = o.adam.v[i].data[k] + g * g
+                    o.adam.v[i].data[k] = total
+                    g / (total.sqrt() + eps)
+                }
+            }
+            params.tensors[i].data[k] -= lr * change
+        }
+    }
+}
+
+/// How the learning rate changes over the updates.
+@derive(Copy, Eq)
+pub enum ScheduleKind {
+    Constant,
+    /// Down in a straight line to the floor.
+    Linear,
+    /// Down along half a cosine to the floor ([[cosine_lr]]).
+    Cosine,
+    /// Halved after each quarter of the run.
+    Step,
+}
+
+pub fn ScheduleKind.name(k: ScheduleKind) -> str {
+    match k {
+        .Constant => "constant"
+        .Linear => "linear"
+        .Cosine => "cosine"
+        .Step => "step"
+    }
+}
+
+pub fn ScheduleKind.parse(name: str) -> Option<ScheduleKind> {
+    match name {
+        "constant" => .Some(.Constant)
+        "linear" => .Some(.Linear)
+        "cosine" => .Some(.Cosine)
+        "step" => .Some(.Step)
+        _ => .None
+    }
+}
+
+/// A learning rate as a function of the update number. Every kind warms up in a
+/// straight line over the first `warmup` updates.
+@derive(Copy)
+pub struct Schedule {
+    pub kind: ScheduleKind
+    pub base: f32
+    pub floor: f32 = 0.0
+    pub warmup: u64 = 0
+    pub total: u64
+}
+
+/// The rate of update `step`, counted from 0.
+pub fn Schedule.at(s: Schedule, step: u64) -> f32 {
+    if step < s.warmup { return s.base * (step + 1).to_f32() / s.warmup.to_f32() }
+    match s.kind {
+        .Constant => s.base
+        .Linear => {
+            if step >= s.total || s.total <= s.warmup { return s.floor }
+            let left = (s.total - step).to_f32() / (s.total - s.warmup).to_f32()
+            s.floor + (s.base - s.floor) * left
+        }
+        .Cosine => cosine_lr(step, s.warmup, s.total, s.base, s.floor)
+        .Step => {
+            let quarter = if s.total < 4 { 1 } else { s.total / 4 }
+            let rate = s.base
+            for _i in 0..(step / quarter) { rate *= 0.5 }
+            if rate < s.floor { s.floor } else { rate }
+        }
+    }
+}
+
+/// Gradient accumulation. Micro-batches are weighted by how many targets they
+/// hold, so the result equals the gradient of one large batch.
+pub struct GradAccumulator {
+    pub sums: Vec<Tensor>
+    pub weight: u64
+}
+
+pub fn GradAccumulator.new() -> GradAccumulator { GradAccumulator { sums: [], weight: 0 } }
+
+/// Adds the gradients of a mean loss over `count` targets.
+pub fn GradAccumulator.add(mut a: GradAccumulator, grads: [Tensor], count: u64) {
+    let k = count.to_f32()
+    if a.sums.len() == 0 {
+        for i in 0..grads.len() { a.sums.push(grads[i].scale(k)) }
+    } else {
+        assert grads.len() == a.sums.len()
+        for i in 0..grads.len() { a.sums[i].add_in_place(grads[i].scale(k)) }
+    }
+    a.weight += count
+}
+
+/// The mean gradient, leaving the accumulator empty.
+pub fn GradAccumulator.take(mut a: GradAccumulator) -> Vec<Tensor> {
+    assert a.weight > 0
+    let k = 1.0 / a.weight.to_f32()
+    let out: Vec<Tensor> = []
+    for i in 0..a.sums.len() { out.push(a.sums[i].scale(k)) }
+    a.sums.clear()
+    a.weight = 0
+    out
+}

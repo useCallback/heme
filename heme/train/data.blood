@@ -1,0 +1,166 @@
+namespace heme
+
+// Training data: token sequences, shuffled by seed into padded batches.
+
+/// One sequence. The first `masked` tokens are context: they are read but never
+/// predicted.
+pub struct Example {
+    pub tokens: Vec<u64>
+    pub masked: u64 = 0
+}
+
+pub struct Dataset {
+    pub examples: Vec<Example>
+}
+
+/// `rows` sequences of `time` ids each, row by row. A target is the token after
+/// its input, or [[IGNORE_INDEX]] where nothing is to be learned.
+pub struct Batch {
+    pub inputs: Vec<u64>
+    pub targets: Vec<u64>
+    pub rows: u64
+    pub time: u64
+}
+
+/// The number of targets that count towards the loss.
+pub fn Batch.learned(b: Batch) -> u64 {
+    let n: u64 = 0
+    for i in 0..b.targets.len() {
+        if b.targets[i] != IGNORE_INDEX { n += 1 }
+    }
+    n
+}
+
+pub fn Dataset.len(d: Dataset) -> u64 { d.examples.len() }
+
+/// Number of tokens in all examples.
+pub fn Dataset.tokens(d: Dataset) -> u64 {
+    let n: u64 = 0
+    for i in 0..d.examples.len() { n += d.examples[i].tokens.len() }
+    n
+}
+
+/// Adds a sequence, unless it has nothing to predict.
+pub fn Dataset.add(mut d: Dataset, move example: Example) -> bool {
+    if example.tokens.len() < 2 || example.masked >= example.tokens.len() { return false }
+    d.examples.push(example)
+    true
+}
+
+/// Cuts one long stream of tokens into sequences of up to `context + 1`, which
+/// overlap by one token so that every token but the first is predicted once.
+pub fn Dataset.from_tokens(tokens: [u64], context: u64) -> Dataset {
+    assert context > 0
+    let out = Dataset { examples: [] }
+    let at: u64 = 0
+    while at + 1 < tokens.len() {
+        let end = if at + context + 1 < tokens.len() { at + context + 1 } else { tokens.len() }
+        let _ = out.add(Example { tokens: tokens[at..end].to_vec() })
+        at += context
+    }
+    out
+}
+
+fn string_field(root: std.json.Value, key: str) -> Option<str> {
+    let value = root.get(key) catch { NotFound { .. } => { return .None } }
+    match value.as_str() {
+        .Some(s) => .Some(s.clone())
+        .None => .None
+    }
+}
+
+/// Reads JSON lines, each `{"text": ...}` or `{"prompt": ..., "completion": ...}`.
+/// Only the completion is learned. `eos` ends each example, and one longer than
+/// `context` is cut at the end.
+pub fn Dataset.from_jsonl(text: str, tokenizer: Tokenizer, context: u64, eos: Option<u64>) -> Dataset
+    fails { FormatError } {
+    assert context > 0
+    let out = Dataset { examples: [] }
+    let lines = text.lines()
+    for n in 0..lines.len() {
+        if lines[n].trim().is_empty() { continue }
+        let at = n + 1
+        let line = lines[n].clone()
+        let root = std.json.Value.parse(line) catch {
+            std.json.Bad { .. } => { fail FormatError { message: "line $at is not valid JSON" } }
+        }
+        let tokens: Vec<u64> = []
+        let masked: u64 = 0
+        if string_field(root, "text") is .Some(whole) {
+            tokens = tokenizer.encode(whole)
+        } else {
+            let .Some(prompt) = string_field(root, "prompt") else {
+                fail FormatError { message: "line $at has neither `text` nor `prompt`" }
+            }
+            let .Some(completion) = string_field(root, "completion") else {
+                fail FormatError { message: "line $at has a `prompt` but no `completion`" }
+            }
+            tokens = tokenizer.encode(prompt)
+            masked = tokens.len()
+            let rest = tokenizer.encode(completion)
+            for i in 0..rest.len() { tokens.push(rest[i]) }
+        }
+        if eos is .Some(id) { tokens.push(id) }
+        if tokens.len() > context + 1 { tokens.truncate(context + 1) }
+        let _ = out.add(Example { tokens, masked })
+    }
+    out
+}
+
+/// The order of the examples in one epoch, a shuffle fixed by seed and epoch.
+pub fn epoch_order(count: u64, seed: u64, epoch: u64) -> Vec<u64> {
+    let order: Vec<u64> = []
+    for i in 0..count { order.push(i) }
+    let rng = Rng.new(mix(seed, epoch))
+    let i = count
+    while i > 1 {
+        i -= 1
+        let j = rng.below(i + 1)
+        let held = order[i]
+        order[i] = order[j]
+        order[j] = held
+    }
+    order
+}
+
+@overflow(wrap)
+fn mix(seed: u64, epoch: u64) -> u64 { seed * 0x9e3779b97f4a7c15 + epoch * 0xd1b54a32d192ed03 }
+
+/// Pads the chosen examples on the right to the longest of them. In a causal
+/// model, positions before the padding are unaffected by it.
+pub fn Dataset.collate(d: Dataset, chosen: [u64], pad: u64) -> Batch {
+    let time: u64 = 0
+    for i in 0..chosen.len() {
+        let n = d.examples[chosen[i]].tokens.len() - 1
+        if n > time { time = n }
+    }
+    let inputs: Vec<u64> = []
+    let targets: Vec<u64> = []
+    for i in 0..chosen.len() {
+        let at = chosen[i]
+        let length = d.examples[at].tokens.len()
+        let masked = d.examples[at].masked
+        for t in 0..time {
+            if t + 1 < length {
+                inputs.push(d.examples[at].tokens[t])
+                targets.push(if t + 1 < masked { IGNORE_INDEX } else { d.examples[at].tokens[t + 1] })
+            } else {
+                inputs.push(pad)
+                targets.push(IGNORE_INDEX)
+            }
+        }
+    }
+    Batch { inputs, targets, rows: chosen.len(), time }
+}
+
+/// Batch number `index` of an endless run of shuffled epochs; the last batch of
+/// an epoch may be smaller. It depends only on the arguments, so a resumed run
+/// sees the same batches.
+pub fn Dataset.batch_at(d: Dataset, size: u64, seed: u64, index: u64, pad: u64) -> Batch {
+    assert size > 0 && d.len() > 0
+    let per_epoch = (d.len() + size - 1) / size
+    let order = epoch_order(d.len(), seed, index / per_epoch)
+    let start = (index % per_epoch) * size
+    let end = if start + size < d.len() { start + size } else { d.len() }
+    d.collate(order.view_of()[start..end], pad)
+}

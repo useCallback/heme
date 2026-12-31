@@ -1,0 +1,101 @@
+# Training
+
+## Command
+
+```sh
+heme finetune <model dir> <data> <out dir>              # every weight
+heme finetune <model dir> <data> <out dir> --lora 8     # LoRA adapters only
+heme merge <model dir> <adapter dir> <out dir>          # adapter into the model
+```
+
+The model directory is a Hugging Face one (GPT-2, LLaMA, Mistral, Qwen2) with a
+`tokenizer.json` that Heme can read (byte-level BPE).
+
+Data ending in `.jsonl` holds one example per line, either `{"text": "..."}` or
+`{"prompt": "...", "completion": "..."}`; only the completion is learned, and the
+model's end-of-sequence token is appended. Any other file is read as one text and
+cut into windows.
+
+| Option | Default | |
+|---|---|---|
+| `--steps N` | 100 | optimizer updates |
+| `--batch N` | 4 | sequences per micro-batch |
+| `--accumulate N` | 1 | micro-batches per update |
+| `--length N` | context, at most 256 | tokens per sequence; longer examples are cut at the end |
+| `--lr X` | 0.00005, with LoRA 0.001 | |
+| `--warmup N` | steps / 20 | |
+| `--schedule S` | `linear` | `constant`, `linear`, `cosine`, `step` |
+| `--optimizer O` | `adamw` | `adamw`, `sgd`, `rmsprop`, `adagrad` |
+| `--weight-decay X` | 0.01 | |
+| `--clip X` | 1.0 | gradient norm limit; 0 turns it off |
+| `--seed N` | 0 | shuffling and adapter initialisation |
+| `--save-every N` | 100 | updates between checkpoints |
+| `--stop-after N` | | stop early and continue in a later run |
+| `--lora R` | | adapter rank |
+| `--alpha A` | R | adapter scale is A / R |
+| `--targets a,b` | `c_attn` (GPT-2), `q_proj,v_proj` | module names to adapt |
+| `--merge` | | also write the merged model to `<out dir>/merged` |
+
+Without `--lora` the output is a model directory. With it, the output is
+`adapter_config.json` and `adapter_model.safetensors`, which PEFT loads:
+
+```python
+model = PeftModel.from_pretrained(AutoModelForCausalLM.from_pretrained("model"), "out")
+```
+
+## Checkpoints
+
+`<out dir>/checkpoint.safetensors` holds the trained weights, the optimizer state
+and the step count, and is replaced atomically. Running the same command again
+continues from it, and the result is bit for bit what one uninterrupted run on
+the same machine and build gives. A run with other settings, data size or model
+shape is refused. The fingerprint does not cover the data's contents or the
+model's weights, so keep both unchanged. Delete the file to start over.
+
+A full fine-tuning checkpoint is three times the size of the weights.
+
+## Library
+
+`Trainer.full` and `Trainer.adapters` take a loaded model and a `TrainConfig`;
+`train_step` takes a `Dataset`; `into_model` returns the result with any adapters
+merged. The pieces work on their own:
+
+| | |
+|---|---|
+| `Lora.inject`, `Lora.apply`, `Lora.merge`, `Lora.save`, `load_lora` | adapters |
+| `Dataset.from_jsonl`, `from_tokens`, `batch_at`, `collate` | batches; batch `i` depends only on the seed and `i` |
+| `Optimizer`, `Schedule`, `GradAccumulator` | the update |
+| `encode_training_state`, `decode_training_state` | checkpoints for your own loop |
+
+## Reinforcement learning
+
+| | |
+|---|---|
+| `Environment` | the trait to implement for your own task |
+| `CartPole`, `GridWorld` | built-in environments |
+| `Reinforce.update` | policy gradient with a mean baseline |
+| `Dqn.episode` | Q-learning with a replay buffer and target network |
+| `Ppo.update` | clipped PPO with a critic and GAE |
+| `greedy_episode` | play without exploring |
+
+```sh
+blood run heme_examples.rl.main
+```
+
+PPO on the cart-pole: the mean episode reward was 26 after the first update and
+reached the maximum of 500 at the eleventh of 30, in about 6 seconds on the
+development machine.
+
+## Checked against PEFT and PyTorch
+
+`tools/lora_check.py` (see [testing.md](testing.md)) builds tiny GPT-2 and LLaMA
+models and compares logits: PEFT adapters applied and merged by Heme, Heme's
+adapters loaded by PEFT, and five AdamW updates made by both, for adapters and
+for all weights.
+
+## Not supported
+
+- DoRA, adapter biases, per-module ranks, adapters on the embedding or output
+  layer, and adapter dropout (training runs without dropout).
+- `heme generate` does not load adapters: merge first.
+- Mixed precision and GPU training: everything trains in f32 on the CPU.

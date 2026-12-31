@@ -10,6 +10,10 @@
   BERT and ViT (loading Hugging Face checkpoints) and a small CNN. Outputs and
   gradients are compared with PyTorch and Transformers. ONNX export covers
   convolution and pooling.
+- Training: `heme finetune` (all weights, or LoRA in PEFT's format) and
+  `heme merge`, resumable checkpoints, gradient accumulation, RMSprop, Adagrad,
+  schedules, a shuffled batch loader for text and JSON lines, and reinforcement
+  learning (REINFORCE, DQN, PPO, cart-pole and grid world).
 - `Engine`: inference without the autograd graph, int8 weights, continuous
   batching, reusable sessions. SmolLM2 generation went from 1.5 s a token to
   about 26 tokens a second (53 with int8).

@@ -1,0 +1,61 @@
+namespace heme
+
+// A training checkpoint is one safetensors file, replaced atomically, holding the
+// trained weights, the optimizer's state, both step counts and a fingerprint of
+// the run's settings. Resuming from it continues bit for bit.
+
+const FINGERPRINT: str = "fingerprint:"
+
+/// A count as two exactly representable f32 halves.
+fn count_tensor(n: u64) -> Tensor {
+    assert n < 0x1000000000000
+    Tensor.from_vec([2], [(n >> 24).to_f32(), (n & 0xffffff).to_f32()])
+}
+
+fn saved_count(file: Params, name: str) -> u64 fails { FormatError } {
+    let .Some(at) = file.find(name) else { fail FormatError { message: "checkpoint lacks $name" } }
+    if file.tensors[at].len() != 2 { fail FormatError { message: "checkpoint: bad $name" } }
+    let high = file.tensors[at].data[0].to_u64()
+    let low = file.tensors[at].data[1].to_u64()
+    (high << 24) | (low & 0xffffff)
+}
+
+/// Serializes the state of a run after `step` steps.
+pub fn encode_training_state(weights: Params, optimizer: Optimizer, step: u64, fingerprint: str) -> Vec<u8> {
+    let file = Params.new()
+    let _ = file.add("step", count_tensor(step))
+    let _ = file.add("updates", count_tensor(optimizer.adam.steps))
+    let _ = file.add("$FINGERPRINT$fingerprint", Tensor.zeros([0]))
+    for i in 0..weights.names.len() {
+        let name = weights.names[i].clone()
+        let _ = file.add("weight.$name", weights.tensors[i].dup())
+        let _ = file.add("first.$name", optimizer.adam.m[i].dup())
+        let _ = file.add("second.$name", optimizer.adam.v[i].dup())
+    }
+    encode_safetensors(file)
+}
+
+fn restore(file: Params, name: str, shape: [u64]) -> Tensor fails { FormatError } {
+    let .Some(at) = file.find(name) else { fail FormatError { message: "checkpoint lacks $name" } }
+    if !shape_eq(file.tensors[at].shape, shape) { fail FormatError { message: "checkpoint: shape mismatch for $name" } }
+    file.tensors[at].dup()
+}
+
+/// Restores `weights` and `optimizer`, which must be freshly built for the same
+/// run, and returns the number of steps done.
+pub fn decode_training_state(bytes: [u8], mut weights: Params, mut optimizer: Optimizer, fingerprint: str) -> u64
+    fails { FormatError } {
+    let file = parse_safetensors(bytes)?
+    if file.find("$FINGERPRINT$fingerprint") is .None {
+        fail FormatError { message: "the checkpoint was made with other settings, data or model" }
+    }
+    for i in 0..weights.names.len() {
+        let name = weights.names[i].clone()
+        let shape = weights.tensors[i].shape.clone()
+        weights.tensors[i] = restore(file, "weight.$name", shape.view_of())?
+        optimizer.adam.m[i] = restore(file, "first.$name", shape.view_of())?
+        optimizer.adam.v[i] = restore(file, "second.$name", shape.view_of())?
+    }
+    optimizer.adam.steps = saved_count(file, "updates")?
+    saved_count(file, "step")?
+}

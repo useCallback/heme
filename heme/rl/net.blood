@@ -1,0 +1,81 @@
+namespace heme
+
+// What the reinforcement learning methods share: a small network and the
+// tensors they feed it.
+
+/// A multilayer perceptron with tanh between its layers.
+pub struct PolicyNet {
+    pub params: Params
+    pub layers: Vec<Linear>
+}
+
+/// `sizes` lists the widths from input to output. The last layer's weights are
+/// scaled by `output_gain`; a small one starts a policy near uniform.
+pub fn PolicyNet.new(sizes: [u64], output_gain: f32, mut rng: Rng) -> PolicyNet {
+    assert sizes.len() >= 2
+    let params = Params.new()
+    let layers: Vec<Linear> = []
+    for i in 0..(sizes.len() - 1) {
+        let gain: f32 = if i + 2 == sizes.len() { output_gain } else { 1.0 }
+        let std_dev = gain / sizes[i].to_f32().sqrt()
+        layers.push(Linear.new(mut params, "layers.$i", sizes[i], sizes[i + 1], std_dev, mut rng))
+    }
+    PolicyNet { params, layers }
+}
+
+/// `x` is `[batch, inputs]`; `vars` are the bound or frozen parameters.
+pub fn PolicyNet.forward(m: PolicyNet, mut g: Graph, vars: [Var], x: Var) -> Var needs { std.tasks.Tasks } {
+    let y = x
+    for i in 0..m.layers.len() {
+        y = m.layers[i].forward(mut g, vars, y)
+        if i + 1 < m.layers.len() { y = g.tanh(y) }
+    }
+    y
+}
+
+/// The outputs for rows of `width` observations, without gradients.
+pub fn PolicyNet.predict(m: PolicyNet, states: [f32], width: u64) -> Tensor needs { std.tasks.Tasks } {
+    let g = Graph.new()
+    let vars = m.params.freeze(mut g)
+    let x = g.input(Tensor.from_vec([states.len() / width, width], states.to_vec()))
+    let y = m.forward(mut g, vars.view_of(), x)
+    g.values[y.id].dup()
+}
+
+/// Column `actions[i]` of each row `i` of `table`, as `[rows, 1]`.
+pub fn chosen(mut g: Graph, table: Var, actions: [u64]) -> Var needs { std.tasks.Tasks } {
+    let columns = g.values[table.id].shape[1]
+    let mask = Tensor.zeros([actions.len(), columns])
+    for i in 0..actions.len() { mask.data[i * columns + actions[i]] = 1.0 }
+    let selected = g.input(mask)
+    let only = g.mul(table, selected)
+    let ones = g.input(Tensor.ones([columns, 1]))
+    g.matmul(only, ones)
+}
+
+/// `[values.len(), 1]`.
+pub fn column(move values: Vec<f32>) -> Tensor {
+    let rows = values.len()
+    Tensor.from_vec([rows, 1], values)
+}
+
+/// Draws an action with the probabilities a row of logits gives.
+pub fn draw_action(logits: [f32], mut rng: Rng) -> u64 {
+    sample(logits, Sampling { temperature: 1.0 }, mut rng)
+}
+
+/// The total reward of one episode taking the network's best action each step.
+pub fn greedy_episode<E: Environment>(net: PolicyNet, mut env: E, mut rng: Rng) -> f32 needs { std.tasks.Tasks } {
+    let state = env.reset(mut rng)
+    let total: f32 = 0.0
+    while true {
+        let out = net.predict(state.view_of(), state.len())
+        let action = sample(out.data.view_of(), Sampling { temperature: 0.0 }, mut rng)
+        let t = env.step(action)
+        total += t.reward
+        let Transition { state: next, terminated, truncated, .. } = move t
+        state = next
+        if terminated || truncated { break }
+    }
+    total
+}

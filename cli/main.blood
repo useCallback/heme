@@ -4,6 +4,11 @@ const USAGE: str = """
 usage: heme <command>
 
   train <text file> <model dir> [steps]     train a language model on your text
+  finetune <model dir> <data> <out dir>     train an existing model further (.jsonl or text)
+      --lora RANK --alpha A --targets a,b --merge --steps N --batch N --accumulate N
+      --lr X --warmup N --schedule S --optimizer O --weight-decay X --clip X --seed N
+      --length N --save-every N --stop-after N
+  merge <model dir> <adapter dir> <out dir>  add a PEFT LoRA adapter into its model
   generate <model dir> <prompt> [tokens]    continue a prompt (GPT-2, LLaMA, Mistral, Qwen2)
       --int8 --temperature T --top-k N --top-p P --min-p P --repeat-penalty R --seed N
   serve <model dir> [port] [--int8]         OpenAI-compatible server on 127.0.0.1
@@ -32,6 +37,8 @@ fn dispatch(args: Vec<str>) -> u8
                 let steps = count_argument(args.view_of(), 500)?
                 heme_cli.train.fit(args[1].clone(), args[2].clone(), steps)?
             }
+            "finetune" => heme_cli.finetune(heme_cli.parse_finetune(args.view_of())?)?
+            "merge" if args.len() == 4 => heme_cli.merge(args[1].clone(), args[2].clone(), args[3].clone())?
             "generate" if args.len() >= 3 => heme_cli.generate(heme_cli.parse_generate(args.view_of())?)?
             "serve" if args.len() >= 2 => {
                 let int8 = args[args.len() - 1] == "--int8"

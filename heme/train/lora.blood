@@ -1,0 +1,259 @@
+namespace heme
+
+// LoRA (low-rank adapters) for GPT-2 and the LLaMA family, in Hugging Face PEFT's
+// format. The model is not rewritten: the forward pass is given
+// `weight + scale * B @ A` in place of each adapted weight, and autograd carries
+// the gradient back to A and B alone.
+
+const PREFIX: str = "base_model.model."
+
+/// The settings of `adapter_config.json`.
+pub struct LoraConfig {
+    pub rank: u64
+    pub alpha: f32
+    /// Module names, or their last parts, such as `q_proj` or `c_attn`.
+    pub targets: Vec<str>
+    /// Divide alpha by the square root of the rank instead of the rank.
+    pub rslora: bool = false
+}
+
+pub fn LoraConfig.scale(c: LoraConfig) -> f32 {
+    let rank = c.rank.to_f32()
+    c.alpha / (if c.rslora { rank.sqrt() } else { rank })
+}
+
+/// PEFT's default target modules for the model's family.
+pub fn default_lora_targets(model: CausalLm) -> Vec<str> {
+    match model {
+        .Gpt2(_) => ["c_attn"]
+        .Llama(_) => ["q_proj", "v_proj"]
+    }
+}
+
+/// One adapted weight: indices into the model's parameters and into the adapters.
+@derive(Copy)
+pub struct LoraTarget {
+    pub weight: u64
+    pub a: u64
+    pub b: u64
+}
+
+/// Where the adapters go. Their weights are a separate [[Params]], the only
+/// thing training changes.
+pub struct Lora {
+    pub config: LoraConfig
+    pub targets: Vec<LoraTarget>
+    /// GPT-2's `Conv1D` weights are `[in, out]`, so the update is transposed.
+    pub fan_in_fan_out: bool
+}
+
+/// A module that can carry an adapter.
+struct Module {
+    name: str
+    weight: u64
+    inputs: u64
+    outputs: u64
+}
+
+fn add_module(mut out: Vec<Module>, params: Params, name: str, weight: u64, conv1d: bool) {
+    let rows = params.tensors[weight].shape[0]
+    let cols = params.tensors[weight].shape[1]
+    let inputs = if conv1d { rows } else { cols }
+    let outputs = if conv1d { cols } else { rows }
+    out.push(Module { name: name.clone(), weight, inputs, outputs })
+}
+
+/// Every linear layer inside the blocks, by its Transformers module name.
+fn modules(model: CausalLm, params: Params) -> Vec<Module> {
+    let out: Vec<Module> = []
+    match model {
+        .Gpt2(gpt) => {
+            for i in 0..gpt.blocks.len() {
+                let block = gpt.blocks[i]
+                let at = "transformer.h.$i"
+                add_module(mut out, params, "$at.attn.c_attn", block.attn.qkv.weight, true)
+                add_module(mut out, params, "$at.attn.c_proj", block.attn.proj.weight, true)
+                add_module(mut out, params, "$at.mlp.c_fc", block.fc.weight, true)
+                add_module(mut out, params, "$at.mlp.c_proj", block.out.weight, true)
+            }
+        }
+        .Llama(llama) => {
+            for i in 0..llama.layers.len() {
+                let layer = llama.layers[i]
+                let at = "model.layers.$i"
+                add_module(mut out, params, "$at.self_attn.q_proj", layer.q.weight, false)
+                add_module(mut out, params, "$at.self_attn.k_proj", layer.k.weight, false)
+                add_module(mut out, params, "$at.self_attn.v_proj", layer.v.weight, false)
+                add_module(mut out, params, "$at.self_attn.o_proj", layer.o.weight, false)
+                add_module(mut out, params, "$at.mlp.gate_proj", layer.gate.weight, false)
+                add_module(mut out, params, "$at.mlp.up_proj", layer.up.weight, false)
+                add_module(mut out, params, "$at.mlp.down_proj", layer.down.weight, false)
+            }
+        }
+    }
+    out
+}
+
+/// PEFT's matching: the whole module name, or its last dotted parts.
+fn matches(name: str, targets: [str]) -> bool {
+    for i in 0..targets.len() {
+        let target = targets[i].clone()
+        if name == target || name.ends_with(".$target") { return true }
+    }
+    false
+}
+
+/// Places adapters on the targeted modules of `model`, whose weights are
+/// `params`, and returns them with their initial values: A uniform as PEFT
+/// draws it, B zero, so the model starts out unchanged.
+pub fn Lora.inject(model: CausalLm, params: Params, move config: LoraConfig, seed: u64) -> (Lora, Params)
+    fails { ModelError } {
+    if config.rank == 0 || config.rank > 4096 { fail ModelError { message: "the LoRA rank must be 1 to 4096" } }
+    let fan_in_fan_out = match model {
+        .Gpt2(_) => true
+        .Llama(_) => false
+    }
+    let rng = Rng.new(seed)
+    let adapters = Params.new()
+    let targets: Vec<LoraTarget> = []
+    let found = modules(model, params)
+    for i in 0..found.len() {
+        if !matches(found[i].name, config.targets.view_of()) { continue }
+        let name = found[i].name.clone()
+        let inputs = found[i].inputs
+        // PEFT's `kaiming_uniform_(a=sqrt(5))` comes to this bound.
+        let bound = 1.0 / inputs.to_f32().sqrt()
+        let down = Tensor.zeros([config.rank, inputs])
+        for k in 0..down.len() { down.data[k] = (2.0 * rng.uniform() - 1.0) * bound }
+        let a = adapters.add("$PREFIX$name.lora_A.weight", down)
+        let b = adapters.add("$PREFIX$name.lora_B.weight", Tensor.zeros([found[i].outputs, config.rank]))
+        targets.push(LoraTarget { weight: found[i].weight, a, b })
+    }
+    if targets.len() == 0 { fail ModelError { message: "no module of this model matches the LoRA targets" } }
+    (Lora { config, targets, fan_in_fan_out }, adapters)
+}
+
+/// Replaces the variables of adapted weights with `weight + scale * B @ A`.
+/// `vars` are the model's parameters and `adapters` those of the adapters.
+pub fn Lora.apply(lora: Lora, mut g: Graph, mut vars: Vec<Var>, adapters: [Var]) needs { std.tasks.Tasks } {
+    let scale = lora.config.scale()
+    for i in 0..lora.targets.len() {
+        let t = lora.targets[i]
+        let product = g.matmul(adapters[t.b], adapters[t.a])
+        let shaped = if lora.fan_in_fan_out { g.permute(product, [1, 0]) } else { product }
+        let delta = g.scale(shaped, scale)
+        vars[t.weight] = g.add(vars[t.weight], delta)
+    }
+}
+
+/// Adds the adapters into the model's weights, after which they are not needed.
+pub fn Lora.merge(lora: Lora, adapters: Params, mut params: Params) needs { std.tasks.Tasks } {
+    let scale = lora.config.scale()
+    for i in 0..lora.targets.len() {
+        let t = lora.targets[i]
+        let product = adapters.tensors[t.b].matmul(adapters.tensors[t.a])
+        let delta = if lora.fan_in_fan_out { product.t() } else { product }
+        params.tensors[t.weight].add_in_place(delta.scale(scale))
+    }
+}
+
+/// `adapter_config.json` as PEFT reads it.
+pub fn Lora.config_json(lora: Lora, base_model: str) -> str {
+    let c = lora.config
+    let names: Vec<str> = []
+    for i in 0..c.targets.len() { names.push(std.json.encode(c.targets[i].clone())) }
+    let list = std.text.join(names, ",")
+    let base = std.json.encode(base_model.clone())
+    "{\"peft_type\":\"LORA\",\"task_type\":\"CAUSAL_LM\",\"base_model_name_or_path\":$base,\"r\":${c.rank},\"lora_alpha\":${c.alpha},\"lora_dropout\":0.0,\"target_modules\":[$list],\"fan_in_fan_out\":${lora.fan_in_fan_out},\"bias\":\"none\",\"use_rslora\":${c.rslora},\"inference_mode\":true}"
+}
+
+/// Writes `adapter_config.json` and `adapter_model.safetensors` to `dir`.
+pub fn Lora.save(lora: Lora, adapters: Params, dir: str, base_model: str)
+    needs { std.sys.Fs } fails { std.sys.IoError } {
+    std.sys.Fs.make_dir_all(dir)?
+    std.sys.write_text("$dir/adapter_config.json", lora.config_json(base_model))?
+    save_safetensors("$dir/adapter_model.safetensors", adapters)?
+}
+
+fn config_flag(root: std.json.Value, key: str) -> bool {
+    let value = root.get(key) catch { NotFound { .. } => { return false } }
+    value.as_bool() ?? false
+}
+
+/// Whether `key` is present and holds something that changes the computation.
+fn config_used(root: std.json.Value, key: str) -> bool {
+    let value = root.get(key) catch { NotFound { .. } => { return false } }
+    match value {
+        .Null => false
+        .Bool { value } => value
+        .List { items } => items.len() > 0
+        .Object { keys, values } => keys.len() > 0
+        _ => true
+    }
+}
+
+/// Reads the settings in `adapter_config.json`, refusing those that are not
+/// computed here rather than giving other logits than PEFT would.
+pub fn parse_lora_config(text: str) -> LoraConfig fails { ModelError } {
+    let root = std.json.Value.parse(text) catch {
+        std.json.Bad { .. } => { fail ModelError { message: "adapter_config.json is not valid JSON" } }
+    }
+    let kind = root.get("peft_type") catch { NotFound { .. } => { fail ModelError { message: "no peft_type" } } }
+    if (kind.as_str() ?? "") != "LORA" { fail ModelError { message: "only LoRA adapters are supported" } }
+    for key in ["use_dora", "rank_pattern", "alpha_pattern", "modules_to_save", "layers_to_transform",
+        "exclude_modules", "use_qalora", "trainable_token_indices", "target_parameters", "lora_bias"] {
+        if config_used(root, key) { fail ModelError { message: "adapter_config.json: $key is not supported" } }
+    }
+    let bias = root.get("bias") catch { NotFound { .. } => { std.json.Value.parse("\"none\"") ?? .Null } }
+    if (bias.as_str() ?? "") != "none" { fail ModelError { message: "adapters with biases are not supported" } }
+    let rank_value = root.get("r") catch { NotFound { .. } => { fail ModelError { message: "no rank `r`" } } }
+    let rank = rank_value.as_u64() ?? 0
+    if rank == 0 || rank > 4096 { fail ModelError { message: "adapter_config.json: r is out of range" } }
+    let alpha_value = root.get("lora_alpha") catch {
+        NotFound { .. } => { fail ModelError { message: "no lora_alpha" } }
+    }
+    let .Some(alpha) = alpha_value.as_f64() else { fail ModelError { message: "lora_alpha is not a number" } }
+    let list = root.get("target_modules") catch {
+        NotFound { .. } => { fail ModelError { message: "no target_modules" } }
+    }
+    let targets: Vec<str> = []
+    match list {
+        .List { items } => {
+            for i in 0..items.len() {
+                let item = items[i].clone()
+                let name = item.as_str() ?? ""
+                if name.is_empty() { fail ModelError { message: "target_modules must hold names" } }
+                targets.push(name.clone())
+            }
+        }
+        _ => fail ModelError { message: "target_modules must be a list of names" }
+    }
+    LoraConfig { rank, alpha: alpha.to_f32(), targets, rslora: config_flag(root, "use_rslora") }
+}
+
+/// Fits saved adapter weights to `model`.
+pub fn Lora.from_weights(model: CausalLm, params: Params, move config: LoraConfig, saved: Params) -> (Lora, Params)
+    fails { ModelError } {
+    let (lora, adapters) = Lora.inject(model, params, move config, 0)?
+    if saved.names.len() != adapters.names.len() {
+        fail ModelError { message: "the adapter file does not hold exactly the targeted modules" }
+    }
+    for i in 0..adapters.names.len() {
+        let name = adapters.names[i].clone()
+        let .Some(at) = saved.find(name) else { fail ModelError { message: "the adapter file lacks $name" } }
+        if !saved.tensors[at].same_shape(adapters.tensors[i]) {
+            fail ModelError { message: "shape mismatch for $name" }
+        }
+        adapters.tensors[i] = saved.tensors[at].dup()
+    }
+    (lora, adapters)
+}
+
+/// Reads an adapter directory written by PEFT or [[Lora.save]] for `model`.
+pub fn load_lora(dir: str, model: CausalLm, params: Params) -> (Lora, Params)
+    needs { std.sys.Fs } fails { std.sys.IoError, FormatError, ModelError } {
+    let text = std.sys.decode_utf8_lossy(std.sys.Fs.read("$dir/adapter_config.json")?)
+    let config = parse_lora_config(text)?
+    let saved = load_safetensors("$dir/adapter_model.safetensors")?
+    Lora.from_weights(model, params, move config, saved)?
+}

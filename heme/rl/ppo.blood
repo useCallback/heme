@@ -1,0 +1,205 @@
+namespace heme
+
+// Proximal policy optimization (Schulman et al. 2017) with generalized
+// advantage estimation.
+
+/// Advantages of consecutive steps. `values` and `next_values` are the critic's
+/// estimates before and after each step; a terminated state is worth nothing,
+/// and `ended` (terminated or truncated) stops the sum at an episode's edge.
+pub fn advantages(rewards: [f32], values: [f32], next_values: [f32], terminated: [bool], ended: [bool],
+    gamma: f32, lambda: f32) -> Vec<f32> {
+    let out: Vec<f32> = Vec.filled(rewards.len(), 0.0)
+    let running: f32 = 0.0
+    let i = rewards.len()
+    while i > 0 {
+        i -= 1
+        let future: f32 = if terminated[i] { 0.0 } else { gamma * next_values[i] }
+        let error = rewards[i] + future - values[i]
+        running = if ended[i] { error } else { error + gamma * lambda * running }
+        out[i] = running
+    }
+    out
+}
+
+pub struct Ppo {
+    pub policy: PolicyNet
+    pub critic: PolicyNet
+    pub policy_optimizer: Optimizer
+    pub critic_optimizer: Optimizer
+    pub gamma: f32
+    pub lambda: f32
+    /// How far the probability ratio may move from 1.
+    pub clip: f32
+    pub entropy_weight: f32
+    /// Environment steps per update.
+    pub horizon: u64
+    /// Passes over those steps.
+    pub epochs: u64
+    pub minibatch: u64
+    pub rng: Rng
+    /// The observation of the episode in progress, empty before the first.
+    pub state: Vec<f32>
+    /// Reward of the episode in progress.
+    pub running: f32
+}
+
+pub fn Ppo.new(observations: u64, actions: u64, seed: u64) -> Ppo {
+    let rng = Rng.new(seed)
+    let policy = PolicyNet.new([observations, 64, 64, actions], 0.01, mut rng)
+    let critic = PolicyNet.new([observations, 64, 64, 1], 1.0, mut rng)
+    let policy_optimizer = Optimizer.new(.AdamW, policy.params, 0.003, 0.0)
+    let critic_optimizer = Optimizer.new(.AdamW, critic.params, 0.01, 0.0)
+    Ppo {
+        policy, critic, policy_optimizer, critic_optimizer, gamma: 0.99, lambda: 0.95, clip: 0.2,
+        entropy_weight: 0.01, horizon: 1024, epochs: 6, minibatch: 64, rng, state: [], running: 0.0,
+    }
+}
+
+/// The steps collected for one update.
+struct Rollout {
+    states: Vec<f32>
+    next_states: Vec<f32>
+    actions: Vec<u64>
+    log_probs: Vec<f32>
+    rewards: Vec<f32>
+    terminated: Vec<bool>
+    ended: Vec<bool>
+    /// Total rewards of the episodes that finished.
+    finished: Vec<f32>
+}
+
+fn Ppo.collect<E: Environment>(mut p: Ppo, mut env: E) -> Rollout needs { std.tasks.Tasks } {
+    let out = Rollout {
+        states: [], next_states: [], actions: [], log_probs: [], rewards: [], terminated: [], ended: [], finished: [],
+    }
+    if p.state.len() == 0 { p.state = env.reset(mut p.rng) }
+    let width = env.observation_size()
+    for _step in 0..p.horizon {
+        let logits = p.policy.predict(p.state.view_of(), width)
+        let action = draw_action(logits.data.view_of(), mut p.rng)
+        let log_probs = logits.log_softmax()
+        out.log_probs.push(log_probs.data[action])
+        out.actions.push(action)
+        let t = env.step(action)
+        for k in 0..width {
+            out.states.push(p.state[k])
+            out.next_states.push(t.state[k])
+        }
+        p.running += t.reward
+        out.rewards.push(t.reward)
+        out.terminated.push(t.terminated)
+        out.ended.push(t.terminated || t.truncated)
+        let Transition { state: next, terminated, truncated, .. } = move t
+        if terminated || truncated {
+            out.finished.push(p.running)
+            p.running = 0.0
+            p.state = env.reset(mut p.rng)
+        } else {
+            p.state = next
+        }
+    }
+    out
+}
+
+/// Collects `horizon` steps and learns from them. Returns the mean reward of the
+/// episodes that finished, or of the unfinished one if none did.
+pub fn Ppo.update<E: Environment>(mut p: Ppo, mut env: E) -> f32 needs { std.tasks.Tasks } {
+    let batch = p.collect(mut env)
+    let width = env.observation_size()
+    let values = p.critic.predict(batch.states.view_of(), width)
+    let next_values = p.critic.predict(batch.next_states.view_of(), width)
+    let advantage = advantages(batch.rewards.view_of(), values.data.view_of(), next_values.data.view_of(),
+        batch.terminated.view_of(), batch.ended.view_of(), p.gamma, p.lambda)
+    let targets: Vec<f32> = []
+    for i in 0..advantage.len() { targets.push(advantage[i] + values.data[i]) }
+    standardize(mut advantage)
+
+    let order: Vec<u64> = []
+    for i in 0..batch.actions.len() { order.push(i) }
+    for _epoch in 0..p.epochs {
+        let i = order.len()
+        while i > 1 {
+            i -= 1
+            let j = p.rng.below(i + 1)
+            let held = order[i]
+            order[i] = order[j]
+            order[j] = held
+        }
+        let start: u64 = 0
+        while start < order.len() {
+            let end = if start + p.minibatch < order.len() { start + p.minibatch } else { order.len() }
+            let states: Vec<f32> = []
+            let actions: Vec<u64> = []
+            let before: Vec<f32> = []
+            let gains: Vec<f32> = []
+            let goals: Vec<f32> = []
+            for k in start..end {
+                let at = order[k]
+                for d in 0..width { states.push(batch.states[at * width + d]) }
+                actions.push(batch.actions[at])
+                before.push(batch.log_probs[at])
+                gains.push(advantage[at])
+                goals.push(targets[at])
+            }
+            p.improve_policy(states.view_of(), actions.view_of(), move before, move gains)
+            p.improve_critic(states.view_of(), move goals)
+            start = end
+        }
+    }
+
+    if batch.finished.len() == 0 { return p.running }
+    let total: f32 = 0.0
+    for i in 0..batch.finished.len() { total += batch.finished[i] }
+    total / batch.finished.len().to_f32()
+}
+
+/// One step on the clipped surrogate objective plus an entropy bonus.
+fn Ppo.improve_policy(mut p: Ppo, states: [f32], actions: [u64], move before: Vec<f32>, move gains: Vec<f32>)
+    needs { std.tasks.Tasks } {
+    let rows = actions.len()
+    let g = Graph.new()
+    let vars = p.policy.params.bind(mut g)
+    let x = g.input(Tensor.from_vec([rows, states.len() / rows], states.to_vec()))
+    let logits = p.policy.forward(mut g, vars.view_of(), x)
+    let log_probs = g.log_softmax(logits)
+    let picked = chosen(mut g, log_probs, actions)
+    let old = g.input(column(move before))
+    let difference = g.sub(picked, old)
+    let ratio = g.exp(difference)
+    let low = g.input(Tensor.scalar(1.0 - p.clip))
+    let high = g.input(Tensor.scalar(1.0 + p.clip))
+    let floored = g.zip(ratio, low, .Max)
+    let clipped = g.zip(floored, high, .Min)
+    let gain = g.input(column(move gains))
+    let plain = g.mul(ratio, gain)
+    let bounded = g.mul(clipped, gain)
+    let objective = g.zip(plain, bounded, .Min)
+    let surrogate = g.mean(objective)
+    // The entropy of each row is -sum(p ln p).
+    let probabilities = g.exp(log_probs)
+    let products = g.mul(probabilities, log_probs)
+    let summed = g.sum(products)
+    let spread = g.scale(summed, p.entropy_weight / rows.to_f32())
+    let loss = g.sub(spread, surrogate)
+    g.backward(loss)
+    let grads = g.grads_of(vars.view_of())
+    let _ = clip_grad_norm(mut grads, 0.5)
+    p.policy_optimizer.step(mut p.policy.params, grads.view_of())
+}
+
+/// One step towards the observed returns.
+fn Ppo.improve_critic(mut p: Ppo, states: [f32], move goals: Vec<f32>) needs { std.tasks.Tasks } {
+    let rows = goals.len()
+    let g = Graph.new()
+    let vars = p.critic.params.bind(mut g)
+    let x = g.input(Tensor.from_vec([rows, states.len() / rows], states.to_vec()))
+    let out = p.critic.forward(mut g, vars.view_of(), x)
+    let goal = g.input(column(move goals))
+    let error = g.sub(out, goal)
+    let squared = g.mul(error, error)
+    let loss = g.mean(squared)
+    g.backward(loss)
+    let grads = g.grads_of(vars.view_of())
+    let _ = clip_grad_norm(mut grads, 0.5)
+    p.critic_optimizer.step(mut p.critic.params, grads.view_of())
+}

@@ -32,6 +32,22 @@ Exit status: 0 success, 1 failure, 2 wrong usage.
 
 Generation stops at the model's end-of-sequence token or its context length.
 
+## Server
+
+```sh
+heme serve path/to/model 8080 --int8
+curl http://127.0.0.1:8080/v1/completions \
+  -d '{"prompt": "Once upon a time", "max_tokens": 64, "temperature": 0.8}'
+```
+
+`/v1/completions` (with `stream`), `/v1/models` and `/health` follow the OpenAI
+shape. Up to 8 requests share each forward pass and the rest wait; a prompt
+reuses the cache of the longest matching earlier one. Sampling fields:
+`temperature`, `top_k`, `top_p`, `min_p`, `repetition_penalty`, `seed`.
+
+It listens on 127.0.0.1 only and has no authentication or TLS. Put a reverse
+proxy in front of it before exposing it. Chat completions are not implemented.
+
 ## Converting
 
 Output extensions: `.safetensors`, `.pt` / `.pth` / `.bin`, `.gguf`, `.npz`.

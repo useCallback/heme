@@ -1,0 +1,314 @@
+namespace heme_cli
+
+// An OpenAI-compatible completion server on one event loop. Every request in
+// flight shares each forward pass (continuous batching), and a new prompt
+// reuses the keys and values of the longest matching earlier one.
+
+/// Requests generating at once.
+const MAX_ACTIVE: u64 = 8
+/// Open connections, waiting ones included.
+const MAX_CONNECTIONS: u64 = 64
+/// Finished sessions kept for their prefixes.
+const KEPT: u64 = 4
+/// A connection that has not sent a whole request by then is closed.
+const READ_TIMEOUT_MS: u64 = 30000
+
+struct Connection {
+    fd: std.os.Fd
+    received: std.bytes.Bytes
+    since: std.time.Timer
+}
+
+/// A request being generated, beside its [[heme.Session]].
+struct Job {
+    fd: std.os.Fd
+    number: u64
+    prompt_length: u64
+    left: u64
+    options: heme.Sampling
+    rng: heme.Rng
+    stream: bool
+    /// Bytes of generated text already streamed.
+    sent: u64
+}
+
+struct Server {
+    engine: heme.Engine
+    tokenizer: heme.Tokenizer
+    stop: Vec<u64>
+    model: str
+    waiting: Vec<Connection>
+    jobs: Vec<Job>
+    sessions: Vec<heme.Session>
+    finished: Vec<heme.Session>
+    served: u64
+}
+
+/// Sends text; a client that went away is not an error for the server.
+fn send(fd: std.os.Fd, text: str) -> bool needs { std.sys.Net } {
+    let bytes: [u8] = text
+    try {
+        std.sys.Net.send(fd, bytes)?
+    } catch {
+        _ => return false
+    }
+    true
+}
+
+fn common_prefix(a: [u64], b: [u64]) -> u64 {
+    let n: u64 = 0
+    while n < a.len() && n < b.len() && a[n] == b[n] { n += 1 }
+    n
+}
+
+/// A session for `ids`, starting from the kept one that shares the most.
+fn Server.session_for(s: Server, ids: [u64]) -> heme.Session {
+    let best: u64 = 0
+    let shared: u64 = 0
+    for i in 0..s.finished.len() {
+        let n = common_prefix(s.finished[i].tokens.view_of(), ids)
+        if n > shared {
+            shared = n
+            best = i
+        }
+    }
+    // At least one token must be computed to have logits.
+    if shared >= ids.len() { shared = ids.len() - 1 }
+    if shared == 0 { return heme.Session.new(ids) }
+    let session = s.finished[best].fork()
+    session.truncate(shared, s.engine.head_width)
+    for i in shared..ids.len() { session.tokens.push(ids[i]) }
+    session
+}
+
+fn completion_json(number: u64, model: str, text: str, finish: str) -> str {
+    let safe = escape_json(text)
+    let name = escape_json(model)
+    "{\"id\":\"cmpl-$number\",\"object\":\"text_completion\",\"model\":\"$name\",\"choices\":[{\"index\":0,\"text\":\"$safe\",\"finish_reason\":$finish}]}"
+}
+
+fn respond(move fd: std.os.Fd, response: str) needs { std.sys.Net } {
+    let _ = send(fd, response)
+    std.sys.Net.close_quiet(move fd)
+}
+
+/// Answers one complete request, or queues its generation.
+fn Server.handle(mut s: Server, move fd: std.os.Fd, request: HttpRequest) needs { std.sys.Net } {
+    if request.path == "/health" {
+        respond(move fd, json_response(200, "{\"status\":\"ok\"}"))
+        return
+    }
+    if request.path == "/v1/models" {
+        let name = escape_json(s.model)
+        respond(move fd, json_response(200, "{\"object\":\"list\",\"data\":[{\"id\":\"$name\",\"object\":\"model\",\"owned_by\":\"heme\"}]}"))
+        return
+    }
+    if request.path != "/v1/completions" {
+        respond(move fd, error_response(404, "unknown path"))
+        return
+    }
+    if request.method != "POST" {
+        respond(move fd, error_response(405, "use POST"))
+        return
+    }
+    let asked = parse_completion(request.body) catch {
+        heme_cli.UsageError { message } => {
+            respond(move fd, error_response(400, message))
+            return
+        }
+    }
+    let ids = s.tokenizer.encode(asked.prompt)
+    let fits = ids.len() > 0 && ids.len() <= s.engine.context
+    let known = true
+    for id in ids {
+        if id >= s.engine.vocab { known = false }
+    }
+    if !fits || !known || asked.max_tokens == 0 {
+        respond(move fd, error_response(400, "the prompt is empty, too long or not in the vocabulary, or max_tokens is 0"))
+        return
+    }
+    if asked.stream && !send(fd, STREAM_HEADERS) {
+        std.sys.Net.close_quiet(move fd)
+        return
+    }
+    s.served += 1
+    s.sessions.push(s.session_for(ids.view_of()))
+    s.jobs.push(Job {
+        fd: move fd,
+        number: s.served,
+        prompt_length: ids.len(),
+        left: asked.max_tokens,
+        options: asked.options,
+        rng: heme.Rng.new(if asked.seed == 0 { s.served } else { asked.seed }),
+        stream: asked.stream,
+        sent: 0,
+    })
+}
+
+/// The text generated so far, without a trailing partial character.
+fn Server.text_of(s: Server, session: heme.Session, from: u64) -> str {
+    let new = session.tokens.slice(from, session.tokens.len())
+    let text = s.tokenizer.decode(new.view_of())
+    while text.ends_with("\u{FFFD}") {
+        let bytes: [u8] = text
+        text = std.sys.decode_utf8_lossy(bytes[0..(bytes.len() - 3)].to_vec())
+    }
+    text
+}
+
+/// Sends the text added since the last chunk.
+fn Server.stream_text(s: Server, job: Job, session: heme.Session, finish: str) -> (bool, u64)
+    needs { std.sys.Net } {
+    let text = s.text_of(session, job.prompt_length)
+    let bytes: [u8] = text
+    if bytes.len() <= job.sent && finish == "null" { return (true, job.sent) }
+    let from = if job.sent < bytes.len() { job.sent } else { bytes.len() }
+    let added = std.sys.decode_utf8_lossy(bytes[from..bytes.len()].to_vec())
+    let chunk = completion_json(job.number, s.model, added, finish)
+    (send(job.fd, "data: $chunk\n\n"), bytes.len())
+}
+
+/// One forward pass for everything in flight.
+fn Server.step(mut s: Server) needs { std.tasks.Tasks, std.sys.Net } {
+    if s.sessions.len() == 0 { return }
+    let logits = s.engine.forward(mut s.sessions)
+    let vocab = s.engine.vocab
+    let jobs = std.mem.replace(mut s.jobs, [])
+    let sessions = std.mem.replace(mut s.sessions, [])
+    let row: u64 = 0
+    for job in move jobs {
+        let current = sessions[row].fork()
+        let scores = logits[(row * vocab)..((row + 1) * vocab)].to_vec()
+        row += 1
+        heme.penalize_repeats(mut scores.items.slice_mut(0, scores.len()), current.tokens.view_of(),
+            job.options.repetition_penalty)
+        let id = heme.sample(scores.view_of(), job.options, mut job.rng)
+        let stopped = is_stop(s.stop.view_of(), id)
+        if !stopped { current.tokens.push(id) }
+        job.left -= 1
+        let done = stopped || job.left == 0 || current.tokens.len() > s.engine.context
+        let finish = if !done { "null" } else if stopped { "\"stop\"" } else { "\"length\"" }
+        let alive = true
+        if job.stream {
+            let (ok, sent) = s.stream_text(job, current, finish)
+            alive = ok
+            job.sent = sent
+            if done && ok { alive = send(job.fd, "data: [DONE]\n\n") }
+        } else if done {
+            let text = s.text_of(current, job.prompt_length)
+            let body = completion_json(job.number, s.model, text, finish)
+            alive = send(job.fd, json_response(200, body))
+        }
+        if done || !alive {
+            let Job { fd, .. } = move job
+            std.sys.Net.close_quiet(move fd)
+            while s.finished.len() >= KEPT { let _ = s.finished.swap_remove(0) catch { _ => { break } } }
+            s.finished.push(current)
+        } else {
+            s.jobs.push(job)
+            s.sessions.push(current)
+        }
+    }
+}
+
+fn is_stop(stop: [u64], id: u64) -> bool {
+    for other in stop {
+        if other == id { return true }
+    }
+    false
+}
+
+/// Takes one new connection, if there is one.
+fn Server.accept(mut s: Server, listener: std.os.Fd) needs { std.sys.Net, std.sys.Clock } {
+    try {
+        let fd = std.sys.Net.accept_nonblocking(listener)?
+        try {
+            std.sys.Net.set_nonblocking(fd, true)?
+            s.waiting.push(Connection { fd: move fd, received: std.bytes.Bytes.new(), since: std.time.Timer.start() })
+        } catch {
+            std.sys.IoError { .. } => std.sys.Net.close_quiet(move fd)
+        }
+    } catch {
+        std.sys.IoError { .. } => {}
+    }
+}
+
+/// Reads from the waiting connections and handles the requests that are complete.
+fn Server.receive(mut s: Server) needs { std.sys.Net, std.sys.Clock } {
+    let waiting = std.mem.replace(mut s.waiting, [])
+    for connection in move waiting {
+        let open = true
+        try {
+            let got = std.sys.Net.recv_upto(connection.fd, mut connection.received, 65536)?
+            if got == 0 { open = false }
+        } catch {
+            std.sys.IoError { kind, .. } => {
+                if !(kind is .WouldBlock) { open = false }
+            }
+        }
+        let late = connection.since.elapsed_ms() > READ_TIMEOUT_MS
+        let parsed = parse_request(connection.received.view_of())
+        let full = s.jobs.len() >= MAX_ACTIVE
+        match parsed {
+            .Complete(request) if !full => {
+                let Connection { fd, .. } = move connection
+                s.handle(move fd, request)
+            }
+            .Complete(_) => s.waiting.push(connection)
+            .Bad(status) => {
+                let Connection { fd, .. } = move connection
+                respond(move fd, error_response(status, "bad request"))
+            }
+            .Partial if open && !late => s.waiting.push(connection)
+            .Partial => {
+                let Connection { fd, .. } = move connection
+                std.sys.Net.close_quiet(move fd)
+            }
+        }
+    }
+}
+
+/// Closes every connection still open.
+fn Server.shutdown(move s: Server) needs { std.sys.Net } {
+    let Server { waiting, jobs, .. } = move s
+    for connection in move waiting {
+        let Connection { fd, .. } = move connection
+        std.sys.Net.close_quiet(move fd)
+    }
+    for job in move jobs {
+        let Job { fd, .. } = move job
+        std.sys.Net.close_quiet(move fd)
+    }
+}
+
+/// Serves `dir` on `127.0.0.1:port` until the process is stopped.
+pub fn serve(dir: str, port: u16, int8: bool)
+    needs { std.tasks.Tasks, std.sys.Fs, std.sys.Stdio, std.sys.Net, std.sys.Clock }
+    fails { std.sys.IoError, heme.FormatError, heme.ModelError } {
+    let engine = heme.Engine.new(heme.load_model(dir)?)
+    if int8 { engine.quantize() }
+    let tokenizer = heme.Tokenizer.load("$dir/tokenizer.json")?
+    let stop = heme.load_stop_tokens(dir)?
+    let listener = std.sys.Net.listen(std.sys.SocketAddr.localhost(port), .{})?
+    defer std.sys.Net.close_quiet(move listener)
+    std.sys.Net.set_nonblocking(listener, true)?
+    std.sys.Stdio.write_out("serving $dir on http://127.0.0.1:$port\n")?
+    let server = Server {
+        engine,
+        tokenizer,
+        stop,
+        model: dir.clone(),
+        waiting: [],
+        jobs: [],
+        sessions: [],
+        finished: [],
+        served: 0,
+    }
+    while true {
+        if server.waiting.len() < MAX_CONNECTIONS { server.accept(listener) }
+        server.receive()
+        server.step()
+        if server.jobs.len() == 0 { std.sys.Clock.sleep(std.time.millis(5)) }
+    }
+    server.shutdown()
+}

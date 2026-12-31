@@ -1,0 +1,170 @@
+namespace heme_cli
+
+// The small part of HTTP/1.1 and JSON the server needs. Input is from the
+// network: every length is bounded and nothing here traps on it.
+
+/// Largest request, headers and body together.
+pub const REQUEST_LIMIT: u64 = 1048576
+
+pub struct HttpRequest {
+    pub method: str
+    pub path: str
+    pub body: str
+}
+
+/// What the bytes received so far amount to.
+pub enum Parsed {
+    /// More bytes are needed.
+    Partial,
+    Complete(HttpRequest),
+    /// Refuse with this status.
+    Bad(u64),
+}
+
+/// Where the blank line after the headers begins.
+fn header_end(b: [u8]) -> Option<u64> {
+    if b.len() < 4 { return .None }
+    for i in 0..(b.len() - 3) {
+        if b[i] == 13 && b[i + 1] == 10 && b[i + 2] == 13 && b[i + 3] == 10 { return .Some(i) }
+    }
+    .None
+}
+
+fn text_of(b: [u8]) -> str { std.sys.decode_utf8_lossy(b.to_vec()) }
+
+pub fn parse_request(b: [u8]) -> Parsed {
+    let .Some(end) = header_end(b) else {
+        return if b.len() > 16384 { .Bad(431) } else { .Partial }
+    }
+    if end > 16384 { return .Bad(431) }
+    let lines = std.text.split(text_of(b[0..end]), "\r\n")
+    let first = std.text.split(lines[0].clone(), " ")
+    if first.len() != 3 { return .Bad(400) }
+    let length: u64 = 0
+    for i in 1..lines.len() {
+        let parts = std.text.splitn(lines[i].clone(), ":", 2)
+        if parts.len() != 2 { return .Bad(400) }
+        let name = parts[0].lower()
+        if name == "transfer-encoding" { return .Bad(501) }
+        if name == "content-length" {
+            let value = parts[1].trim()
+            length = std.num.parse_u64(value) catch { _ => { return .Bad(400) } }
+        }
+    }
+    let start = end + 4
+    if length > REQUEST_LIMIT - start { return .Bad(413) }
+    if b.len() < start + length { return .Partial }
+    .Complete(HttpRequest {
+        method: first[0].clone(),
+        path: first[1].clone(),
+        body: text_of(b[start..(start + length)]),
+    })
+}
+
+/// `s` as the inside of a JSON string.
+pub fn escape_json(s: str) -> str {
+    let out: Vec<u8> = []
+    let bytes: [u8] = s
+    let hex: [u8] = "0123456789abcdef"
+    for i in 0..bytes.len() {
+        let c = bytes[i]
+        if c == 34 || c == 92 {
+            out.push(92)
+            out.push(c)
+        } else if c == 10 {
+            out.push(92)
+            out.push(110)
+        } else if c < 32 {
+            for e in [92u8, 117, 48, 48] { out.push(e) }
+            out.push(hex[(c / 16).to_u64()])
+            out.push(hex[(c % 16).to_u64()])
+        } else {
+            out.push(c)
+        }
+    }
+    std.sys.decode_utf8_lossy(out)
+}
+
+fn reason(status: u64) -> str {
+    match status {
+        200 => "OK"
+        400 => "Bad Request"
+        404 => "Not Found"
+        405 => "Method Not Allowed"
+        413 => "Payload Too Large"
+        431 => "Request Header Fields Too Large"
+        501 => "Not Implemented"
+        503 => "Service Unavailable"
+        _ => "Error"
+    }
+}
+
+/// A complete response with a JSON body.
+pub fn json_response(status: u64, body: str) -> str {
+    let bytes: [u8] = body
+    let text = reason(status)
+    "HTTP/1.1 $status $text\r\nContent-Type: application/json\r\nContent-Length: ${bytes.len()}\r\nConnection: close\r\n\r\n$body"
+}
+
+pub fn error_response(status: u64, message: str) -> str {
+    let safe = escape_json(message)
+    json_response(status, "{\"error\":{\"message\":\"$safe\",\"type\":\"invalid_request_error\"}}")
+}
+
+/// The headers that open a server-sent event stream.
+pub const STREAM_HEADERS: str = "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nCache-Control: no-cache\r\nConnection: close\r\n\r\n"
+
+/// What a completion request asks for.
+pub struct CompletionRequest {
+    pub prompt: str
+    pub max_tokens: u64
+    pub options: heme.Sampling
+    pub seed: u64
+    pub stream: bool
+}
+
+fn member(root: std.json.Value, key: str) -> Option<std.json.Value> {
+    let value = root.get(key) catch { _ => { return .None } }
+    if value is .Null { return .None }
+    .Some(value)
+}
+
+fn number_member(root: std.json.Value, key: str, fallback: f32) -> f32 fails { heme_cli.UsageError } {
+    let .Some(v) = member(root, key) else { return fallback }
+    let .Some(n) = v.as_f64() else { fail heme_cli.UsageError { message: "$key must be a number" } }
+    n.to_f32()
+}
+
+fn whole_member(root: std.json.Value, key: str, fallback: u64) -> u64 fails { heme_cli.UsageError } {
+    let .Some(v) = member(root, key) else { return fallback }
+    let .Some(n) = v.as_u64() else { fail heme_cli.UsageError { message: "$key must be a whole number" } }
+    n
+}
+
+/// Reads the body of `POST /v1/completions`.
+pub fn parse_completion(body: str) -> CompletionRequest fails { heme_cli.UsageError } {
+    let root = std.json.Value.parse(body) catch {
+        _ => { fail heme_cli.UsageError { message: "the body is not valid JSON" } }
+    }
+    let .Some(prompt_value) = member(root, "prompt") else {
+        fail heme_cli.UsageError { message: "prompt is required" }
+    }
+    let .Some(prompt) = prompt_value.as_str() else {
+        fail heme_cli.UsageError { message: "prompt must be a string" }
+    }
+    let options = heme.Sampling {
+        temperature: number_member(root, "temperature", 1.0)?,
+        top_k: whole_member(root, "top_k", 0)?,
+        top_p: number_member(root, "top_p", 1.0)?,
+        min_p: number_member(root, "min_p", 0.0)?,
+        repetition_penalty: number_member(root, "repetition_penalty", 1.0)?,
+    }
+    let stream = if member(root, "stream") is .Some(v) { v.as_bool() ?? false } else { false }
+    CompletionRequest {
+        prompt,
+        max_tokens: whole_member(root, "max_tokens", 16)?,
+        options,
+        seed: whole_member(root, "seed", 0)?,
+        stream,
+    }
+}

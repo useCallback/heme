@@ -17,7 +17,7 @@ A training step is about twice as slow as PyTorch on the measured machine
 
 Against llama.cpp and vLLM, generation lacks: 4-bit quantization, memory-mapped
 weights, GPU offload, paged attention, automatic prefix caching, speculative
-decoding, constrained output and an HTTP server.
+decoding, constrained output, and chat completions in the server.
 
 ## Missing, roughly in order of usefulness
 

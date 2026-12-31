@@ -1,0 +1,37 @@
+namespace heme_cli
+
+fn status_of(text: str) -> u64 {
+    let bytes: [u8] = text
+    match parse_request(bytes) {
+        .Partial => 0
+        .Complete(_) => 200
+        .Bad(status) => status
+    }
+}
+
+test "requests are recognised, refused or waited for" {
+    assert status_of("GET /health HTTP/1.1\r\n\r\n") == 200
+    assert status_of("GET /health HTTP/1.1\r\n") == 0
+    assert status_of("POST /v1/completions HTTP/1.1\r\nContent-Length: 4\r\n\r\nab") == 0
+    assert status_of("garbage\r\n\r\n") == 400
+    assert status_of("GET / HTTP/1.1\r\nContent-Length: x\r\n\r\n") == 400
+    assert status_of("GET / HTTP/1.1\r\nContent-Length: 18446744073709551615\r\n\r\n") == 413
+    assert status_of("GET / HTTP/1.1\r\nTransfer-Encoding: chunked\r\n\r\n") == 501
+}
+
+test "completion bodies are read with defaults and type checks" {
+    let asked = parse_completion("{\"prompt\":\"a\",\"max_tokens\":3,\"top_p\":0.5,\"stream\":true}")?
+    assert asked.prompt == "a" && asked.max_tokens == 3 && asked.stream
+    assert asked.options.temperature == 1.0 && asked.options.top_p == 0.5
+    let refused = false
+    try {
+        let _ = parse_completion("{\"prompt\":7}")?
+    } catch {
+        heme_cli.UsageError { .. } => refused = true
+    }
+    assert refused
+}
+
+test "JSON strings are escaped" {
+    assert escape_json("a\"b\\c\nd\te") == "a\\\"b\\\\c\\nd\\u0009e"
+}

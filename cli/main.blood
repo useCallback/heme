@@ -6,6 +6,7 @@ usage: heme <command>
   train <text file> <model dir> [steps]     train a language model on your text
   generate <model dir> <prompt> [tokens]    continue a prompt (GPT-2, LLaMA, Mistral, Qwen2)
       --int8 --temperature T --top-k N --top-p P --min-p P --repeat-penalty R --seed N
+  serve <model dir> [port] [--int8]         OpenAI-compatible server on 127.0.0.1
   info <file or model dir>                  list the tensors in a model
   convert <file or model dir> <out>         convert weights; the extension picks the format
   export <model dir> <out.onnx>             export a GPT-2 model to ONNX
@@ -16,13 +17,13 @@ Weight files: .safetensors .pt .pth .bin .gguf .npz
 
 const VERSION: str = "heme 0.1.0"
 
-pub fn main() -> u8 needs { std.sys.Stdio, std.sys.Fs, std.sys.Env, std.sys.Clock } {
+pub fn main() -> u8 needs { std.sys.Stdio, std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Net } {
     let args = std.os.args()
     provide { std.tasks.PoolTasks } { dispatch(args) }
 }
 
 fn dispatch(args: Vec<str>) -> u8
-    needs { std.tasks.Tasks, std.sys.Stdio, std.sys.Fs, std.sys.Clock } {
+    needs { std.tasks.Tasks, std.sys.Stdio, std.sys.Fs, std.sys.Clock, std.sys.Net } {
     let command = if args.len() > 0 { args[0].clone() } else { "" }
     let failure = ""
     try {
@@ -32,6 +33,19 @@ fn dispatch(args: Vec<str>) -> u8
                 heme_cli.train.fit(args[1].clone(), args[2].clone(), steps)?
             }
             "generate" if args.len() >= 3 => heme_cli.generate(heme_cli.parse_generate(args.view_of())?)?
+            "serve" if args.len() >= 2 => {
+                let int8 = args[args.len() - 1] == "--int8"
+                let count = if int8 { args.len() - 1 } else { args.len() }
+                let port = if count >= 3 {
+                    std.num.parse_u64(args[2]) catch {
+                        _ => { fail heme_cli.UsageError { message: "not a port: ${args[2]}" } }
+                    }
+                } else {
+                    8080
+                }
+                if port == 0 || port > 65535 { fail heme_cli.UsageError { message: "not a port: $port" } }
+                heme_cli.serve(args[1].clone(), port.to_u16(), int8)?
+            }
             "info" if args.len() == 2 => heme_cli.info(args[1].clone())?
             "convert" if args.len() == 3 => heme_cli.convert(args[1].clone(), args[2].clone())?
             "export" if args.len() == 3 => heme_cli.export(args[1].clone(), args[2].clone())?

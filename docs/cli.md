@@ -3,6 +3,8 @@
 | Command | Does |
 |---|---|
 | `heme train <text file> <model dir> [steps]` | Train on a text file (default 500 steps). Resumes if the directory holds a model. |
+| `heme finetune <model dir> <data> <out dir>` | Train an existing model further, all weights or LoRA adapters. Options in [training.md](training.md#command). |
+| `heme merge <model dir> <adapter dir> <out dir>` | Add a PEFT LoRA adapter into its base model. |
 | `heme generate <model dir> <prompt> [tokens]` | Continue a prompt (default 100 tokens; temperature 0.8, top-k 40). Options below. |
 | `heme info <file or model dir>` | List tensor names, shapes and the parameter count. |
 | `heme convert <file or model dir> <out>` | Rewrite weights in the format of `<out>`'s extension. |
@@ -18,7 +20,8 @@ Exit status: 0 success, 1 failure, 2 wrong usage.
 - The last tenth of the tokens is held out, and its loss is printed at the end.
 - The model is saved every 200 steps and at the end.
 - Resuming keeps the weights and tokenizer. The optimizer state and the step
-  count of the learning-rate schedule start over.
+  count of the learning-rate schedule start over; `heme finetune` keeps them
+  ([training.md](training.md)).
 
 ## Generation options
 

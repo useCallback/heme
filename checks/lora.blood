@@ -1,0 +1,89 @@
+namespace heme_checks.lora
+
+// LoRA and fine-tuning against Transformers, PEFT and torch.optim.
+// `tools/lora_check.py` writes the inputs and verifies the outputs.
+
+const CASES: [str; 2] = ["gpt2", "llama"]
+
+fn ids_of(t: heme.Tensor) -> Vec<u64> {
+    let out: Vec<u64> = []
+    for i in 0..t.len() { out.push(t.data[i].to_u64()) }
+    out
+}
+
+/// Two fixed sequences; with a batch of two every update sees both.
+fn data() -> heme.Dataset {
+    let d = heme.Dataset { examples: [] }
+    let _ = d.add(heme.Example { tokens: [3, 9, 27, 4, 11, 33, 2, 8, 24] })
+    let _ = d.add(heme.Example { tokens: [5, 25, 1, 7, 49, 6], masked: 3 })
+    d
+}
+
+fn settings() -> heme.TrainConfig {
+    heme.TrainConfig { steps: 5, batch_size: 2, lr: 0.01, schedule: heme.ScheduleKind.Constant, seed: 4 }
+}
+
+/// Logits of `ids`, one row, with the trainer's current weights.
+fn logits_of(t: heme.Trainer, ids: [u64]) -> heme.Tensor needs { std.tasks.Tasks } {
+    let g = heme.Graph.new()
+    let vars = t.weights.freeze(mut g)
+    if t.lora is .Some(lora) {
+        let base = t.frozen.freeze(mut g)
+        lora.apply(mut g, mut base, vars.view_of())
+        vars = base
+    }
+    let logits = t.model.logits(mut g, vars.view_of(), ids, 1)
+    g.values[logits.id].dup()
+}
+
+fn case(kind: str)
+    needs { std.tasks.Tasks, std.sys.Fs, std.sys.Stdio }
+    fails { std.sys.IoError, heme.FormatError, heme.ModelError } {
+    let root = "build/lora/$kind"
+    let input = heme.load_weights("$root/input.safetensors")?
+    let .Some(at) = input.find("ids") else { fail heme.FormatError { message: "input.safetensors lacks ids" } }
+    let ids = ids_of(input.tensors[at])
+    let out = heme.Params.new()
+
+    // PEFT to Heme: apply PEFT's adapter, then merge it.
+    let (model, params) = heme.load_model("$root/base")?.take_params()
+    let (lora, adapters) = heme.load_lora("$root/peft", model, params)?
+    let g = heme.Graph.new()
+    let base = params.freeze(mut g)
+    let bound = adapters.freeze(mut g)
+    lora.apply(mut g, mut base, bound.view_of())
+    let applied = model.logits(mut g, base.view_of(), ids.view_of(), 1)
+    let _ = out.add("applied", g.values[applied.id].dup())
+    lora.merge(adapters, mut params)
+    heme.save_model("$root/merged", model.with_params(move params))?
+
+    // Heme to PEFT: train new adapters, keeping the first and the last.
+    let text = std.sys.decode_utf8_lossy(std.sys.Fs.read("$root/peft/adapter_config.json")?)
+    let targets = heme.parse_lora_config(text)?
+    let trainer = heme.Trainer.adapters(heme.load_model("$root/base")?, move targets, settings())?
+    let set = data()
+    if trainer.lora is .Some(injected) { injected.save(trainer.weights, "$root/start", "$root/base")? }
+    for _step in 0..trainer.config.steps {
+        let _ = trainer.train_step(set)
+    }
+    if trainer.lora is .Some(injected) { injected.save(trainer.weights, "$root/trained", "$root/base")? }
+    let _ = out.add("trained", logits_of(trainer, ids.view_of()))
+
+    // Every weight.
+    let full = heme.Trainer.full(heme.load_model("$root/base")?, settings())
+    for _step in 0..full.config.steps {
+        let _ = full.train_step(set)
+    }
+    let _ = out.add("full", logits_of(full, ids.view_of()))
+    heme.save_model("$root/full", full.into_model())?
+
+    heme.save_safetensors("$root/heme.safetensors", out)?
+    std.sys.Stdio.write_out("wrote $root\n")?
+}
+
+pub fn run() -> u8
+    needs { std.tasks.Tasks, std.sys.Fs, std.sys.Stdio }
+    fails { std.sys.IoError, heme.FormatError, heme.ModelError } {
+    for kind in CASES { case(kind)? }
+    0
+}

@@ -1,0 +1,154 @@
+namespace heme
+
+// Deep Q-learning (Mnih et al. 2015): a replay buffer and a target network.
+
+/// The last `capacity` transitions, stored flat.
+pub struct ReplayBuffer {
+    pub capacity: u64
+    /// Width of one observation.
+    pub width: u64
+    pub states: Vec<f32>
+    pub next_states: Vec<f32>
+    pub actions: Vec<u64>
+    pub rewards: Vec<f32>
+    pub terminated: Vec<bool>
+    /// Where the next transition goes once the buffer is full.
+    pub head: u64
+}
+
+pub fn ReplayBuffer.new(capacity: u64, width: u64) -> ReplayBuffer {
+    assert capacity > 0 && width > 0
+    ReplayBuffer { capacity, width, states: [], next_states: [], actions: [], rewards: [], terminated: [], head: 0 }
+}
+
+pub fn ReplayBuffer.len(b: ReplayBuffer) -> u64 { b.actions.len() }
+
+/// Stores a transition from `state`, replacing the oldest when full.
+pub fn ReplayBuffer.push(mut b: ReplayBuffer, state: [f32], action: u64, t: Transition) {
+    assert state.len() == b.width && t.state.len() == b.width
+    if b.actions.len() < b.capacity {
+        for k in 0..b.width {
+            b.states.push(state[k])
+            b.next_states.push(t.state[k])
+        }
+        b.actions.push(action)
+        b.rewards.push(t.reward)
+        b.terminated.push(t.terminated)
+        return
+    }
+    let at = b.head
+    for k in 0..b.width {
+        b.states[at * b.width + k] = state[k]
+        b.next_states[at * b.width + k] = t.state[k]
+    }
+    b.actions[at] = action
+    b.rewards[at] = t.reward
+    b.terminated[at] = t.terminated
+    b.head = (at + 1) % b.capacity
+}
+
+pub struct Dqn {
+    pub online: Mlp
+    pub target: Mlp
+    pub optimizer: Optimizer
+    pub buffer: ReplayBuffer
+    pub gamma: f32
+    pub batch_size: u64
+    /// Chance of a random action, decaying to `epsilon_end`.
+    pub epsilon: f32
+    pub epsilon_end: f32
+    /// Multiplies `epsilon` after each episode.
+    pub epsilon_decay: f32
+    /// Environment steps between copies of the online weights to the target.
+    pub sync_every: u64
+    pub steps: u64
+    pub rng: Rng
+}
+
+pub fn Dqn.new(observations: u64, actions: u64, seed: u64) -> Dqn {
+    let rng = Rng.new(seed)
+    let online = Mlp.new([observations, 64, actions], 1.0, mut rng)
+    let target = Mlp.new([observations, 64, actions], 1.0, mut rng)
+    let optimizer = Optimizer.new(.AdamW, online.params, 0.003, 0.0)
+    let agent = Dqn {
+        online, target, optimizer, buffer: ReplayBuffer.new(10000, observations), gamma: 0.99, batch_size: 32,
+        epsilon: 1.0, epsilon_end: 0.05, epsilon_decay: 0.95, sync_every: 200, steps: 0, rng,
+    }
+    agent.sync()
+    agent
+}
+
+/// Copies the online network's weights into the target network.
+pub fn Dqn.sync(mut d: Dqn) {
+    for i in 0..d.online.params.tensors.len() { d.target.params.tensors[i] = d.online.params.tensors[i].dup() }
+}
+
+/// Plays one episode, learning after every step, and returns its total reward.
+pub fn Dqn.episode<E: Environment>(mut d: Dqn, mut env: E) -> f32 needs { std.tasks.Tasks } {
+    let state = env.reset(mut d.rng)
+    let total: f32 = 0.0
+    let actions = env.action_count()
+    while true {
+        let action = if d.rng.uniform() < d.epsilon {
+            d.rng.below(actions)
+        } else {
+            let q = d.online.predict(state.view_of(), state.len())
+            sample(q.data.view_of(), Sampling { temperature: 0.0 }, mut d.rng)
+        }
+        let t = env.step(action)
+        total += t.reward
+        d.buffer.push(state.view_of(), action, t)
+        d.steps += 1
+        if d.buffer.len() >= d.batch_size { d.learn() }
+        if d.steps % d.sync_every == 0 { d.sync() }
+        let Transition { state: next, terminated, truncated, .. } = move t
+        state = next
+        if terminated || truncated { break }
+    }
+    let reduced = d.epsilon * d.epsilon_decay
+    d.epsilon = if reduced > d.epsilon_end { reduced } else { d.epsilon_end }
+    total
+}
+
+/// One update from a random minibatch of the buffer.
+fn Dqn.learn(mut d: Dqn) needs { std.tasks.Tasks } {
+    let width = d.buffer.width
+    let states: Vec<f32> = []
+    let next_states: Vec<f32> = []
+    let actions: Vec<u64> = []
+    let picks: Vec<u64> = []
+    for _i in 0..d.batch_size {
+        let at = d.rng.below(d.buffer.len())
+        picks.push(at)
+        actions.push(d.buffer.actions[at])
+        for k in 0..width {
+            states.push(d.buffer.states[at * width + k])
+            next_states.push(d.buffer.next_states[at * width + k])
+        }
+    }
+    let next = d.target.predict(next_states.view_of(), width)
+    let columns = next.shape[1]
+    let goals: Vec<f32> = []
+    for i in 0..picks.len() {
+        let best = next.data[i * columns]
+        for a in 1..columns {
+            if next.data[i * columns + a] > best { best = next.data[i * columns + a] }
+        }
+        let future: f32 = if d.buffer.terminated[picks[i]] { 0.0 } else { d.gamma * best }
+        goals.push(d.buffer.rewards[picks[i]] + future)
+    }
+
+    let g = Graph.new()
+    let vars = d.online.params.bind(mut g)
+    let x = g.input(Tensor.from_vec([d.batch_size, width], states))
+    let q = d.online.forward(mut g, vars.view_of(), x)
+    let picked = chosen(mut g, q, actions.view_of())
+    let goal = g.input(column(move goals))
+    let error = g.sub(picked, goal)
+    let squared = g.mul(error, error)
+    let loss = g.mean(squared)
+    g.backward(loss)
+    let grads = g.grads_of(vars.view_of())
+    let _ = clip_grad_norm(mut grads, 10.0)
+    d.optimizer.step(mut d.online.params, grads.view_of())
+}

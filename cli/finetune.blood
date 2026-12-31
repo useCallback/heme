@@ -1,0 +1,218 @@
+namespace heme_cli
+
+// `heme finetune` and `heme merge`.
+
+/// What `heme finetune` was asked for.
+pub struct FinetuneRequest {
+    pub model_dir: str
+    pub data: str
+    pub out_dir: str
+    pub config: heme.TrainConfig
+    /// 0 trains every weight.
+    pub lora_rank: u64 = 0
+    /// 0 means the rank.
+    pub alpha: f32 = 0.0
+    /// Empty means PEFT's default for the model.
+    pub targets: Vec<str>
+    /// Tokens per training sequence; 0 means the context length, at most 256.
+    pub length: u64 = 0
+    pub save_every: u64 = 100
+    /// Stop after this many updates, to carry on in a later run.
+    pub stop_after: u64 = 0
+    /// With LoRA, also write the merged model.
+    pub merge: bool = false
+}
+
+/// Reads `<model dir> <data> <out dir> [options]`.
+pub fn parse_finetune(args: [str]) -> FinetuneRequest fails { heme_cli.UsageError } {
+    let positional: Vec<str> = []
+    let config = heme.TrainConfig { steps: 100 }
+    let lora_rank: u64 = 0
+    let alpha: f32 = 0.0
+    let targets: Vec<str> = []
+    let length: u64 = 0
+    let save_every: u64 = 100
+    let stop_after: u64 = 0
+    let merge = false
+    let lr_given = false
+    let warmup_given = false
+    let i: u64 = 1
+    while i < args.len() {
+        let flag = args[i].clone()
+        if flag == "--merge" {
+            merge = true
+            i += 1
+        } else if flag.starts_with("--") {
+            if i + 1 >= args.len() { fail heme_cli.UsageError { message: "$flag needs a value" } }
+            let value = args[i + 1].clone()
+            match flag {
+                "--lora" => lora_rank = whole(flag, value)?
+                "--alpha" => alpha = number(flag, value)?
+                "--targets" => targets = value.split(",")
+                "--steps" => config.steps = whole(flag, value)?
+                "--batch" => config.batch_size = whole(flag, value)?
+                "--accumulate" => config.accumulate = whole(flag, value)?
+                "--lr" => {
+                    config.lr = number(flag, value)?
+                    lr_given = true
+                }
+                "--warmup" => {
+                    config.warmup = whole(flag, value)?
+                    warmup_given = true
+                }
+                "--schedule" => {
+                    let .Some(kind) = heme.ScheduleKind.parse(value) else {
+                        fail heme_cli.UsageError { message: "--schedule is constant, linear, cosine or step" }
+                    }
+                    config.schedule = kind
+                }
+                "--optimizer" => {
+                    let .Some(kind) = heme.OptimizerKind.parse(value) else {
+                        fail heme_cli.UsageError { message: "--optimizer is adamw, sgd, rmsprop or adagrad" }
+                    }
+                    config.optimizer = kind
+                }
+                "--weight-decay" => config.weight_decay = number(flag, value)?
+                "--clip" => config.clip = number(flag, value)?
+                "--seed" => config.seed = whole(flag, value)?
+                "--length" => length = whole(flag, value)?
+                "--save-every" => save_every = whole(flag, value)?
+                "--stop-after" => stop_after = whole(flag, value)?
+                _ => fail heme_cli.UsageError { message: "unknown option $flag" }
+            }
+            i += 2
+        } else {
+            positional.push(flag)
+            i += 1
+        }
+    }
+    if positional.len() != 3 {
+        fail heme_cli.UsageError { message: "finetune needs <model dir> <data> <out dir>" }
+    }
+    if config.steps == 0 || config.batch_size == 0 || config.accumulate == 0 || save_every == 0 {
+        fail heme_cli.UsageError { message: "--steps, --batch, --accumulate and --save-every must be above 0" }
+    }
+    if lora_rank == 0 && (merge || alpha != 0.0 || targets.len() > 0) {
+        fail heme_cli.UsageError { message: "--alpha, --targets and --merge need --lora" }
+    }
+    if !lr_given { config.lr = if lora_rank > 0 { 0.001 } else { 0.00005 } }
+    if !warmup_given { config.warmup = config.steps / 20 }
+    FinetuneRequest {
+        model_dir: positional[0].clone(), data: positional[1].clone(), out_dir: positional[2].clone(), config,
+        lora_rank, alpha, targets, length, save_every, stop_after, merge,
+    }
+}
+
+fn training_data(path: str, tokenizer: heme.Tokenizer, length: u64, eos: Option<u64>) -> heme.Dataset
+    needs { std.sys.Fs } fails { std.sys.IoError, heme.FormatError } {
+    let text = std.sys.decode_utf8_lossy(std.sys.Fs.read(path)?)
+    if path.ends_with(".jsonl") { return heme.Dataset.from_jsonl(text, tokenizer, length, eos)? }
+    let tokens = tokenizer.encode(text)
+    heme.Dataset.from_tokens(tokens.view_of(), length)
+}
+
+/// Writes a model directory next to the tokenizer and settings of `source`.
+fn write_model(out: str, source: str, model: heme.CausalLm) needs { std.sys.Fs } fails { std.sys.IoError } {
+    heme.save_model(out, model)?
+    // The original config keeps what the weights do not say, such as the
+    // end-of-sequence token.
+    for name in ["config.json", "generation_config.json", "tokenizer.json", "tokenizer_config.json",
+        "special_tokens_map.json", "vocab.json", "merges.txt", "tokenizer.model", "chat_template.jinja"] {
+        if std.sys.Fs.exists("$source/$name")? {
+            let _ = std.sys.Fs.copy_file("$source/$name", "$out/$name")?
+        }
+    }
+}
+
+/// Refuses to write a model over another one.
+fn check_output(out: str, source: str, resuming: bool)
+    needs { std.sys.Fs } fails { std.sys.IoError, heme_cli.UsageError } {
+    if std.path.normalize(out) == std.path.normalize(source) {
+        fail heme_cli.UsageError { message: "the output must not be the model directory" }
+    }
+    if std.sys.Fs.exists("$out/model.safetensors.index.json")?
+        || (!resuming && std.sys.Fs.exists("$out/config.json")?) {
+        fail heme_cli.UsageError { message: "$out already holds a model" }
+    }
+}
+
+pub fn finetune(request: FinetuneRequest)
+    needs { std.tasks.Tasks, std.sys.Fs, std.sys.Stdio, std.sys.Clock }
+    fails { std.sys.IoError, heme.FormatError, heme.ModelError, heme_cli.UsageError } {
+    let source = request.model_dir.clone()
+    let out = request.out_dir.clone()
+    let checkpoint = "$out/checkpoint.safetensors"
+    let resuming = std.sys.Fs.exists(checkpoint)?
+    check_output(out, source, resuming)?
+
+    let model = heme.load_model(source)?
+    let vocab = model.vocab()
+    let context = model.context()
+    let length = if request.length > 0 { request.length } else if context < 256 { context } else { 256 }
+    if length > context { fail heme_cli.UsageError { message: "--length is longer than the model context" } }
+    let tokenizer = heme.Tokenizer.load("$source/tokenizer.json")?
+    if tokenizer.tokens.len() > vocab { fail heme_cli.UsageError { message: "the tokenizer does not match the model" } }
+    let stop = heme.load_stop_tokens(source)?
+    let eos: Option<u64> = if stop.len() > 0 && stop[0] < vocab { .Some(stop[0]) } else { .None }
+    let data = training_data(request.data, tokenizer, length, eos)?
+    if data.len() == 0 { fail heme_cli.UsageError { message: "the data holds nothing to learn from" } }
+
+    let trainer = if request.lora_rank > 0 {
+        let targets = if request.targets.len() > 0 { request.targets.clone() } else { heme.default_lora_targets(model) }
+        let rank = request.lora_rank
+        let alpha = if request.alpha > 0.0 { request.alpha } else { rank.to_f32() }
+        heme.Trainer.adapters(move model, heme.LoraConfig { rank, alpha, targets }, request.config)?
+    } else {
+        heme.Trainer.full(move model, request.config)
+    }
+    let examples = data.len()
+    let parameters = trainer.weights.count()
+    std.sys.Stdio.write_out("$examples examples, training $parameters parameters\n")?
+
+    std.sys.Fs.make_dir_all(out)?
+    if resuming {
+        trainer.load_checkpoint(checkpoint, data)?
+        std.sys.Stdio.write_out("resuming after step ${trainer.step}\n")?
+    }
+    let steps = request.config.steps
+    let last = if request.stop_after > 0 && request.stop_after < steps { request.stop_after } else { steps }
+    let timer = std.time.Timer.start()
+    while trainer.step < last {
+        let loss = trainer.train_step(data)
+        let step = trainer.step
+        if step == 1 || step % 10 == 0 || step == last {
+            let seconds = timer.elapsed_ms() / 1000
+            std.sys.Stdio.write_out("step $step loss $loss (${seconds} s)\n")?
+        }
+        if step % request.save_every == 0 || step == last { trainer.save_checkpoint(checkpoint, data)? }
+    }
+    if trainer.step < steps {
+        std.sys.Stdio.write_out("stopped after step ${trainer.step}; run again to continue\n")?
+        return
+    }
+
+    if trainer.lora is .Some(lora) {
+        lora.save(trainer.weights, out, source)?
+        std.sys.Stdio.write_out("saved the adapter to $out\n")?
+        if request.merge {
+            let merged = "$out/merged"
+            write_model(merged, source, trainer.into_model())?
+            std.sys.Stdio.write_out("saved the merged model to $merged\n")?
+        }
+    } else {
+        write_model(out, source, trainer.into_model())?
+        std.sys.Stdio.write_out("saved the model to $out\n")?
+    }
+}
+
+/// Adds a PEFT LoRA adapter into its base model and writes the result.
+pub fn merge(source: str, adapter: str, out: str)
+    needs { std.tasks.Tasks, std.sys.Fs, std.sys.Stdio }
+    fails { std.sys.IoError, heme.FormatError, heme.ModelError, heme_cli.UsageError } {
+    check_output(out, source, false)?
+    let (model, params) = heme.load_model(source)?.take_params()
+    let (lora, weights) = heme.load_lora(adapter, model, params)?
+    lora.merge(weights, mut params)
+    write_model(out, source, model.with_params(move params))?
+    std.sys.Stdio.write_out("saved the merged model to $out\n")?
+}

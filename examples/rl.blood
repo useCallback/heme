@@ -1,0 +1,28 @@
+namespace heme_examples.rl
+
+// PPO learns to balance the cart-pole.
+//
+//     blood run heme_examples.rl.main
+//
+// The mean reward starts near 20 (a random policy) and reaches several hundred;
+// 500 is the most an episode can give.
+
+pub fn main() -> u8 needs { std.sys.Stdio } {
+    provide { std.tasks.PoolTasks } { train() }
+}
+
+fn train() -> u8 needs { std.tasks.Tasks, std.sys.Stdio } {
+    try {
+        let env = heme.CartPole.new()
+        let agent = heme.Ppo.new(4, 2, 1)
+        for update in 0..30u64 {
+            let reward = agent.update(mut env)
+            std.sys.Stdio.write_out("update $update mean reward $reward\n")?
+        }
+        let best = heme.greedy_episode(agent.policy, mut env, mut heme.Rng.new(9))
+        std.sys.Stdio.write_out("greedy episode: $best\n")?
+    } catch {
+        std.sys.IoError { .. } => return 1
+    }
+    0
+}

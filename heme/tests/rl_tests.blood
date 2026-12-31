@@ -1,0 +1,82 @@
+namespace heme
+
+test "discounted returns and advantages follow their definitions" {
+    let returns = discounted_returns([1.0, 0.0, 2.0], 0.5)
+    assert returns[0] == 1.5 && returns[1] == 1.0 && returns[2] == 2.0
+    // The second step ends its episode by truncation, so its value carries over
+    // but the sum does not; the third terminates, so nothing follows it.
+    let gains = advantages([1.0, 1.0, 1.0], [0.0, 0.0, 0.5], [0.0, 2.0, 9.0], [false, false, true],
+        [false, true, true], 0.5, 1.0)
+    assert gains[2] == 0.5 && gains[1] == 2.0 && gains[0] == 2.0
+}
+
+test "the replay buffer keeps the newest transitions" {
+    let buffer = ReplayBuffer.new(2, 1)
+    for i in 0..3u64 {
+        let t = Transition { state: [i.to_f32() + 1.0], reward: i.to_f32(), terminated: false, truncated: false }
+        buffer.push([i.to_f32()], 0, t)
+    }
+    assert buffer.len() == 2
+    assert buffer.states[0] == 2.0 && buffer.states[1] == 1.0 && buffer.rewards[0] == 2.0
+}
+
+test "grid world walls block and the goal ends the episode" {
+    let env = GridWorld.new(2, 2, [1])
+    let rng = Rng.new(0)
+    let start = env.reset(mut rng)
+    assert start[0] == 1.0
+    let blocked = env.step(3)
+    assert env.at == 0 && !blocked.terminated
+    let _ = env.step(1)
+    let arrived = env.step(3)
+    assert arrived.terminated && arrived.reward == 1.0
+}
+
+test "cart-pole falls when always pushed the same way" {
+    let env = CartPole.new()
+    let rng = Rng.new(1)
+    let _ = env.reset(mut rng)
+    let steps: u64 = 0
+    while true {
+        let t = env.step(1)
+        steps += 1
+        if t.terminated { break }
+        assert steps < 100
+    }
+    assert steps > 5
+}
+
+test "REINFORCE learns the way through a grid" {
+    provide { std.tasks.PoolTasks } {
+        let env = GridWorld.new(4, 4, [5, 6, 13])
+        let agent = Reinforce.new(16, 4, 1)
+        for _i in 0..40u64 { let _ = agent.update(mut env) }
+        // The shortest path takes 6 steps: five cost 0.01 and the last pays 1.
+        let reward = greedy_episode(agent.policy, mut env, mut Rng.new(2))
+        assert reward > 0.9
+    }
+}
+
+test "DQN learns the way through a grid" {
+    provide { std.tasks.PoolTasks } {
+        let env = GridWorld.new(3, 3, [4])
+        let agent = Dqn.new(9, 4, 1)
+        for _i in 0..80u64 { let _ = agent.episode(mut env) }
+        let reward = greedy_episode(agent.online, mut env, mut Rng.new(2))
+        assert reward > 0.9
+    }
+}
+
+test "PPO balances the cart-pole far longer than at the start" {
+    provide { std.tasks.PoolTasks } {
+        let env = CartPole.new()
+        let agent = Ppo.new(4, 2, 1)
+        let first = agent.update(mut env)
+        let best: f32 = first
+        for _i in 0..9u64 {
+            let reward = agent.update(mut env)
+            if reward > best { best = reward }
+        }
+        assert first < 60.0 && best > 200.0
+    }
+}

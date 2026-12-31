@@ -2,6 +2,11 @@
 
 ## Unreleased
 
+- `Engine`: inference without the autograd graph, int8 weights, continuous
+  batching, reusable sessions. SmolLM2 generation went from 1.5 s a token to
+  about 26 tokens a second (53 with int8).
+- `top_p`, `min_p` and repetition penalty; `heme generate` takes sampling
+  options and stops at the end-of-sequence token.
 - Faster CPU training: matmul 1.5-2x at model shapes, vectorised normalisation,
   element-wise ops and AdamW, and fewer copies in the backward pass.
 

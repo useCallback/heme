@@ -100,6 +100,26 @@ match model {
 
 `Gpt.new` and `Llama.new` make randomly initialised models.
 
+## Fast generation
+
+`Engine` compiles a model for inference. It takes the weights, so memory is not
+doubled, and runs without the autograd graph.
+
+```blood
+let engine = heme.Engine.new(heme.load_model("model")?)
+engine.quantize()                       // optional: int8 weights
+
+let session = heme.Session.new(ids.view_of())
+let stop = heme.load_stop_tokens("model")?
+let _ = engine.generate(mut session, 100, .{ temperature: 0.8, top_p: 0.9 }, stop.view_of(), mut rng)
+
+// Many prompts in shared forward passes (continuous batching):
+let done = engine.generate_batch(prompts.view_of(), 100, 8, .{}, stop.view_of(), mut rng)
+```
+
+A `Session` keeps its keys and values: push more tokens and only those are
+computed. `fork` branches it, `truncate` rewinds it to reuse a prefix.
+
 ## Data
 
 ```blood

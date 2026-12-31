@@ -12,8 +12,12 @@ A training step is about twice as slow as PyTorch on the measured machine
   1 MB costs several times a reused one in page faults;
 - gradients of matmul materialise transposed copies;
 - elementwise ops and normalisation run on one thread;
-- every graph copies the parameters into itself, which also makes generation with
-  large models slow and memory hungry.
+- every graph copies the parameters into itself. Generation avoids this through
+  `Engine`; training does not.
+
+Against llama.cpp and vLLM, generation lacks: 4-bit quantization, memory-mapped
+weights, GPU offload, paged attention, automatic prefix caching, speculative
+decoding, constrained output and an HTTP server.
 
 ## Missing, roughly in order of usefulness
 

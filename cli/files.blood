@@ -67,19 +67,3 @@ pub fn export(dir: str, output: str)
     std.sys.Fs.write(output, bytes)?
     std.sys.Stdio.write_out("wrote $output: input_ids [1, $time], output logits [$time, vocab]\n")?
 }
-
-pub fn generate(dir: str, prompt: str, count: u64)
-    needs { std.tasks.Tasks, std.sys.Fs, std.sys.Stdio }
-    fails { std.sys.IoError, heme.FormatError, heme.ModelError, UsageError } {
-    let model = heme.load_model(dir)?
-    let tokenizer = heme.Tokenizer.load("$dir/tokenizer.json")?
-    let ids = tokenizer.encode(prompt)
-    if ids.len() == 0 { fail UsageError { message: "the prompt has no known tokens" } }
-    for id in ids {
-        if id >= model.vocab() { fail UsageError { message: "the tokenizer does not match the model" } }
-    }
-    let rng = heme.Rng.new(11)
-    let out = model.generate(ids.view_of(), count, .{ temperature: 0.8, top_k: 40 }, mut rng)
-    let text = tokenizer.decode(out.view_of())
-    std.sys.Stdio.write_out("$text\n")?
-}

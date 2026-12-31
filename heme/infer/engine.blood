@@ -1,0 +1,394 @@
+namespace heme
+
+// Text generation without the autograd graph: weights are held once, keys and
+// values are appended to per-sequence caches, and attention is computed in
+// place. Several sequences can share one forward pass.
+
+/// Layer norm when `bias` has values, RMS norm otherwise.
+pub struct Norm {
+    pub weight: Vec<f32>
+    pub bias: Vec<f32>
+    pub eps: f32
+}
+
+pub struct EngineLayer {
+    pub attention_norm: Norm
+    pub q: Dense
+    pub k: Dense
+    pub v: Dense
+    pub o: Dense
+    pub mlp_norm: Norm
+    /// The SiLU gate of the LLaMA family. GPT-2 has none and uses GELU on `up`.
+    pub gate: Option<Dense>
+    pub up: Dense
+    pub down: Dense
+}
+
+/// A model compiled for generation.
+pub struct Engine {
+    pub layers: Vec<EngineLayer>
+    pub final_norm: Norm
+    pub head: Dense
+    /// Token embeddings, `[vocab, width]`.
+    pub embed: Vec<f32>
+    /// Learned position embeddings, `[context, width]`, empty with rotary ones.
+    pub positions: Vec<f32>
+    /// Rotary angles, `[context, head_width / 2]`, empty without them.
+    pub cos: Vec<f32>
+    pub sin: Vec<f32>
+    pub vocab: u64
+    pub context: u64
+    pub width: u64
+    pub heads: u64
+    pub kv_heads: u64
+    pub head_width: u64
+}
+
+/// One sequence being generated: its tokens and the keys and values computed
+/// for the first `cached` of them.
+pub struct Session {
+    pub tokens: Vec<u64>
+    pub cached: u64
+    /// `[layer * kv_heads + head]`, each `[cached, head_width]`.
+    pub keys: Vec<Vec<f32>>
+    pub values: Vec<Vec<f32>>
+}
+
+pub fn Session.new(prompt: [u64]) -> Session { Session { tokens: prompt.to_vec(), cached: 0, keys: [], values: [] } }
+
+/// Keeps only the first `length` tokens and their cache, to reuse a prefix.
+pub fn Session.truncate(mut s: Session, length: u64, head_width: u64) {
+    if length >= s.tokens.len() { return }
+    s.tokens.truncate(length)
+    if s.cached <= length { return }
+    s.cached = length
+    for i in 0..s.keys.len() {
+        s.keys[i].truncate(length * head_width)
+        s.values[i].truncate(length * head_width)
+    }
+}
+
+/// A copy that shares nothing, so one prompt can continue several ways.
+pub fn Session.fork(s: Session) -> Session {
+    let keys: Vec<Vec<f32>> = []
+    let values: Vec<Vec<f32>> = []
+    for i in 0..s.keys.len() {
+        keys.push(s.keys[i].clone())
+        values.push(s.values[i].clone())
+    }
+    Session { tokens: s.tokens.clone(), cached: s.cached, keys, values }
+}
+
+fn take_data(mut p: Params, at: u64) -> Vec<f32> {
+    std.mem.replace(mut p.tensors[at].data, [])
+}
+
+fn dense(mut p: Params, weight: u64, bias: Option<u64>) -> Dense {
+    let outputs = p.tensors[weight].shape[0]
+    let inputs = p.tensors[weight].shape[1]
+    let data = take_data(mut p, weight)
+    let offset: Vec<f32> = if bias is .Some(b) { take_data(mut p, b) } else { [] }
+    Dense { weight: .F32(move data), bias: move offset, inputs, outputs }
+}
+
+/// A GPT-2 `[inputs, outputs]` weight, its columns `from..to` turned into rows.
+fn turned(p: Params, l: Linear, from: u64, to: u64) -> Dense {
+    let inputs = p.tensors[l.weight].shape[0]
+    let all = p.tensors[l.weight].shape[1]
+    let data: Vec<f32> = Vec.with_capacity<f32>((to - from) * inputs)
+    for o in from..to {
+        for i in 0..inputs { data.push(p.tensors[l.weight].data[i * all + o]) }
+    }
+    let bias: Vec<f32> = Vec.with_capacity<f32>(to - from)
+    for o in from..to { bias.push(p.tensors[l.bias].data[o]) }
+    Dense { weight: .F32(move data), bias: move bias, inputs, outputs: to - from }
+}
+
+fn compile_llama(move m: Llama) -> Engine {
+    let c = m.config
+    let p = std.mem.replace(mut m.params, Params.new())
+    let layers: Vec<EngineLayer> = []
+    for i in 0..m.layers.len() {
+        let l = m.layers[i]
+        let attention_norm = Norm { weight: take_data(mut p, l.input_norm), bias: [], eps: c.norm_eps }
+        let mlp_norm = Norm { weight: take_data(mut p, l.post_norm), bias: [], eps: c.norm_eps }
+        layers.push(EngineLayer {
+            attention_norm,
+            q: dense(mut p, l.q.weight, l.q.bias),
+            k: dense(mut p, l.k.weight, l.k.bias),
+            v: dense(mut p, l.v.weight, l.v.bias),
+            o: dense(mut p, l.o.weight, l.o.bias),
+            mlp_norm,
+            gate: .Some(dense(mut p, l.gate.weight, l.gate.bias)),
+            up: dense(mut p, l.up.weight, l.up.bias),
+            down: dense(mut p, l.down.weight, l.down.bias),
+        })
+    }
+    let final_norm = Norm { weight: take_data(mut p, m.norm), bias: [], eps: c.norm_eps }
+    // A tied output layer needs its own copy of the embedding.
+    let head = match m.head {
+        .Some(h) => dense(mut p, h, .None)
+        .None => Dense { weight: .F32(p.tensors[m.embed].data.clone()), bias: [], inputs: c.width, outputs: c.vocab }
+    }
+    let half = c.head_width / 2
+    let cos: Vec<f32> = Vec.filled(c.context * half, 0.0)
+    let sin: Vec<f32> = Vec.filled(c.context * half, 0.0)
+    for i in 0..half {
+        let frequency = 1.0 / std.f64.pow(c.rope_theta.to_f64(), (2 * i).to_f64() / c.head_width.to_f64())
+        for t in 0..c.context {
+            let angle = t.to_f64() * frequency
+            cos[t * half + i] = std.f64.cos(angle).to_f32()
+            sin[t * half + i] = std.f64.sin(angle).to_f32()
+        }
+    }
+    Engine {
+        layers,
+        final_norm,
+        head,
+        embed: take_data(mut p, m.embed),
+        positions: [],
+        cos,
+        sin,
+        vocab: c.vocab,
+        context: c.context,
+        width: c.width,
+        heads: c.heads,
+        kv_heads: c.kv_heads,
+        head_width: c.head_width,
+    }
+}
+
+fn compile_gpt(move m: Gpt) -> Engine {
+    let c = m.config
+    let p = std.mem.replace(mut m.params, Params.new())
+    let layers: Vec<EngineLayer> = []
+    for i in 0..m.blocks.len() {
+        let b = m.blocks[i]
+        let attention_norm = Norm { weight: take_data(mut p, b.ln_1.weight), bias: take_data(mut p, b.ln_1.bias), eps: 0.00001 }
+        let mlp_norm = Norm { weight: take_data(mut p, b.ln_2.weight), bias: take_data(mut p, b.ln_2.bias), eps: 0.00001 }
+        let w = c.width
+        layers.push(EngineLayer {
+            attention_norm,
+            q: turned(p, b.attn.qkv, 0, w),
+            k: turned(p, b.attn.qkv, w, 2 * w),
+            v: turned(p, b.attn.qkv, 2 * w, 3 * w),
+            o: turned(p, b.attn.proj, 0, w),
+            mlp_norm,
+            gate: .None,
+            up: turned(p, b.fc, 0, 4 * w),
+            down: turned(p, b.out, 0, w),
+        })
+    }
+    let final_norm = Norm { weight: take_data(mut p, m.ln_f.weight), bias: take_data(mut p, m.ln_f.bias), eps: 0.00001 }
+    let head = Dense { weight: .F32(p.tensors[m.wte].data.clone()), bias: [], inputs: c.width, outputs: c.vocab }
+    Engine {
+        layers,
+        final_norm,
+        head,
+        embed: take_data(mut p, m.wte),
+        positions: take_data(mut p, m.wpe),
+        cos: [],
+        sin: [],
+        vocab: c.vocab,
+        context: c.context,
+        width: c.width,
+        heads: c.heads,
+        kv_heads: c.heads,
+        head_width: c.width / c.heads,
+    }
+}
+
+/// Compiles a model for generation, taking its weights.
+pub fn Engine.new(move model: CausalLm) -> Engine {
+    match move model {
+        .Gpt2(gpt) => compile_gpt(move gpt)
+        .Llama(llama) => compile_llama(move llama)
+    }
+}
+
+/// Stores every weight matrix as int8: about a quarter of the memory, and faster
+/// where memory bandwidth is the limit. Outputs differ slightly from f32.
+pub fn Engine.quantize(mut e: Engine) {
+    for i in 0..e.layers.len() {
+        e.layers[i].q = e.layers[i].q.quantize()
+        e.layers[i].k = e.layers[i].k.quantize()
+        e.layers[i].v = e.layers[i].v.quantize()
+        e.layers[i].o = e.layers[i].o.quantize()
+        e.layers[i].up = e.layers[i].up.quantize()
+        e.layers[i].down = e.layers[i].down.quantize()
+        if e.layers[i].gate is .Some(gate) {
+            let small = gate.quantize()
+            e.layers[i].gate = .Some(move small)
+        }
+    }
+    e.head = e.head.quantize()
+}
+
+fn normalize(n: Norm, x: [f32], rows: u64) -> Vec<f32> {
+    let width = n.weight.len()
+    let out: Vec<f32> = Vec.filled(rows * width, 0.0)
+    let target: [f32] = out.items.slice_mut(0, rows * width)
+    for row in 0..rows {
+        let at = row * width
+        if n.bias.len() > 0 {
+            let (mean, inv_std) = row_stats(x, at, width, n.eps)
+            layer_norm_row(x, at, mean, inv_std, n.weight.view_of(), n.bias.view_of(), mut target)
+        } else {
+            rms_norm_row(x, at, inverse_rms(x, at, width, n.eps), n.weight.view_of(), mut target)
+        }
+    }
+    out
+}
+
+/// Rotates each head of `x`, row `r` sitting at position `place[r]`.
+fn rotate_rows(e: Engine, mut x: Vec<f32>, heads: u64, place: [u64]) {
+    let head = e.head_width
+    let half = head / 2
+    for r in 0..place.len() {
+        for h in 0..heads {
+            let at = (r * heads + h) * head
+            for i in 0..half {
+                let c = e.cos[place[r] * half + i]
+                let s = e.sin[place[r] * half + i]
+                let low = x[at + i]
+                let high = x[at + half + i]
+                x[at + i] = low * c - high * s
+                x[at + half + i] = high * c + low * s
+            }
+        }
+    }
+}
+
+/// Attention of one query over the first `keys` positions, written to `out`.
+fn attend_one(query: [f32], at: u64, keys: [f32], values: [f32], length: u64, head: u64, mut out: [f32]) {
+    let scores: Vec<f32> = Vec.filled(length, 0.0)
+    let scale = 1.0 / head.to_f32().sqrt()
+    for j in 0..length { scores[j] = dot(query, at, keys, j * head, head) * scale }
+    let weights: Vec<f32> = Vec.filled(length, 0.0)
+    softmax_row(scores.view_of(), mut weights.items.slice_mut(0, length), 0, length)
+    for j in 0..length {
+        let w = std.simd.f32x8.splat(weights[j])
+        let i: u64 = 0
+        while i + 8 <= head {
+            let v = std.simd.f32x8.fma(w, std.simd.f32x8.load_slice(values, j * head + i), std.simd.f32x8.load_slice(out, i))
+            std.simd.f32x8.store_slice(v, mut out, i)
+            i += 8
+        }
+        while i < head {
+            out[i] += weights[j] * values[j * head + i]
+            i += 1
+        }
+    }
+}
+
+/// Causal self-attention for the new rows of every session. Row `r` belongs to
+/// session `owner[r]` at position `place[r]`; its keys and values are already
+/// cached.
+fn self_attention(e: Engine, layer: u64, q: [f32], sessions: [Session], owner: [u64], place: [u64]) -> Vec<f32>
+    needs { std.tasks.Tasks } {
+    let head = e.head_width
+    let heads = e.heads
+    let group = e.heads / e.kv_heads
+    let first = layer * e.kv_heads
+    let out: Vec<f32> = Vec.filled(owner.len() * heads * head, 0.0)
+    let target: [f32] = out.items.slice_mut(0, out.len())
+    std.tasks.par_for_chunks_mut(mut target, head, |i: u64, mut chunk: [f32]| -> () {
+        let r = i / heads
+        let h = i % heads
+        let s = owner[r]
+        let kv = first + h / group
+        attend_one(q, i * head, sessions[s].keys[kv].view_of(), sessions[s].values[kv].view_of(), place[r] + 1, head,
+            mut chunk)
+    })
+    out
+}
+
+/// Feeds every session's uncached tokens through the model and returns the
+/// logits after each session's last token, `[sessions, vocab]`. A session must
+/// have uncached tokens and fit the context.
+pub fn Engine.forward(e: Engine, mut sessions: Vec<Session>) -> Vec<f32> needs { std.tasks.Tasks } {
+    let owner: Vec<u64> = []
+    let place: Vec<u64> = []
+    let x: Vec<f32> = []
+    let width = e.width
+    for s in 0..sessions.len() {
+        let total = sessions[s].tokens.len()
+        assert sessions[s].cached < total && total <= e.context
+        if sessions[s].keys.len() == 0 {
+            for _i in 0..(e.layers.len() * e.kv_heads) {
+                sessions[s].keys.push([])
+                sessions[s].values.push([])
+            }
+        }
+        for t in sessions[s].cached..total {
+            let id = sessions[s].tokens[t]
+            assert id < e.vocab
+            owner.push(s)
+            place.push(t)
+            for j in 0..width {
+                let spot: f32 = if e.positions.len() > 0 { e.positions[t * width + j] } else { 0.0 }
+                x.push(e.embed[id * width + j] + spot)
+            }
+        }
+    }
+    let rows = owner.len()
+    assert rows > 0
+    let shared = e.kv_heads * e.head_width
+
+    for l in 0..e.layers.len() {
+        let normed = normalize(e.layers[l].attention_norm, x.view_of(), rows)
+        let q = e.layers[l].q.apply(normed.view_of(), rows)
+        let k = e.layers[l].k.apply(normed.view_of(), rows)
+        let v = e.layers[l].v.apply(normed.view_of(), rows)
+        if e.cos.len() > 0 {
+            rotate_rows(e, mut q, e.heads, place.view_of())
+            rotate_rows(e, mut k, e.kv_heads, place.view_of())
+        }
+        for r in 0..rows {
+            let s = owner[r]
+            for h in 0..e.kv_heads {
+                let kv = l * e.kv_heads + h
+                let from = r * shared + h * e.head_width
+                for i in 0..e.head_width {
+                    sessions[s].keys[kv].push(k[from + i])
+                    sessions[s].values[kv].push(v[from + i])
+                }
+            }
+        }
+        let joined = self_attention(e, l, q.view_of(), sessions.view_of(), owner.view_of(), place.view_of())
+        let attended = e.layers[l].o.apply(joined.view_of(), rows)
+        add_into(mut x.items.slice_mut(0, x.len()), 0, attended.view_of(), 0, attended.len())
+
+        let again = normalize(e.layers[l].mlp_norm, x.view_of(), rows)
+        let up = e.layers[l].up.apply(again.view_of(), rows)
+        match e.layers[l].gate {
+            .Some(gate) => {
+                let raw = gate.apply(again.view_of(), rows)
+                let active: Vec<f32> = Vec.filled(raw.len(), 0.0)
+                silu_into(raw.view_of(), mut active.items.slice_mut(0, active.len()))
+                let product: Vec<f32> = Vec.filled(up.len(), 0.0)
+                mul_slices(active.view_of(), 0, up.view_of(), 0, mut product.items.slice_mut(0, product.len()), 0, up.len())
+                let down = e.layers[l].down.apply(product.view_of(), rows)
+                add_into(mut x.items.slice_mut(0, x.len()), 0, down.view_of(), 0, down.len())
+            }
+            .None => {
+                let active: Vec<f32> = Vec.filled(up.len(), 0.0)
+                gelu_tanh_into(up.view_of(), mut active.items.slice_mut(0, active.len()))
+                let down = e.layers[l].down.apply(active.view_of(), rows)
+                add_into(mut x.items.slice_mut(0, x.len()), 0, down.view_of(), 0, down.len())
+            }
+        }
+    }
+
+    // Only the last row of each session needs logits.
+    let last: Vec<f32> = []
+    for r in 0..rows {
+        if r + 1 == rows || owner[r + 1] != owner[r] {
+            for j in 0..width { last.push(x[r * width + j]) }
+            sessions[owner[r]].cached = place[r] + 1
+        }
+    }
+    let count = sessions.len()
+    let normed = normalize(e.final_norm, last.view_of(), count)
+    e.head.apply(normed.view_of(), count)
+}

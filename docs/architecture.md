@@ -18,6 +18,7 @@ tensor/    Tensor, broadcasting ops, matmul, SIMD maths, conv, random
 autograd/  Graph (the tape) and backward
 nn/        Params, layers, attention
 models/    GPT-2, LLaMA, KV cache, generation, checkpoints
+infer/     the inference engine: fused attention, int8, batching, sampling
 optim/     AdamW, SGD, clipping, schedules
 io/        safetensors, npy, pickle/zip, GGUF, protobuf
 onnx/      parse, evaluate, export

@@ -138,5 +138,28 @@ pub fn logits(dir: str) -> u8
     let error = max_error(g.value(got).reshape(want.shape.view_of()), want)
     std.sys.Stdio.write_out("logits max error $error\n")?
     std.sys.Stdio.write_out("greedy generation matches: $matching\n")?
-    if matching && error < 0.05 { 0 } else { 1 }
+
+    // The inference engine, with f32 and then int8 weights.
+    let engine = heme.Engine.new(heme.load_model(dir)?)
+    let vocab = engine.vocab
+    let last = want.narrow(0, tokens.len() - 1, tokens.len())
+    let engine_ok = true
+    for pass in 0..2u64 {
+        let kind = if pass == 0 { "f32" } else { "int8" }
+        if pass == 1 { engine.quantize() }
+        let batch: Vec<heme.Session> = [heme.Session.new(tokens.view_of())]
+        let row = heme.Tensor.from_vec([1, vocab], engine.forward(mut batch))
+        let off = max_error(row, last)
+
+        let session = heme.Session.new(tokens.view_of())
+        let stop: [u64; 0] = []
+        let _ = engine.generate(mut session, 8, .{}, stop, mut heme.Rng.new(0))
+        let same: u64 = 0
+        for i in tokens.len()..expected.len() {
+            if i < session.tokens.len() && session.tokens[i] == expected[i] { same += 1 }
+        }
+        std.sys.Stdio.write_out("engine $kind: logits max error $off, $same of 8 greedy tokens match\n")?
+        if pass == 0 && (off > 0.05 || same != 8) { engine_ok = false }
+    }
+    if matching && error < 0.05 && engine_ok { 0 } else { 1 }
 }

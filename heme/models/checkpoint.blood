@@ -224,3 +224,29 @@ pub fn save_model(dir: str, model: CausalLm) needs { std.sys.Fs } fails { std.sy
     std.sys.write_text("$dir/config.json", config)?
     save_safetensors("$dir/model.safetensors", out)?
 }
+
+/// The ids that end a sequence, from `eos_token_id` (a number or a list) in
+/// `config.json` or `generation_config.json`. Empty when neither names one.
+pub fn load_stop_tokens(dir: str) -> Vec<u64> needs { std.sys.Fs } fails { std.sys.IoError, ModelError } {
+    let out: Vec<u64> = []
+    for name in ["generation_config.json", "config.json"] {
+        let path = "$dir/$name"
+        if !std.sys.Fs.exists(path)? { continue }
+        let root = parse_config(std.sys.decode_utf8_lossy(std.sys.Fs.read(path)?))?
+        if field(root, "eos_token_id") is .Some(value) {
+            match value {
+                .List { items } => {
+                    for i in 0..items.len() {
+                        let item = items[i].clone()
+                        if item.as_u64() is .Some(id) { out.push(id) }
+                    }
+                }
+                _ => {
+                    if value.as_u64() is .Some(id) { out.push(id) }
+                }
+            }
+        }
+        if out.len() > 0 { break }
+    }
+    out
+}

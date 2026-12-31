@@ -108,6 +108,15 @@ about twice as long. On an AMD Ryzen 5 PRO 5650U, Windows, CPU only, two runs:
 | matmul 2048 | 128-137 GFLOP/s | 150-153 GFLOP/s |
 | training step, 3.3M parameters, batch 8x128 | 695-741 ms | 322-393 ms |
 
+Generation on the same machine, SmolLM2-135M:
+
+| Task | Heme f32 | Heme int8 | Transformers f32 |
+|---|---|---|---|
+| 100 tokens, one prompt | 3.8 s | 1.9 s | 8.9 s |
+| 8 prompts x 50 tokens, batched | 4.3 s | 3.1 s | 8.9 s |
+
+Heme has not been compared with llama.cpp or vLLM.
+
 [Why, and what would help](docs/roadmap.md#speed).
 
 ## Documentation

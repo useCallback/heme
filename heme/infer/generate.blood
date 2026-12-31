@@ -1,0 +1,97 @@
+namespace heme
+
+/// A finished request of [[Engine.generate_batch]].
+pub struct Completion {
+    /// The prompt followed by the new tokens, including a stop token.
+    pub tokens: Vec<u64>
+    /// Whether a stop token ended it, rather than a length limit.
+    pub stopped: bool
+}
+
+fn is_one_of(ids: [u64], id: u64) -> bool {
+    for other in ids {
+        if other == id { return true }
+    }
+    false
+}
+
+/// Samples one token from a row of logits and appends it to `s`.
+fn Engine.extend(e: Engine, mut s: Session, row: [f32], options: Sampling, mut rng: Rng) -> u64 {
+    let logits = row.to_vec()
+    penalize_repeats(mut logits.items.slice_mut(0, logits.len()), s.tokens.view_of(), options.repetition_penalty)
+    let id = sample(logits.view_of(), options, mut rng)
+    s.tokens.push(id)
+    id
+}
+
+/// Appends up to `count` tokens to a session, stopping at an id in `stop` or at
+/// the context length. Returns whether a stop token ended it.
+pub fn Engine.generate(e: Engine, mut s: Session, count: u64, options: Sampling, stop: [u64], mut rng: Rng) -> bool
+    needs { std.tasks.Tasks } {
+    let batch: Vec<Session> = [std.mem.replace(mut s, Session.new([]))]
+    let stopped = false
+    for _step in 0..count {
+        if batch[0].tokens.len() > e.context || batch[0].cached >= batch[0].tokens.len() { break }
+        let logits = e.forward(mut batch)
+        let id = e.extend(mut batch[0], logits.view_of(), options, mut rng)
+        if is_one_of(stop, id) {
+            stopped = true
+            break
+        }
+    }
+    for done in move batch { s = done }
+    stopped
+}
+
+/// Completes many prompts at once, at most `max_batch` in each forward pass. A
+/// finished sequence frees its place for the next one immediately (continuous
+/// batching). Results are in the order of `prompts`.
+pub fn Engine.generate_batch(e: Engine, prompts: [Vec<u64>], count: u64, max_batch: u64, options: Sampling,
+    stop: [u64], mut rng: Rng) -> Vec<Completion> needs { std.tasks.Tasks } {
+    assert max_batch > 0
+    let results: Vec<Completion> = []
+    for i in 0..prompts.len() {
+        assert prompts[i].len() > 0 && prompts[i].len() <= e.context
+        results.push(Completion { tokens: prompts[i].clone(), stopped: false })
+    }
+    if count == 0 { return results }
+
+    let running: Vec<Session> = []
+    // Which prompt each running session answers, and how many tokens it has left.
+    let request: Vec<u64> = []
+    let left: Vec<u64> = []
+    let next: u64 = 0
+    while next < prompts.len() || running.len() > 0 {
+        while running.len() < max_batch && next < prompts.len() {
+            running.push(Session.new(prompts[next].view_of()))
+            request.push(next)
+            left.push(count)
+            next += 1
+        }
+        let logits = e.forward(mut running)
+        for i in 0..running.len() {
+            let id = e.extend(mut running[i], logits[(i * e.vocab)..((i + 1) * e.vocab)], options, mut rng)
+            left[i] -= 1
+            if is_one_of(stop, id) { results[request[i]].stopped = true }
+        }
+        let kept: Vec<Session> = []
+        let requests: Vec<u64> = []
+        let remaining: Vec<u64> = []
+        let slot: u64 = 0
+        for session in move running {
+            let at = request[slot]
+            if !results[at].stopped && left[slot] > 0 && session.tokens.len() <= e.context {
+                kept.push(session)
+                requests.push(at)
+                remaining.push(left[slot])
+            } else {
+                results[at].tokens = session.tokens.clone()
+            }
+            slot += 1
+        }
+        running = kept
+        request = requests
+        left = remaining
+    }
+    results
+}

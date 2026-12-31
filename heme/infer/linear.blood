@@ -1,0 +1,234 @@
+namespace heme
+
+// Matrix-vector work for inference. A weight is `[outputs, inputs]`, so every
+// output is one dot product over a contiguous row, in f32 or in int8.
+
+/// Below this many multiply-adds, one thread is faster than several.
+const SERIAL_BELOW: u64 = 60000
+
+/// The values of a weight matrix, row by row.
+pub enum Matrix {
+    F32(Vec<f32>),
+    /// `value = q * scales[row * blocks + i / 32]`: about four times smaller and
+    /// faster to read, with llama.cpp's blocks of 32.
+    Q8(Vec<i8>, Vec<f32>),
+}
+
+/// `y = x @ weight^T + bias`.
+pub struct Dense {
+    pub weight: Matrix
+    /// Empty when the layer has none.
+    pub bias: Vec<f32>
+    pub inputs: u64
+    pub outputs: u64
+}
+
+/// Values that share one scale.
+const BLOCK: u64 = 32
+
+/// How many blocks cover `width` values.
+fn blocks_in(width: u64) -> u64 { (width + BLOCK - 1) / BLOCK }
+
+/// [[quantize_block]] for every block of a row; scales go to `scales[first..]`.
+fn quantize_row(x: [f32], at: u64, width: u64, mut out: [i8], to: u64, mut scales: [f32], first: u64) {
+    for b in 0..blocks_in(width) {
+        let from = b * BLOCK
+        let size = if width - from < BLOCK { width - from } else { BLOCK }
+        scales[first + b] = quantize_block(x, at + from, size, mut out, to + from)
+    }
+}
+
+/// Scales `x` into `[-127, 127]` and returns the factor that undoes it.
+fn quantize_block(x: [f32], at: u64, width: u64, mut out: [i8], to: u64) -> f32 {
+    let top: f32 = 0.0
+    for j in 0..width { top = std.f32.max(top, std.f32.abs(x[at + j])) }
+    if !(top > 0.0 && top < 3.0e38) {
+        for j in 0..width { out[to + j] = 0 }
+        return 0.0
+    }
+    let inverse = 127.0 / top
+    for j in 0..width {
+        let v = x[at + j] * inverse
+        let rounded = if v < 0.0 { v - 0.5 } else { v + 0.5 }
+        out[to + j] = rounded.to_i32().to_i8()
+    }
+    top / 127.0
+}
+
+/// The int8 form of an f32 weight, one scale per row. A quantized one is copied.
+pub fn Dense.quantize(d: Dense) -> Dense {
+    let weight = match d.weight {
+        .F32(w) => {
+            let q: Vec<i8> = Vec.filled(w.len(), 0)
+            let blocks = blocks_in(d.inputs)
+            let scales: Vec<f32> = Vec.filled(d.outputs * blocks, 0.0)
+            {
+                let target: [i8] = q.items.slice_mut(0, q.len())
+                let factors: [f32] = scales.items.slice_mut(0, scales.len())
+                for row in 0..d.outputs {
+                    quantize_row(w.view_of(), row * d.inputs, d.inputs, mut target, row * d.inputs, mut factors,
+                        row * blocks)
+                }
+            }
+            Matrix.Q8(move q, move scales)
+        }
+        .Q8(q, scales) => Matrix.Q8(q.clone(), scales.clone())
+    }
+    Dense { weight, bias: d.bias.clone(), inputs: d.inputs, outputs: d.outputs }
+}
+
+/// Dot products of four consecutive weight rows with one input row.
+fn dot4(w: [f32], row: u64, x: [f32], at: u64, width: u64, mut out: [f32], to: u64, stride: u64) {
+    let z = std.simd.f32x8.splat(0.0)
+    let a = z
+    let b = z
+    let c = z
+    let d = z
+    let j: u64 = 0
+    while j + 8 <= width {
+        let v = std.simd.f32x8.load_slice(x, at + j)
+        a = std.simd.f32x8.fma(std.simd.f32x8.load_slice(w, row * width + j), v, a)
+        b = std.simd.f32x8.fma(std.simd.f32x8.load_slice(w, (row + 1) * width + j), v, b)
+        c = std.simd.f32x8.fma(std.simd.f32x8.load_slice(w, (row + 2) * width + j), v, c)
+        d = std.simd.f32x8.fma(std.simd.f32x8.load_slice(w, (row + 3) * width + j), v, d)
+        j += 8
+    }
+    let sums: [f32; 4] = [sum8(a), sum8(b), sum8(c), sum8(d)]
+    while j < width {
+        for r in 0..4u64 { sums[r] += w[(row + r) * width + j] * x[at + j] }
+        j += 1
+    }
+    for r in 0..4u64 { out[to + r * stride] = sums[r] }
+}
+
+/// `sum(a[a_at..][i] * b[b_at..][i])`.
+pub fn dot(a: [f32], a_at: u64, b: [f32], b_at: u64, n: u64) -> f32 {
+    let x = std.simd.f32x8.splat(0.0)
+    let y = std.simd.f32x8.splat(0.0)
+    let i: u64 = 0
+    while i + 16 <= n {
+        x = std.simd.f32x8.fma(std.simd.f32x8.load_slice(a, a_at + i), std.simd.f32x8.load_slice(b, b_at + i), x)
+        y = std.simd.f32x8.fma(std.simd.f32x8.load_slice(a, a_at + i + 8), std.simd.f32x8.load_slice(b, b_at + i + 8), y)
+        i += 16
+    }
+    let total = sum8(x + y)
+    while i < n {
+        total += a[a_at + i] * b[b_at + i]
+        i += 1
+    }
+    total
+}
+
+/// The dot product of two quantized rows with their block scales.
+fn dot_q8(w: [i8], w_at: u64, w_scales: [f32], w_first: u64, x: [i8], x_at: u64, x_scales: [f32], x_first: u64,
+    n: u64) -> f32 {
+    let total = std.simd.f32x8.splat(0.0)
+    let i: u64 = 0
+    let b: u64 = 0
+    while i + BLOCK <= n {
+        let sums = std.simd.i8x32.sdot(std.simd.i32x8.splat(0), std.simd.i8x32.load_slice(w, w_at + i),
+            std.simd.i8x32.load_slice(x, x_at + i))
+        let scale = std.simd.f32x8.splat(w_scales[w_first + b] * x_scales[x_first + b])
+        total = std.simd.f32x8.fma(std.simd.i32x8.to_f32(sums), scale, total)
+        i += BLOCK
+        b += 1
+    }
+    let rest: i32 = 0
+    let tail: f32 = 0.0
+    if i < n {
+        while i < n {
+            rest += w[w_at + i].to_i32() * x[x_at + i].to_i32()
+            i += 1
+        }
+        tail = rest.to_f32() * w_scales[w_first + b] * x_scales[x_first + b]
+    }
+    sum8(total) + tail
+}
+
+/// Fills `chunk` with the outputs from `first` on, `[outputs][rows]`.
+fn f32_outputs(w: [f32], x: [f32], rows: u64, width: u64, first: u64, mut chunk: [f32]) {
+    let count = chunk.len() / rows
+    for b in 0..rows {
+        let o: u64 = 0
+        while o + 4 <= count {
+            dot4(w, first + o, x, b * width, width, mut chunk, o * rows + b, rows)
+            o += 4
+        }
+        while o < count {
+            chunk[o * rows + b] = dot(w, (first + o) * width, x, b * width, width)
+            o += 1
+        }
+    }
+}
+
+fn q8_outputs(w: [i8], scales: [f32], x: [i8], x_scales: [f32], rows: u64, width: u64, first: u64, mut chunk: [f32]) {
+    let count = chunk.len() / rows
+    for o in 0..count {
+        let row = first + o
+        for b in 0..rows {
+            let blocks = blocks_in(width)
+            chunk[o * rows + b] = dot_q8(w, row * width, scales, row * blocks, x, b * width, x_scales, b * blocks, width)
+        }
+    }
+}
+
+/// Outputs per task: about four tasks a thread, in multiples of four.
+fn task_outputs(outputs: u64, threads: u64) -> u64 {
+    let share = outputs / (4 * threads)
+    if share < 4 { 4 } else { share / 4 * 4 }
+}
+
+/// `[rows, outputs]` from `[rows, inputs]`.
+pub fn Dense.apply(d: Dense, x: [f32], rows: u64) -> Vec<f32> needs { std.tasks.Tasks } {
+    assert rows > 0 && x.len() == rows * d.inputs
+    let width = d.inputs
+    // Computed `[outputs][rows]`, so each task owns whole weight rows.
+    let turned: Vec<f32> = Vec.filled(d.outputs * rows, 0.0)
+    {
+        let target: [f32] = turned.items.slice_mut(0, turned.len())
+        let serial = d.outputs * rows * width < SERIAL_BELOW
+        let per = task_outputs(d.outputs, std.tasks.Tasks.width())
+        match d.weight {
+            .F32(w) => {
+                let weights: [f32] = w.view_of()
+                if serial {
+                    f32_outputs(weights, x, rows, width, 0, mut target)
+                } else {
+                    std.tasks.par_for_chunks_mut(mut target, per * rows, |i: u64, mut chunk: [f32]| -> () {
+                        f32_outputs(weights, x, rows, width, i * per, mut chunk)
+                    })
+                }
+            }
+            .Q8(q, scales) => {
+                let quantized: Vec<i8> = Vec.filled(x.len(), 0)
+                let blocks = blocks_in(width)
+                let x_scales: Vec<f32> = Vec.filled(rows * blocks, 0.0)
+                {
+                    let into: [i8] = quantized.items.slice_mut(0, quantized.len())
+                    let factors: [f32] = x_scales.items.slice_mut(0, x_scales.len())
+                    for b in 0..rows { quantize_row(x, b * width, width, mut into, b * width, mut factors, b * blocks) }
+                }
+                let weights: [i8] = q.view_of()
+                let w_scales: [f32] = scales.view_of()
+                let inputs: [i8] = quantized.view_of()
+                let in_scales: [f32] = x_scales.view_of()
+                if serial {
+                    q8_outputs(weights, w_scales, inputs, in_scales, rows, width, 0, mut target)
+                } else {
+                    std.tasks.par_for_chunks_mut(mut target, per * rows, |i: u64, mut chunk: [f32]| -> () {
+                        q8_outputs(weights, w_scales, inputs, in_scales, rows, width, i * per, mut chunk)
+                    })
+                }
+            }
+        }
+    }
+    let out: Vec<f32> = Vec.filled(d.outputs * rows, 0.0)
+    let biased = d.bias.len() > 0
+    for b in 0..rows {
+        for o in 0..d.outputs {
+            let extra: f32 = if biased { d.bias[o] } else { 0.0 }
+            out[b * d.outputs + o] = turned[o * rows + b] + extra
+        }
+    }
+    out
+}

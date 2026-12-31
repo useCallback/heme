@@ -5,6 +5,7 @@ usage: heme <command>
 
   train <text file> <model dir> [steps]     train a language model on your text
   generate <model dir> <prompt> [tokens]    continue a prompt (GPT-2, LLaMA, Mistral, Qwen2)
+      --int8 --temperature T --top-k N --top-p P --min-p P --repeat-penalty R --seed N
   info <file or model dir>                  list the tensors in a model
   convert <file or model dir> <out>         convert weights; the extension picks the format
   export <model dir> <out.onnx>             export a GPT-2 model to ONNX
@@ -30,10 +31,7 @@ fn dispatch(args: Vec<str>) -> u8
                 let steps = count_argument(args.view_of(), 500)?
                 heme_cli.train.fit(args[1].clone(), args[2].clone(), steps)?
             }
-            "generate" if args.len() >= 3 => {
-                let count = count_argument(args.view_of(), 100)?
-                heme_cli.generate(args[1].clone(), args[2].clone(), count)?
-            }
+            "generate" if args.len() >= 3 => heme_cli.generate(heme_cli.parse_generate(args.view_of())?)?
             "info" if args.len() == 2 => heme_cli.info(args[1].clone())?
             "convert" if args.len() == 3 => heme_cli.convert(args[1].clone(), args[2].clone())?
             "export" if args.len() == 3 => heme_cli.export(args[1].clone(), args[2].clone())?

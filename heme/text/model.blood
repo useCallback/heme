@@ -1,0 +1,213 @@
+namespace heme
+
+// The three models that turn a pre-tokenized word into ids.
+
+enum Model {
+    Bpe {
+        /// `left * 2^32 + right` to merge priority, and to the merged id.
+        ranks: Map<u64, u64>
+        joined: Map<u64, u64>
+        unknown: Option<u64>
+        prefix: str
+        suffix: str
+        fuse_unknown: bool
+        byte_fallback: bool
+        ignore_merges: bool
+    },
+    WordPiece { unknown: u64, prefix: str, max_chars: u64 },
+    Unigram { scores: Vec<f64>, unknown: u64, floor: f64 },
+}
+
+fn pair_key(left: u64, right: u64) -> u64 { left * 0x1_0000_0000 + right }
+
+/// Merges adjacent ids, always the best-ranked pair first and the leftmost of
+/// equals, in n log n.
+fn merge_pairs(ids: Vec<u64>, ranks: Map<u64, u64>, joined: Map<u64, u64>) -> Vec<u64> {
+    let n = ids.len()
+    if n < 2 { return ids.clone() }
+    let none = std.u64.MAX
+    let symbols = ids.clone()
+    let after: Vec<u64> = []
+    let before: Vec<u64> = []
+    let alive: Vec<bool> = Vec.filled(n, true)
+    for i in 0..n {
+        after.push(if i + 1 < n { i + 1 } else { none })
+        before.push(if i > 0 { i - 1 } else { none })
+    }
+    // The heap gives the largest first, so keys are stored upside down.
+    let queue = std.BinaryHeap.new<u64>()
+    for i in 0..(n - 1) {
+        if ranks.lookup(pair_key(symbols[i], symbols[i + 1])) is .Some(rank) {
+            queue.push(none - pair_key(rank, i))
+        }
+    }
+    while queue.pop() is .Some(stored) {
+        let key = none - stored
+        let rank = key >> 32
+        let at = key & 0xFFFF_FFFF
+        if !alive[at] || after[at] == none { continue }
+        let next = after[at]
+        let pair = pair_key(symbols[at], symbols[next])
+        // An entry made for symbols that have since changed is stale.
+        if (ranks.lookup(pair) ?? none) != rank { continue }
+        symbols[at] = joined.lookup(pair) ?? symbols[at]
+        alive[next] = false
+        let beyond = after[next]
+        after[at] = beyond
+        if beyond != none {
+            before[beyond] = at
+            if ranks.lookup(pair_key(symbols[at], symbols[beyond])) is .Some(r) {
+                queue.push(none - pair_key(r, at))
+            }
+        }
+        let previous = before[at]
+        if previous != none {
+            if ranks.lookup(pair_key(symbols[previous], symbols[at])) is .Some(r) {
+                queue.push(none - pair_key(r, previous))
+            }
+        }
+    }
+    let out: Vec<u64> = []
+    for i in 0..n {
+        if alive[i] { out.push(symbols[i]) }
+    }
+    out
+}
+
+fn hex_byte(b: u64) -> str {
+    let digits = "0123456789ABCDEF"
+    let out = "<0x"
+    out.push(digits[(b >> 4)..((b >> 4) + 1)])
+    out.push(digits[(b & 15)..((b & 15) + 1)])
+    out.push(">")
+    out
+}
+
+/// Appends an unknown id, merged with the one before it when `fuse` is set.
+priv fn push_unknown(mut out: Vec<u64>, id: u64, fuse: bool, mut last: bool) {
+    if !(fuse && last) { out.push(id) }
+    last = true
+}
+
+priv fn bpe_word(vocab: Map<str, u64>, word: str, ranks: Map<u64, u64>, joined: Map<u64, u64>,
+    unknown: Option<u64>, prefix: str, suffix: str, fuse: bool, fallback: bool) -> Vec<u64> {
+    let ids: Vec<u64> = []
+    let after_unknown = false
+    let (chars, starts) = chars_of(word)
+    for i in 0..chars.len() {
+        let symbol = word[starts[i]..starts[i + 1]].clone()
+        if i > 0 && !prefix.is_empty() { symbol = "$prefix$symbol" }
+        if i + 1 == chars.len() && !suffix.is_empty() { symbol = "$symbol$suffix" }
+        if vocab.lookup(symbol) is .Some(id) {
+            ids.push(id)
+            after_unknown = false
+            continue
+        }
+        if fallback {
+            let bytes: [u8] = symbol
+            for b in bytes {
+                if vocab.lookup(hex_byte(b.to_u64())) is .Some(id) {
+                    ids.push(id)
+                    after_unknown = false
+                } else if unknown is .Some(u) {
+                    push_unknown(mut ids, u, fuse, mut after_unknown)
+                }
+            }
+        } else if unknown is .Some(u) {
+            push_unknown(mut ids, u, fuse, mut after_unknown)
+        }
+        // With no unknown token the character is dropped, as Hugging Face does.
+    }
+    merge_pairs(ids, ranks, joined)
+}
+
+/// Greedy longest match first, as BERT does.
+fn wordpiece_word(vocab: Map<str, u64>, word: str, unknown: u64, prefix: str, max_chars: u64,
+    longest: u64) -> Vec<u64> {
+    let (chars, starts) = chars_of(word)
+    if chars.len() > max_chars { return [unknown].to_vec() }
+    let ids: Vec<u64> = []
+    let from: u64 = 0
+    while from < chars.len() {
+        let end = chars.len()
+        let found: Option<u64> = .None
+        while end > from {
+            if starts[end] - starts[from] <= longest {
+                let part = word[starts[from]..starts[end]].clone()
+                if from > 0 { part = "$prefix$part" }
+                found = vocab.lookup(part)
+                if found is .Some(_) { break }
+            }
+            end -= 1
+        }
+        let .Some(id) = found else { return [unknown].to_vec() }
+        ids.push(id)
+        from = end
+    }
+    ids
+}
+
+/// The most probable segmentation (Viterbi).
+fn unigram_word(vocab: Map<str, u64>, word: str, scores: [f64], unknown: u64, floor: f64,
+    longest: u64) -> Vec<u64> {
+    let (chars, starts) = chars_of(word)
+    let n = chars.len()
+    let none = std.u64.MAX
+    let best: Vec<f64> = Vec.filled(n + 1, 0.0f64)
+    let from: Vec<u64> = Vec.filled(n + 1, none)
+    let token: Vec<u64> = Vec.filled(n + 1, 0u64)
+    for i in 0..n {
+        let single = false
+        let end = i + 1
+        while end <= n && starts[end] - starts[i] <= longest {
+            if vocab.lookup(word[starts[i]..starts[end]].clone()) is .Some(id) {
+                if id < scores.len() {
+                    let total = best[i] + scores[id]
+                    if from[end] == none || total > best[end] {
+                        best[end] = total
+                        from[end] = i
+                        token[end] = id
+                    }
+                    if end == i + 1 { single = true }
+                }
+            }
+            end += 1
+        }
+        if !single {
+            let total = best[i] + floor
+            if from[i + 1] == none || total > best[i + 1] {
+                best[i + 1] = total
+                from[i + 1] = i
+                token[i + 1] = unknown
+            }
+        }
+    }
+    let backwards: Vec<u64> = []
+    let at = n
+    while at > 0 {
+        backwards.push(token[at])
+        at = from[at]
+    }
+    let ids: Vec<u64> = []
+    let i = backwards.len()
+    while i > 0 {
+        i -= 1
+        // A run of unknown characters becomes one unknown token.
+        if backwards[i] == unknown && ids.len() > 0 && ids[ids.len() - 1] == unknown { continue }
+        ids.push(backwards[i])
+    }
+    ids
+}
+
+fn model_word(model: Model, vocab: Map<str, u64>, longest: u64, word: str) -> Vec<u64> {
+    match model {
+        .Bpe { ranks, joined, unknown, prefix, suffix, fuse_unknown, byte_fallback, ignore_merges } => {
+            if ignore_merges {
+                if vocab.lookup(word) is .Some(id) { return [id].to_vec() }
+            }
+            bpe_word(vocab, word, ranks, joined, unknown, prefix, suffix, fuse_unknown, byte_fallback)
+        }
+        .WordPiece { unknown, prefix, max_chars } => wordpiece_word(vocab, word, unknown, prefix, max_chars, longest)
+        .Unigram { scores, unknown, floor } => unigram_word(vocab, word, scores.view_of(), unknown, floor, longest)
+    }
+}

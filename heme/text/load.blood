@@ -1,0 +1,418 @@
+namespace heme
+
+// Reading `tokenizer.json`. Anything not implemented exactly is refused.
+
+/// The member `key`, treating `null` as absent.
+fn json_member(v: std.json.Value, key: str) -> Option<view std.json.Value> {
+    match v.get_view(key) {
+        .Some(found) => if found.is_null() { .None } else { .Some(found) }
+        .None => .None
+    }
+}
+
+fn json_need(v: std.json.Value, key: str) -> view std.json.Value fails { FormatError } {
+    let .Some(found) = json_member(v, key) else { fail FormatError { message: "the tokenizer has no $key" } }
+    found
+}
+
+fn json_string(v: std.json.Value, key: str) -> str {
+    match json_member(v, key) {
+        .Some(found) => found.as_str() ?? ""
+        .None => ""
+    }
+}
+
+fn json_need_string(v: std.json.Value, key: str) -> str fails { FormatError } {
+    let value = json_need(v, key)?
+    let .Some(text) = value.as_str() else { fail FormatError { message: "$key is not a string" } }
+    text
+}
+
+fn json_flag(v: std.json.Value, key: str, fallback: bool) -> bool {
+    match json_member(v, key) {
+        .Some(found) => found.as_bool() ?? fallback
+        .None => fallback
+    }
+}
+
+fn json_u64(v: std.json.Value, key: str, fallback: u64) -> u64 {
+    match json_member(v, key) {
+        .Some(found) => found.as_u64() ?? fallback
+        .None => fallback
+    }
+}
+
+fn json_item(v: std.json.Value, i: u64) -> view std.json.Value fails { FormatError } {
+    let .Some(found) = v.at_view(i) else { fail FormatError { message: "a list in the tokenizer is too short" } }
+    found
+}
+
+fn json_count(v: std.json.Value) -> u64 {
+    match v {
+        .List { items } => items.len()
+        _ => 0
+    }
+}
+
+/// The `String` form of a replace pattern; regular expressions are refused.
+fn literal_pattern(step: std.json.Value) -> str fails { FormatError } {
+    let pattern = json_need(step, "pattern")?
+    let text = json_string(pattern, "String")
+    if text.is_empty() { fail FormatError { message: "regular expression replacements are not supported" } }
+    text
+}
+
+fn word_at(raw: [u8], at: u64) -> u32 {
+    let value: u32 = 0
+    for k in 0..4u64 { value = value | (raw[at + k].to_u32() << (8 * k).to_u32()) }
+    value
+}
+
+fn read_precompiled(step: std.json.Value) -> Normalizer fails { FormatError } {
+    let encoded = json_need_string(step, "precompiled_charsmap")?
+    let raw = std.enc.base64_decode_vec(encoded, .Standard) catch {
+        std.Malformed { .. } => { fail FormatError { message: "bad precompiled_charsmap" } }
+    }
+    if raw.len() < 4 { fail FormatError { message: "bad precompiled_charsmap" } }
+    let size = word_at(raw.view_of(), 0).to_u64()
+    if size % 4 != 0 || size > raw.len() - 4 { fail FormatError { message: "bad precompiled_charsmap" } }
+    let trie: Vec<u32> = []
+    for i in 0..(size / 4) { trie.push(word_at(raw.view_of(), 4 + i * 4)) }
+    let mapped: Vec<u8> = []
+    for i in (4 + size)..raw.len() { mapped.push(raw[i]) }
+    .Precompiled { trie, mapped }
+}
+
+/// Appends the normalizer `step`, flattening sequences.
+fn read_normalizer(step: std.json.Value, mut out: Vec<Normalizer>, depth: u64) fails { FormatError } {
+    if depth > 8 { fail FormatError { message: "normalizers nest too deeply" } }
+    let kind = json_need_string(step, "type")?
+    match kind {
+        "Sequence" => {
+            let list = json_need(step, "normalizers")?
+            for i in 0..json_count(list) { read_normalizer(json_item(list, i)?, mut out, depth + 1)? }
+        }
+        "NFC" => out.push(.Nfc)
+        "NFD" => out.push(.Nfd)
+        "Lowercase" => out.push(.Lowercase)
+        "StripAccents" => out.push(.StripAccents)
+        "BertNormalizer" => {
+            let lower = json_flag(step, "lowercase", true)
+            out.push(.Bert {
+                clean: json_flag(step, "clean_text", true)
+                chinese: json_flag(step, "handle_chinese_chars", true)
+                accents: json_flag(step, "strip_accents", lower)
+                lower
+            })
+        }
+        "Prepend" => out.push(.Prepend { text: json_need_string(step, "prepend")? })
+        "Replace" => out.push(.Replace { pattern: literal_pattern(step)?, content: json_need_string(step, "content")? })
+        "Precompiled" => out.push(read_precompiled(step)?)
+        _ => fail FormatError { message: "unsupported normalizer: $kind" }
+    }
+}
+
+const LLAMA3_SPLIT: str = r#"(?i:'s|'t|'re|'ve|'m|'ll|'d)|[^\r\n\p{L}\p{N}]?\p{L}+|\p{N}{1,3}| ?[^\s\p{L}\p{N}]+[\r\n]*|\s*[\r\n]+|\s+(?!\S)|\s+"#
+const QWEN2_SPLIT: str = r#"(?i:'s|'t|'re|'ve|'m|'ll|'d)|[^\r\n\p{L}\p{N}]?\p{L}+|\p{N}| ?[^\s\p{L}\p{N}]+[\r\n]*|\s*[\r\n]+|\s+(?!\S)|\s+"#
+
+fn read_metaspace(step: std.json.Value) -> (str, u64) fails { FormatError } {
+    let mark = json_need_string(step, "replacement")?
+    if mark.is_empty() { fail FormatError { message: "bad Metaspace replacement" } }
+    let scheme = json_string(step, "prepend_scheme")
+    let prepend: u64 = match scheme {
+        "never" => 0
+        "first" => 1
+        "" | "always" => 2
+        _ => fail FormatError { message: "unknown prepend_scheme" }
+    }
+    // Older files say `add_prefix_space` instead.
+    if !json_flag(step, "add_prefix_space", true) { prepend = 0 }
+    (mark, prepend)
+}
+
+fn read_splitter(step: std.json.Value, mut out: Vec<Splitter>, depth: u64) fails { FormatError } {
+    if depth > 8 { fail FormatError { message: "pre_tokenizers nest too deeply" } }
+    let kind = json_need_string(step, "type")?
+    match kind {
+        "Sequence" => {
+            let list = json_need(step, "pretokenizers")?
+            for i in 0..json_count(list) { read_splitter(json_item(list, i)?, mut out, depth + 1)? }
+        }
+        "ByteLevel" => out.push(.ByteLevel {
+            prefix_space: json_flag(step, "add_prefix_space", true), regex: json_flag(step, "use_regex", true)
+        })
+        "Digits" => out.push(.Digits { individual: json_flag(step, "individual_digits", false) })
+        "BertPreTokenizer" => out.push(.Bert)
+        "WhitespaceSplit" => out.push(.Whitespace)
+        "Metaspace" => {
+            let (mark, prepend) = read_metaspace(step)?
+            out.push(.Metaspace { mark, prepend, split: json_flag(step, "split", true) })
+        }
+        "Split" => {
+            let pattern = json_string(json_need(step, "pattern")?, "Regex")
+            if json_string(step, "behavior") != "Isolated" || json_flag(step, "invert", false) {
+                fail FormatError { message: "unsupported Split pre_tokenizer" }
+            }
+            if pattern == LLAMA3_SPLIT {
+                out.push(.Words { digits: 3 })
+            } else if pattern == QWEN2_SPLIT {
+                out.push(.Words { digits: 1 })
+            } else {
+                fail FormatError { message: "unsupported Split pattern" }
+            }
+        }
+        _ => fail FormatError { message: "unsupported pre_tokenizer: $kind" }
+    }
+}
+
+fn read_decoder(step: std.json.Value, mut out: Vec<Decoder>, depth: u64) fails { FormatError } {
+    if depth > 8 { fail FormatError { message: "decoders nest too deeply" } }
+    let kind = json_need_string(step, "type")?
+    match kind {
+        "Sequence" => {
+            let list = json_need(step, "decoders")?
+            for i in 0..json_count(list) { read_decoder(json_item(list, i)?, mut out, depth + 1)? }
+        }
+        "ByteLevel" => out.push(.ByteLevel)
+        "WordPiece" => out.push(.WordPiece {
+            prefix: json_string(step, "prefix"), cleanup: json_flag(step, "cleanup", true)
+        })
+        "Metaspace" => {
+            let (mark, prepend) = read_metaspace(step)?
+            out.push(.Metaspace { mark, strip: prepend != 0 })
+        }
+        "Replace" => out.push(.Replace { pattern: literal_pattern(step)?, content: json_need_string(step, "content")? })
+        "ByteFallback" => out.push(.ByteFallback)
+        "Fuse" => out.push(.Fuse)
+        "Strip" => out.push(.Strip {
+            content: json_string(step, "content"), start: json_u64(step, "start", 0), stop: json_u64(step, "stop", 0)
+        })
+        _ => fail FormatError { message: "unsupported decoder: $kind" }
+    }
+}
+
+/// The ids a `TemplateProcessing` puts before and after a single text.
+fn read_template(step: std.json.Value, mut before: Vec<u64>, mut after: Vec<u64>) fails { FormatError } {
+    let single = json_need(step, "single")?
+    let specials = json_need(step, "special_tokens")?
+    let seen = false
+    for i in 0..json_count(single) {
+        let part = json_item(single, i)?
+        if json_member(part, "Sequence") is .Some(_) {
+            if seen { fail FormatError { message: "unsupported post_processor template" } }
+            seen = true
+            continue
+        }
+        let name = json_need_string(json_need(part, "SpecialToken")?, "id")?
+        let ids = json_need(json_need(specials, name)?, "ids")?
+        for k in 0..json_count(ids) {
+            let .Some(id) = json_item(ids, k)?.as_u64() else { fail FormatError { message: "bad post_processor id" } }
+            if seen { after.push(id) } else { before.push(id) }
+        }
+    }
+    if !seen { fail FormatError { message: "unsupported post_processor template" } }
+}
+
+fn read_post(step: std.json.Value, mut before: Vec<u64>, mut after: Vec<u64>, depth: u64) fails { FormatError } {
+    if depth > 8 { fail FormatError { message: "post_processors nest too deeply" } }
+    let kind = json_need_string(step, "type")?
+    match kind {
+        "Sequence" => {
+            let list = json_need(step, "processors")?
+            for i in 0..json_count(list) { read_post(json_item(list, i)?, mut before, mut after, depth + 1)? }
+        }
+        // Only trims offsets.
+        "ByteLevel" => {}
+        "TemplateProcessing" => read_template(step, mut before, mut after)?
+        "BertProcessing" | "RobertaProcessing" => {
+            let cls = json_item(json_need(step, "cls")?, 1)?.as_u64()
+            let sep = json_item(json_need(step, "sep")?, 1)?.as_u64()
+            let .Some(first) = cls else { fail FormatError { message: "bad post_processor id" } }
+            let .Some(last) = sep else { fail FormatError { message: "bad post_processor id" } }
+            // A later processor wraps around what the earlier ones added.
+            before.push(first)
+            after.push(last)
+        }
+        _ => fail FormatError { message: "unsupported post_processor: $kind" }
+    }
+}
+
+fn read_vocab(vocab: std.json.Value, mut t: Tokenizer) fails { FormatError } {
+    match vocab {
+        .Object { keys, values } => {
+            if keys.len() > 0xFFFF_FFFF { fail FormatError { message: "vocabulary too large" } }
+            let ordered: Vec<str> = Vec.filled(keys.len(), "")
+            let used: Vec<bool> = Vec.filled(keys.len(), false)
+            for i in 0..keys.len() {
+                let id = values[i].as_u64() ?? keys.len()
+                if id >= keys.len() || used[id] { fail FormatError { message: "token ids are not contiguous" } }
+                used[id] = true
+                ordered[id] = keys[i].clone()
+            }
+            for id in 0..ordered.len() {
+                if t.add_token(ordered[id].clone()) != id { fail FormatError { message: "a token is listed twice" } }
+            }
+        }
+        _ => fail FormatError { message: "vocab is not an object" }
+    }
+}
+
+/// WordPiece and Unigram try every length up to the longest token, so a crafted
+/// huge one would make encoding quadratic.
+fn bounded_tokens(t: Tokenizer) fails { FormatError } {
+    for i in 0..t.tokens.len() {
+        if t.tokens[i].len() > 1024 { fail FormatError { message: "a token is longer than 1024 bytes" } }
+    }
+}
+
+fn read_bpe(model: std.json.Value, mut t: Tokenizer) -> Model fails { FormatError } {
+    read_vocab(json_need(model, "vocab")?, mut t)?
+    if json_member(model, "dropout") is .Some(_) { fail FormatError { message: "BPE dropout is not supported" } }
+    let merges = json_need(model, "merges")?
+    let ranks = Map.new<u64, u64>()
+    let joined = Map.new<u64, u64>()
+    let prefix = json_string(model, "continuing_subword_prefix")
+    let count = json_count(merges)
+    if count > 0x7FFF_FFFF { fail FormatError { message: "too many merges" } }
+    for i in 0..count {
+        let entry = json_item(merges, i)?
+        let left = ""
+        let right = ""
+        match entry.as_str() {
+            .Some(line) => {
+                let halves = line.split(" ")
+                if halves.len() != 2 { fail FormatError { message: "bad merge" } }
+                left = halves[0].clone()
+                right = halves[1].clone()
+            }
+            .None => {
+                left = json_item(entry, 0)?.as_str() ?? ""
+                right = json_item(entry, 1)?.as_str() ?? ""
+            }
+        }
+        let rest = right.clone()
+        if !prefix.is_empty() && right.starts_with(prefix) { rest = right[prefix.len()..right.len()].clone() }
+        let .Some(a) = t.vocab.lookup(left) else { fail FormatError { message: "a merge is not in the vocabulary" } }
+        let .Some(b) = t.vocab.lookup(right) else { fail FormatError { message: "a merge is not in the vocabulary" } }
+        let .Some(whole) = t.vocab.lookup("$left$rest") else {
+            fail FormatError { message: "a merge is not in the vocabulary" }
+        }
+        let key = pair_key(a, b)
+        ranks.insert(key, i)
+        joined.insert(key, whole)
+    }
+    let unknown: Option<u64> = .None
+    let name = json_string(model, "unk_token")
+    if !name.is_empty() {
+        unknown = t.vocab.lookup(name)
+        if unknown is .None { fail FormatError { message: "unk_token is not in the vocabulary" } }
+    }
+    .Bpe {
+        ranks, joined, unknown, prefix
+        suffix: json_string(model, "end_of_word_suffix")
+        fuse_unknown: json_flag(model, "fuse_unk", false)
+        byte_fallback: json_flag(model, "byte_fallback", false)
+        ignore_merges: json_flag(model, "ignore_merges", false)
+    }
+}
+
+fn read_wordpiece(model: std.json.Value, mut t: Tokenizer) -> Model fails { FormatError } {
+    read_vocab(json_need(model, "vocab")?, mut t)?
+    bounded_tokens(t)?
+    let name = json_need_string(model, "unk_token")?
+    let .Some(unknown) = t.vocab.lookup(name) else { fail FormatError { message: "unk_token is not in the vocabulary" } }
+    .WordPiece {
+        unknown
+        prefix: json_string(model, "continuing_subword_prefix")
+        max_chars: json_u64(model, "max_input_chars_per_word", 100)
+    }
+}
+
+fn read_unigram(model: std.json.Value, mut t: Tokenizer) -> Model fails { FormatError } {
+    let vocab = json_need(model, "vocab")?
+    if json_flag(model, "byte_fallback", false) {
+        fail FormatError { message: "Unigram byte fallback is not supported" }
+    }
+    let scores: Vec<f64> = []
+    let lowest = 0.0f64
+    for i in 0..json_count(vocab) {
+        let entry = json_item(vocab, i)?
+        let token = json_item(entry, 0)?.as_str() ?? ""
+        let .Some(score) = json_item(entry, 1)?.as_f64() else { fail FormatError { message: "bad Unigram score" } }
+        if t.add_token(token) != i { fail FormatError { message: "a token is listed twice" } }
+        if i == 0 || score < lowest { lowest = score }
+        scores.push(score)
+    }
+    bounded_tokens(t)?
+    let unknown = json_u64(model, "unk_id", scores.len())
+    if unknown >= scores.len() { fail FormatError { message: "the tokenizer has no unknown token" } }
+    .Unigram { scores, unknown, floor: lowest - 10.0 }
+}
+
+fn read_added(list: std.json.Value, mut t: Tokenizer) fails { FormatError } {
+    for i in 0..json_count(list) {
+        let entry = json_item(list, i)?
+        let content = json_string(entry, "content")
+        if content.is_empty() { fail FormatError { message: "bad added token" } }
+        if json_flag(entry, "single_word", false) {
+            fail FormatError { message: "single_word added tokens are not supported" }
+        }
+        let id = t.add_token(content.clone())
+        t.added.push(Added {
+            content, id
+            pattern: ""
+            lstrip: json_flag(entry, "lstrip", false)
+            rstrip: json_flag(entry, "rstrip", false)
+            normalized: json_flag(entry, "normalized", false)
+            special: json_flag(entry, "special", false)
+        })
+    }
+}
+
+/// Reads a Hugging Face `tokenizer.json`: BPE, WordPiece or Unigram.
+pub fn Tokenizer.from_json(text: str) -> Tokenizer fails { FormatError } {
+    let root = std.json.Value.parse(text) catch {
+        std.json.Bad { .. } => { fail FormatError { message: "tokenizer is not valid JSON" } }
+    }
+    if json_member(root, "truncation") is .Some(_) || json_member(root, "padding") is .Some(_) {
+        fail FormatError { message: "truncation and padding settings are not supported" }
+    }
+    let model = json_need(root, "model")?
+    let out = Tokenizer.empty()
+    let kind = json_string(model, "type")
+    // Older files leave the type out; the members tell them apart.
+    if kind.is_empty() {
+        kind = if json_member(model, "unk_id") is .Some(_) { "Unigram" }
+            else if json_member(model, "merges") is .Some(_) { "BPE" }
+            else { "WordPiece" }
+    }
+    out.model = match kind {
+        "BPE" => read_bpe(model, mut out)?
+        "WordPiece" => read_wordpiece(model, mut out)?
+        "Unigram" => read_unigram(model, mut out)?
+        _ => fail FormatError { message: "unsupported tokenizer model: $kind" }
+    }
+    if json_member(root, "added_tokens") is .Some(list) { read_added(list, mut out)? }
+    if json_member(root, "normalizer") is .Some(step) { read_normalizer(step, mut out.normalizers, 0)? }
+    if json_member(root, "pre_tokenizer") is .Some(step) { read_splitter(step, mut out.splitters, 0)? }
+    if json_member(root, "decoder") is .Some(step) { read_decoder(step, mut out.decoders, 0)? }
+    if json_member(root, "post_processor") is .Some(step) { read_post(step, mut out.before, mut out.after, 0)? }
+    let count = out.tokens.len()
+    for id in out.before {
+        if id >= count { fail FormatError { message: "bad post_processor id" } }
+    }
+    for id in out.after {
+        if id >= count { fail FormatError { message: "bad post_processor id" } }
+    }
+    out.finish()
+    out.source = text.clone()
+    out
+}
+
+pub fn Tokenizer.load(path: str) -> Tokenizer needs { std.sys.Fs } fails { std.sys.IoError, FormatError } {
+    let bytes = std.sys.Fs.read(path)?
+    let text = std.text.from_utf8_slice(bytes.view_of()) catch {
+        std.Malformed { .. } => { fail FormatError { message: "tokenizer is not UTF-8" } }
+    }
+    Tokenizer.from_json(text)?
+}

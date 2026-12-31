@@ -63,7 +63,8 @@ Full surface: `docs/library.md` in the repository, or `blood show heme.<name>`.
 - CPU training only; GPU does matrix multiply only; CUDA is untested.
 - Slower than PyTorch.
 - f32 only; a model needs about 4 bytes per parameter, more while generating.
-- Tokenizers: GPT-2 style byte-level BPE only.
+- Tokenizers: see docs/formats.md for the families and chat templates verified;
+  others are refused.
 - LLaMA rotary scaling (Llama 3.1+) and sliding windows are refused.
 
 Check `docs/roadmap.md` before promising a feature.

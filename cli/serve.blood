@@ -1,6 +1,6 @@
 namespace heme_cli
 
-// An OpenAI-compatible completion server on one event loop. Every request in
+// An OpenAI-compatible completion and chat server on one event loop. Every request in
 // flight shares each forward pass (continuous batching), and a new prompt
 // reuses the keys and values of the longest matching earlier one.
 
@@ -28,6 +28,8 @@ struct Job {
     options: heme.Sampling
     rng: heme.Rng
     stream: bool
+    /// Answer in the chat shape.
+    chat: bool
     /// Bytes of generated text already streamed.
     sent: u64
 }
@@ -37,6 +39,8 @@ struct Server {
     tokenizer: heme.Tokenizer
     stop: Vec<u64>
     model: str
+    /// `None` when the model has no chat template Heme recognises.
+    template: Option<heme.ChatTemplate>
     waiting: Vec<Connection>
     jobs: Vec<Job>
     sessions: Vec<heme.Session>
@@ -81,15 +85,38 @@ fn Server.session_for(s: Server, ids: [u64]) -> heme.Session {
     session
 }
 
-fn completion_json(number: u64, model: str, text: str, finish: str) -> str {
+/// One response or stream chunk, in the completion or the chat shape.
+fn answer_json(job: Job, model: str, text: str, finish: str) -> str {
     let safe = escape_json(text)
     let name = escape_json(model)
-    "{\"id\":\"cmpl-$number\",\"object\":\"text_completion\",\"model\":\"$name\",\"choices\":[{\"index\":0,\"text\":\"$safe\",\"finish_reason\":$finish}]}"
+    let number = job.number
+    let (kind, id, content) = if !job.chat {
+        ("text_completion", "cmpl", "\"text\":\"$safe\"")
+    } else if job.stream {
+        ("chat.completion.chunk", "chatcmpl", "\"delta\":{\"content\":\"$safe\"}")
+    } else {
+        ("chat.completion", "chatcmpl", "\"message\":{\"role\":\"assistant\",\"content\":\"$safe\"}")
+    }
+    "{\"id\":\"$id-$number\",\"object\":\"$kind\",\"model\":\"$name\",\"choices\":[{\"index\":0,$content,\"finish_reason\":$finish}]}"
 }
 
 fn respond(move fd: std.os.Fd, response: str) needs { std.sys.Net } {
     let _ = send(fd, response)
     std.sys.Net.close_quiet(move fd)
+}
+
+fn request_of(body: str, chat: bool) -> CompletionRequest fails { heme_cli.UsageError } {
+    if chat { parse_chat(body)? } else { parse_completion(body)? }
+}
+
+/// The ids of a request's prompt, rendering a conversation first.
+fn Server.prompt_ids(s: Server, asked: CompletionRequest) -> Vec<u64> fails { heme.FormatError } {
+    if asked.messages.len() == 0 { return s.tokenizer.encode(asked.prompt) }
+    let .Some(template) = s.template else {
+        fail heme.FormatError { message: "this model has no chat template that Heme recognises" }
+    }
+    // The rendered text already holds the special tokens.
+    s.tokenizer.encode_raw(template.render(asked.messages.view_of(), true)?)
 }
 
 /// Answers one complete request, or queues its generation.
@@ -103,7 +130,8 @@ fn Server.handle(mut s: Server, move fd: std.os.Fd, request: HttpRequest) needs 
         respond(move fd, json_response(200, "{\"object\":\"list\",\"data\":[{\"id\":\"$name\",\"object\":\"model\",\"owned_by\":\"heme\"}]}"))
         return
     }
-    if request.path != "/v1/completions" {
+    let chat = request.path == "/v1/chat/completions"
+    if !chat && request.path != "/v1/completions" {
         respond(move fd, error_response(404, "unknown path"))
         return
     }
@@ -111,13 +139,18 @@ fn Server.handle(mut s: Server, move fd: std.os.Fd, request: HttpRequest) needs 
         respond(move fd, error_response(405, "use POST"))
         return
     }
-    let asked = parse_completion(request.body) catch {
+    let asked = request_of(request.body, chat) catch {
         heme_cli.UsageError { message } => {
             respond(move fd, error_response(400, message))
             return
         }
     }
-    let ids = s.tokenizer.encode(asked.prompt)
+    let ids = s.prompt_ids(asked) catch {
+        heme.FormatError { message } => {
+            respond(move fd, error_response(400, message))
+            return
+        }
+    }
     let fits = ids.len() > 0 && ids.len() <= s.engine.context
     let known = true
     for id in ids {
@@ -141,6 +174,7 @@ fn Server.handle(mut s: Server, move fd: std.os.Fd, request: HttpRequest) needs 
         options: asked.options,
         rng: heme.Rng.new(if asked.seed == 0 { s.served } else { asked.seed }),
         stream: asked.stream,
+        chat,
         sent: 0,
     })
 }
@@ -148,7 +182,7 @@ fn Server.handle(mut s: Server, move fd: std.os.Fd, request: HttpRequest) needs 
 /// The text generated so far, without a trailing partial character.
 fn Server.text_of(s: Server, session: heme.Session, from: u64) -> str {
     let new = session.tokens.slice(from, session.tokens.len())
-    let text = s.tokenizer.decode(new.view_of())
+    let text = s.tokenizer.decode_text(new.view_of())
     while text.ends_with("\u{FFFD}") {
         let bytes: [u8] = text
         text = std.sys.decode_utf8_lossy(bytes[0..(bytes.len() - 3)].to_vec())
@@ -164,7 +198,7 @@ fn Server.stream_text(s: Server, job: Job, session: heme.Session, finish: str) -
     if bytes.len() <= job.sent && finish == "null" { return (true, job.sent) }
     let from = if job.sent < bytes.len() { job.sent } else { bytes.len() }
     let added = std.sys.decode_utf8_lossy(bytes[from..bytes.len()].to_vec())
-    let chunk = completion_json(job.number, s.model, added, finish)
+    let chunk = answer_json(job, s.model, added, finish)
     (send(job.fd, "data: $chunk\n\n"), bytes.len())
 }
 
@@ -196,7 +230,7 @@ fn Server.step(mut s: Server) needs { std.tasks.Tasks, std.sys.Net } {
             if done && ok { alive = send(job.fd, "data: [DONE]\n\n") }
         } else if done {
             let text = s.text_of(current, job.prompt_length)
-            let body = completion_json(job.number, s.model, text, finish)
+            let body = answer_json(job, s.model, text, finish)
             alive = send(job.fd, json_response(200, body))
         }
         if done || !alive {
@@ -273,6 +307,20 @@ fn Server.receive(mut s: Server) needs { std.sys.Net, std.sys.Clock } {
     }
 }
 
+/// The model's chat template, if it has one Heme recognises.
+fn chat_template(dir: str) -> Option<heme.ChatTemplate>
+    needs { std.sys.Fs, std.sys.Stdio } fails { std.sys.IoError } {
+    let path = "$dir/tokenizer_config.json"
+    if !std.sys.Fs.exists(path)? { return .None }
+    let text = std.sys.decode_utf8_lossy(std.sys.Fs.read(path)?)
+    try {
+        return .Some(heme.ChatTemplate.from_config(text)?)
+    } catch {
+        heme.FormatError { message } => std.sys.Stdio.eprintln("heme: chat is off: $message")
+    }
+    .None
+}
+
 /// Closes every connection still open.
 fn Server.shutdown(move s: Server) needs { std.sys.Net } {
     let Server { waiting, jobs, .. } = move s
@@ -298,11 +346,13 @@ pub fn serve(dir: str, port: u16, int8: bool)
     defer std.sys.Net.close_quiet(move listener)
     std.sys.Net.set_nonblocking(listener, true)?
     std.sys.Stdio.write_out("serving $dir on http://127.0.0.1:$port\n")?
+    let template = chat_template(dir)?
     let server = Server {
         engine,
         tokenizer,
         stop,
         model: dir.clone(),
+        template,
         waiting: [],
         jobs: [],
         sessions: [],

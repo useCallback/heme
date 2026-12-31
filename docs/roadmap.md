@@ -17,12 +17,12 @@ A training step is about twice as slow as PyTorch on the measured machine
 
 Against llama.cpp and vLLM, generation lacks: 4-bit quantization, memory-mapped
 weights, GPU offload, paged attention, automatic prefix caching, speculative
-decoding, constrained output, and chat completions in the server.
+decoding, and constrained output.
 
 ## Missing, roughly in order of usefulness
 
 1. Speed: reused tensor buffers, borrowed parameters in the graph, parallel elementwise ops.
-2. More tokenizers: pre-tokenizer sequences, WordPiece, SentencePiece.
+2. More of `tokenizer.json`: NFKC, other split patterns, a Jinja subset.
 3. f16 / bf16 and quantized tensors in memory.
 4. GPU training, and CUDA tested on hardware.
 5. LoRA with DoRA, dropout or biases; adapters in `generate`.

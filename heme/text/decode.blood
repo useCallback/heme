@@ -1,0 +1,127 @@
+namespace heme
+
+// Decoders: rewrite the list of token strings, which is then concatenated.
+
+enum Decoder {
+    ByteLevel,
+    WordPiece { prefix: str, cleanup: bool },
+    Metaspace { mark: str, strip: bool },
+    Replace { pattern: str, content: str },
+    ByteFallback,
+    Fuse,
+    Strip { content: str, start: u64, stop: u64 },
+}
+
+/// The byte a `<0xAB>` token stands for.
+fn fallback_byte(token: str) -> Option<u8> {
+    let bytes: [u8] = token
+    if bytes.len() != 6 || !token.starts_with("<0x") || bytes[5] != 62 { return .None }
+    let high = std.enc.hex_nibble(bytes[3])?
+    let low = std.enc.hex_nibble(bytes[4])?
+    .Some(high * 16 + low)
+}
+
+/// What BERT's decoder tidies up.
+fn clean_up(move text: str) -> str {
+    let out = text
+    out = out.replace(" .", ".")
+    out = out.replace(" ?", "?")
+    out = out.replace(" !", "!")
+    out = out.replace(" ,", ",")
+    out = out.replace(" ' ", "'")
+    out = out.replace(" n't", "n't")
+    out = out.replace(" 'm", "'m")
+    out = out.replace(" do not", " don't")
+    out = out.replace(" 's", "'s")
+    out = out.replace(" 've", "'ve")
+    out.replace(" 're", "'re")
+}
+
+fn strip_token(token: str, content: str, start: u64, stop: u64) -> str {
+    let from: u64 = 0
+    let end = token.len()
+    if content.is_empty() { return token.clone() }
+    let cut: u64 = 0
+    while cut < start && from + content.len() <= end && std.text.matches_at(token, from, content) {
+        from += content.len()
+        cut += 1
+    }
+    cut = 0
+    while cut < stop && from + content.len() <= end && std.text.matches_at(token, end - content.len(), content) {
+        end -= content.len()
+        cut += 1
+    }
+    token[from..end].clone()
+}
+
+fn byte_level_decode(bytes_of: Map<str, u64>, tokens: Vec<str>) -> str {
+    let out: Vec<u8> = []
+    for i in 0..tokens.len() {
+        for c in tokens[i].chars() {
+            let symbol = ""
+            symbol.push_char(c)
+            if bytes_of.lookup(symbol) is .Some(b) {
+                out.push(b.to_u8())
+            } else {
+                let literal: [u8] = symbol
+                for b in literal { out.push(b) }
+            }
+        }
+    }
+    std.sys.decode_utf8_lossy(out)
+}
+
+fn apply_decoder(step: Decoder, move tokens: Vec<str>, bytes_of: Map<str, u64>) -> Vec<str> {
+    let out: Vec<str> = []
+    match step {
+        .ByteLevel => out.push(byte_level_decode(bytes_of, tokens))
+        .WordPiece { prefix, cleanup } => {
+            for i in 0..tokens.len() {
+                let token = tokens[i].clone()
+                if i > 0 {
+                    if token.starts_with(prefix) {
+                        token = token[prefix.len()..token.len()].clone()
+                    } else {
+                        token = " $token"
+                    }
+                }
+                if cleanup { token = clean_up(token) }
+                out.push(token)
+            }
+        }
+        .Metaspace { mark, strip } => {
+            for i in 0..tokens.len() {
+                let token = tokens[i].replace(mark, " ")
+                if i == 0 && strip && token.starts_with(" ") { token = token[1..token.len()].clone() }
+                out.push(token)
+            }
+        }
+        .Replace { pattern, content } => {
+            for i in 0..tokens.len() { out.push(tokens[i].replace(pattern, content)) }
+        }
+        .ByteFallback => {
+            let pending: Vec<u8> = []
+            for i in 0..tokens.len() {
+                if fallback_byte(tokens[i]) is .Some(b) {
+                    pending.push(b)
+                    continue
+                }
+                if pending.len() > 0 {
+                    out.push(std.text.from_utf8_lossy(pending.view_of()))
+                    pending.clear()
+                }
+                out.push(tokens[i].clone())
+            }
+            if pending.len() > 0 { out.push(std.text.from_utf8_lossy(pending.view_of())) }
+        }
+        .Fuse => {
+            let all = ""
+            for i in 0..tokens.len() { all.push(tokens[i]) }
+            out.push(all)
+        }
+        .Strip { content, start, stop } => {
+            for i in 0..tokens.len() { out.push(strip_token(tokens[i], content, start, stop)) }
+        }
+    }
+    out
+}

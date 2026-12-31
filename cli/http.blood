@@ -120,6 +120,8 @@ pub const STREAM_HEADERS: str = "HTTP/1.1 200 OK\r\nContent-Type: text/event-str
 /// What a completion request asks for.
 pub struct CompletionRequest {
     pub prompt: str
+    /// The conversation of a chat request; empty for a plain completion.
+    pub messages: Vec<heme.ChatMessage>
     pub max_tokens: u64
     pub options: heme.Sampling
     pub seed: u64
@@ -144,17 +146,15 @@ fn whole_member(root: std.json.Value, key: str, fallback: u64) -> u64 fails { he
     n
 }
 
-/// Reads the body of `POST /v1/completions`.
-pub fn parse_completion(body: str) -> CompletionRequest fails { heme_cli.UsageError } {
-    let root = std.json.Value.parse(body) catch {
+fn object_of(body: str) -> std.json.Value fails { heme_cli.UsageError } {
+    std.json.Value.parse(body) catch {
         _ => { fail heme_cli.UsageError { message: "the body is not valid JSON" } }
     }
-    let .Some(prompt_value) = member(root, "prompt") else {
-        fail heme_cli.UsageError { message: "prompt is required" }
-    }
-    let .Some(prompt) = prompt_value.as_str() else {
-        fail heme_cli.UsageError { message: "prompt must be a string" }
-    }
+}
+
+/// The fields both kinds of request share.
+fn settings(root: std.json.Value, move prompt: str, move messages: Vec<heme.ChatMessage>) -> CompletionRequest
+    fails { heme_cli.UsageError } {
     let options = heme.Sampling {
         temperature: number_member(root, "temperature", 1.0)?,
         top_k: whole_member(root, "top_k", 0)?,
@@ -163,11 +163,53 @@ pub fn parse_completion(body: str) -> CompletionRequest fails { heme_cli.UsageEr
         repetition_penalty: number_member(root, "repetition_penalty", 1.0)?,
     }
     let stream = if member(root, "stream") is .Some(v) { v.as_bool() ?? false } else { false }
+    let limit: u64 = if messages.len() > 0 { 256 } else { 16 }
     CompletionRequest {
         prompt,
-        max_tokens: whole_member(root, "max_tokens", 16)?,
+        messages,
+        max_tokens: whole_member(root, "max_tokens", limit)?,
         options,
         seed: whole_member(root, "seed", 0)?,
         stream,
     }
+}
+
+/// Reads the body of `POST /v1/completions`.
+pub fn parse_completion(body: str) -> CompletionRequest fails { heme_cli.UsageError } {
+    let root = object_of(body)?
+    let .Some(prompt_value) = member(root, "prompt") else {
+        fail heme_cli.UsageError { message: "prompt is required" }
+    }
+    let .Some(prompt) = prompt_value.as_str() else {
+        fail heme_cli.UsageError { message: "prompt must be a string" }
+    }
+    settings(root, prompt, [])?
+}
+
+/// Reads the body of `POST /v1/chat/completions`.
+pub fn parse_chat(body: str) -> CompletionRequest fails { heme_cli.UsageError } {
+    let root = object_of(body)?
+    let .Some(list) = member(root, "messages") else {
+        fail heme_cli.UsageError { message: "messages is required" }
+    }
+    let messages: Vec<heme.ChatMessage> = []
+    match list {
+        .List { items } => {
+            for i in 0..items.len() {
+                let item = items[i].clone()
+                let role = if member(item, "role") is .Some(v) { v.as_str() ?? "" } else { "" }
+                let .Some(content) = member(item, "content") else {
+                    fail heme_cli.UsageError { message: "every message needs a role and string content" }
+                }
+                let .Some(text) = content.as_str() else {
+                    fail heme_cli.UsageError { message: "every message needs a role and string content" }
+                }
+                if role.is_empty() { fail heme_cli.UsageError { message: "every message needs a role and string content" } }
+                messages.push(heme.ChatMessage { role, content: text })
+            }
+        }
+        _ => fail heme_cli.UsageError { message: "messages must be a list" }
+    }
+    if messages.len() == 0 { fail heme_cli.UsageError { message: "messages is empty" } }
+    settings(root, "", messages)?
 }

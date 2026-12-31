@@ -35,3 +35,17 @@ test "completion bodies are read with defaults and type checks" {
 test "JSON strings are escaped" {
     assert escape_json("a\"b\\c\nd\te") == "a\\\"b\\\\c\\nd\\u0009e"
 }
+
+test "chat bodies need a list of role and content" {
+    let asked = parse_chat("{\"messages\":[{\"role\":\"user\",\"content\":\"hi\"}]}")?
+    assert asked.messages.len() == 1 && asked.max_tokens == 256
+    for body in ["{}", "{\"messages\":[]}", "{\"messages\":[{\"role\":\"user\"}]}", "{\"messages\":7}"] {
+        let refused = false
+        try {
+            let _ = parse_chat(body)?
+        } catch {
+            heme_cli.UsageError { .. } => refused = true
+        }
+        assert refused
+    }
+}

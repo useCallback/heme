@@ -2,7 +2,7 @@
 
 ## Unreleased
 
-- `heme serve`: OpenAI-compatible completions with streaming, continuous
+- `heme serve`: OpenAI-compatible completions and chat completions with streaming, continuous
   batching and prefix reuse.
 - Building your own models: gradients for 1-D and 2-D convolution and pooling,
   batch norm, dropout, MSE, BCE-with-logits and Huber losses; `Mlp`, `Conv1d`,
@@ -14,6 +14,9 @@
   `heme merge`, resumable checkpoints, gradient accumulation, RMSprop, Adagrad,
   schedules, a shuffled batch loader for text and JSON lines, and reinforcement
   learning (REINFORCE, DQN, PPO, cart-pole and grid world).
+- Tokenizers: WordPiece, Unigram, Metaspace, normalizers, pre-tokenizer
+  sequences and chat templates for common formats. `Tokenizer.encode` now adds
+  the post-processor's special tokens, as Hugging Face does.
 - `Engine`: inference without the autograd graph, int8 weights, continuous
   batching, reusable sessions. SmolLM2 generation went from 1.5 s a token to
   about 26 tokens a second (53 with int8).

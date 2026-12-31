@@ -43,13 +43,14 @@ curl http://127.0.0.1:8080/v1/completions \
   -d '{"prompt": "Once upon a time", "max_tokens": 64, "temperature": 0.8}'
 ```
 
-`/v1/completions` (with `stream`), `/v1/models` and `/health` follow the OpenAI
+`/v1/completions` and `/v1/chat/completions` (with `stream`), `/v1/models` and `/health` follow the OpenAI
 shape. Up to 8 requests share each forward pass and the rest wait; a prompt
 reuses the cache of the longest matching earlier one. Sampling fields:
 `temperature`, `top_k`, `top_p`, `min_p`, `repetition_penalty`, `seed`.
 
 It listens on 127.0.0.1 only and has no authentication or TLS. Put a reverse
-proxy in front of it before exposing it. Chat completions are not implemented.
+proxy in front of it before exposing it. Chat needs a model whose template Heme
+recognises ([which ones](formats.md#chat-templates)).
 
 ## Converting
 

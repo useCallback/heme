@@ -1,0 +1,170 @@
+namespace heme
+
+// Chat templates. Jinja is not interpreted: the templates below are known by
+// the SHA-256 of their exact text and rendered by hand; others are refused.
+
+pub struct ChatMessage {
+    pub role: str
+    pub content: str
+}
+
+const CHATML_HASH: str = "fcf7a096fe99a48fd9ad2b250bf9237e96e8f48bffec1c7ea4d3f225176cd40e"
+const MISTRAL_HASH: str = "26a59556925c987317ce5291811ba3b7f32ec4c647c400c6cc7e3a9993007ba7"
+const SMOLLM2_HASH: str = "872be49dbb638044ad01b60388f48d469ff2980e5f0dccdc22ec907db54d0788"
+const QWEN2_HASH: str = "793202280c0910ab26bc6eb57c8212c2417324c6d8c4efd0d10d59092ab3e3eb"
+const LLAMA3_HASH: str = "ba03a121d097859c7b5b9cd03af99aafe95275210d2876f642ad9929a150f122"
+const MISTRAL_V3_HASH: str = "e16746b40344d6c5b5265988e0328a0bf7277be86f1c335156eae07e29c82826"
+
+enum ChatKind {
+    /// `<|im_start|>role` blocks, with the system message added when the
+    /// conversation does not start with one (empty: none).
+    ChatML { system: str },
+    Llama3,
+    /// The `[INST]` form of Mistral 7B v0.1.
+    Mistral,
+    /// Mistral 7B Instruct v0.3, without tool calls.
+    MistralV3,
+}
+
+pub struct ChatTemplate {
+    kind: ChatKind
+    bos: str
+    eos: str
+}
+
+fn known_template(source: str) -> ChatKind fails { FormatError } {
+    let bytes: [u8] = source
+    let digest = std.enc.hex_32(std.crypto.sha256(bytes))
+    if digest == CHATML_HASH { return .ChatML { system: "" } }
+    if digest == SMOLLM2_HASH {
+        return .ChatML { system: "You are a helpful AI assistant named SmolLM, trained by Hugging Face" }
+    }
+    if digest == QWEN2_HASH { return .ChatML { system: "You are a helpful assistant." } }
+    if digest == LLAMA3_HASH { return .Llama3 }
+    if digest == MISTRAL_HASH { return .Mistral }
+    if digest == MISTRAL_V3_HASH { return .MistralV3 }
+    fail FormatError { message: "unrecognised chat template" }
+}
+
+/// A token of `tokenizer_config.json`: a string, or an object with `content`.
+fn config_token(root: std.json.Value, key: str) -> str {
+    let .Some(value) = root.get_view(key) else { return "" }
+    match value.get_view("content") {
+        .Some(content) => content.as_str() ?? ""
+        .None => value.as_str() ?? ""
+    }
+}
+
+/// Reads the `chat_template` of a `tokenizer_config.json`.
+pub fn ChatTemplate.from_config(text: str) -> ChatTemplate fails { FormatError } {
+    let root = std.json.Value.parse(text) catch {
+        std.json.Bad { .. } => { fail FormatError { message: "tokenizer_config is not valid JSON" } }
+    }
+    let .Some(entry) = root.get_view("chat_template") else {
+        fail FormatError { message: "the tokenizer has no chat template" }
+    }
+    let .Some(source) = entry.as_str() else { fail FormatError { message: "unrecognised chat template" } }
+    ChatTemplate { kind: known_template(source)?, bos: config_token(root, "bos_token"), eos: config_token(root, "eos_token") }
+}
+
+/// Python's `str.strip`, which Jinja's `trim` is.
+fn trimmed(text: str) -> str {
+    let start: u64 = 0
+    let end: u64 = 0
+    let at: u64 = 0
+    let seen = false
+    for c in text.chars() {
+        let code: u32 = c
+        let width: u64 = if code < 0x80 { 1 } else if code < 0x800 { 2 } else if code < 0x10000 { 3 } else { 4 }
+        if !(std.text.is_whitespace(c) || (code >= 28 && code <= 31)) {
+            if !seen { start = at }
+            seen = true
+            end = at + width
+        }
+        at += width
+    }
+    if seen { text[start..end].clone() } else { "" }
+}
+
+fn chatml_block(mut out: str, role: str, content: str) {
+    out.push("<|im_start|>")
+    out.push(role)
+    out.push("\n")
+    out.push(content)
+    out.push("<|im_end|>\n")
+}
+
+/// The prompt for a conversation, as `apply_chat_template` renders it. Encode
+/// it with `Tokenizer.encode_raw`: it already holds the special tokens.
+pub fn ChatTemplate.render(t: ChatTemplate, messages: [ChatMessage], add_generation_prompt: bool) -> str
+    fails { FormatError } {
+    let out = ""
+    match t.kind {
+        .ChatML { system } => {
+            if !system.is_empty() && messages.len() > 0 && messages[0].role != "system" {
+                chatml_block(mut out, "system", system)
+            }
+            for i in 0..messages.len() { chatml_block(mut out, messages[i].role, messages[i].content) }
+            if add_generation_prompt { out.push("<|im_start|>assistant\n") }
+        }
+        .Llama3 => {
+            for i in 0..messages.len() {
+                if i == 0 { out.push(t.bos) }
+                out.push("<|start_header_id|>")
+                out.push(messages[i].role)
+                out.push("<|end_header_id|>\n\n")
+                out.push(trimmed(messages[i].content))
+                out.push("<|eot_id|>")
+            }
+            if add_generation_prompt { out.push("<|start_header_id|>assistant<|end_header_id|>\n\n") }
+        }
+        .Mistral => {
+            out.push(t.bos)
+            for i in 0..messages.len() {
+                let role = messages[i].role.clone()
+                if (role == "user") != (i % 2 == 0) {
+                    fail FormatError { message: "roles must alternate user and assistant" }
+                }
+                if role == "user" {
+                    out.push("[INST] ")
+                    out.push(messages[i].content)
+                    out.push(" [/INST]")
+                } else if role == "assistant" {
+                    out.push(messages[i].content)
+                    out.push(t.eos)
+                } else {
+                    fail FormatError { message: "only user and assistant roles are supported" }
+                }
+            }
+        }
+        .MistralV3 => {
+            if messages.len() == 0 { fail FormatError { message: "the conversation is empty" } }
+            let system = messages[0].role == "system"
+            let start: u64 = if system { 1 } else { 0 }
+            for i in start..messages.len() {
+                if (messages[i].role == "user") != ((i - start) % 2 == 0) {
+                    fail FormatError { message: "roles must alternate user and assistant" }
+                }
+            }
+            out.push(t.bos)
+            for i in start..messages.len() {
+                if messages[i].role == "user" {
+                    out.push("[INST] ")
+                    if system && i + 1 == messages.len() {
+                        out.push(messages[0].content)
+                        out.push("\n\n")
+                    }
+                    out.push(messages[i].content)
+                    out.push("[/INST]")
+                } else if messages[i].role == "assistant" {
+                    out.push(" ")
+                    out.push(trimmed(messages[i].content))
+                    out.push(t.eos)
+                } else {
+                    fail FormatError { message: "unsupported role in the conversation" }
+                }
+            }
+        }
+    }
+    out
+}

@@ -28,6 +28,7 @@ blood build heme_checks.main -o build/heme-checks     # .exe on Windows
 | `python tools/onnx_check.py make` (after parity) | `heme-checks onnx` | `python tools/onnx_check.py verify` |
 | `python tools/data_check.py make` | `heme-checks data` | `python tools/data_check.py verify` |
 | `python tools/lora_check.py make` | `heme-checks lora` | `python tools/lora_check.py verify` |
+| `python tools/tokenizer_check.py make` (downloads 30 MB) | `heme-checks tokenizers` | `python tools/tokenizer_check.py verify` |
 | `python tools/real_model.py` (downloads 270 MB) | `heme-checks logits build/real` | |
 
 On Windows set `PYTHONUTF8=1`.

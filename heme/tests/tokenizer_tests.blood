@@ -1,0 +1,123 @@
+namespace heme
+
+const BERT: str = r#"{"added_tokens":[{"id":0,"content":"[UNK]","special":true},{"id":1,"content":"[CLS]","special":true},{"id":2,"content":"[SEP]","special":true}],
+"normalizer":{"type":"BertNormalizer","clean_text":true,"handle_chinese_chars":true,"strip_accents":null,"lowercase":true},
+"pre_tokenizer":{"type":"BertPreTokenizer"},
+"post_processor":{"type":"TemplateProcessing","single":[{"SpecialToken":{"id":"[CLS]"}},{"Sequence":{"id":"A"}},{"SpecialToken":{"id":"[SEP]"}}],
+"special_tokens":{"[CLS]":{"ids":[1]},"[SEP]":{"ids":[2]}}},
+"decoder":{"type":"WordPiece","prefix":"\u0023\u0023","cleanup":true},
+"model":{"type":"WordPiece","unk_token":"[UNK]","continuing_subword_prefix":"\u0023\u0023","max_input_chars_per_word":100,
+"vocab":{"[UNK]":0,"[CLS]":1,"[SEP]":2,"cafe":3,"un":4,"\u0023\u0023able":5,".":6,"中":7}}}"#
+
+const UNIGRAM: str = r#"{"added_tokens":[{"id":1,"content":"</s>","special":true}],
+"pre_tokenizer":{"type":"Sequence","pretokenizers":[{"type":"WhitespaceSplit"},{"type":"Metaspace","replacement":"▁","add_prefix_space":true}]},
+"post_processor":{"type":"TemplateProcessing","single":[{"Sequence":{"id":"A"}},{"SpecialToken":{"id":"</s>"}}],"special_tokens":{"</s>":{"ids":[1]}}},
+"decoder":{"type":"Metaspace","replacement":"▁","add_prefix_space":true},
+"model":{"unk_id":0,"vocab":[["<unk>",0.0],["</s>",0.0],["▁",-3.0],["a",-3.0],["b",-3.0],["▁a",-2.0],["ab",-2.5],["▁ab",-9.0]]}}"#
+
+/// The shape of SmolLM2's: digits split off, then GPT-2's byte-level BPE.
+const DIGITS_BPE: str = r#"{"pre_tokenizer":{"type":"Sequence","pretokenizers":[{"type":"Digits","individual_digits":true},
+{"type":"ByteLevel","add_prefix_space":false,"use_regex":true}]},"decoder":{"type":"ByteLevel"},
+"model":{"type":"BPE","vocab":{"1":0,"2":1,"a":2,"b":3,"ab":4,"12":5,"Ġ":6,"Ġab":7},"merges":["a b","1 2","Ġ ab"]}}"#
+
+fn expect_ids(got: [u64], want: [u64]) {
+    assert got.len() == want.len()
+    for i in 0..got.len() { assert got[i] == want[i] }
+}
+
+test "WordPiece with BERT normalization" {
+    let t = Tokenizer.from_json(BERT)?
+    let ids = t.encode("Café unable.\tzz 中")
+    expect_ids(ids.view_of(), [1u64, 3, 4, 5, 6, 0, 7, 2].to_vec().view_of())
+    let raw = t.encode_raw("[SEP]cafe")
+    expect_ids(raw.view_of(), [2u64, 3].to_vec().view_of())
+    let text = t.decode_text(ids.view_of())
+    assert text == "cafe unable. 中"
+}
+
+test "Unigram with Metaspace" {
+    let t = Tokenizer.from_json(UNIGRAM)?
+    let ids = t.encode("  ab  azz ")
+    // "▁a" + "b" beats "▁" + "ab"; a run of unknown characters is one token.
+    expect_ids(ids.view_of(), [5u64, 4, 5, 0, 1].to_vec().view_of())
+    let text = t.decode_text(ids.view_of())
+    assert text == "ab a<unk>"
+}
+
+test "digits are split before BPE" {
+    let t = Tokenizer.from_json(DIGITS_BPE)?
+    let ids = t.encode("12 ab")
+    expect_ids(ids.view_of(), [0u64, 1, 7].to_vec().view_of())
+    let text = t.decode(ids.view_of())
+    assert text == "12 ab"
+}
+
+test "the split regexes of Llama 3 and Qwen2" {
+    let words: Vec<str> = []
+    split_words(mut words, "I'M  here 12345!\n\n  x", 3)
+    let joined = std.text.join(words, "|")
+    assert joined == "I|'M| | here| |123|45|!\n\n| | x"
+}
+
+test "a pipeline that is not implemented is refused" {
+    let regex = DIGITS_BPE.replace("\"Digits\"", "\"Punctuation\"")
+    let outcome = try Tokenizer.from_json(regex)
+    assert outcome is .Err(_)
+    let normalizer = UNIGRAM.replace("\"added_tokens\"", "\"normalizer\":{\"type\":\"NFKC\"},\"added_tokens\"")
+    let second = try Tokenizer.from_json(normalizer)
+    assert second is .Err(_)
+    let broken = UNIGRAM.replace("\"added_tokens\"",
+        "\"normalizer\":{\"type\":\"Precompiled\",\"precompiled_charsmap\":\"/////w==\"},\"added_tokens\"")
+    let third = try Tokenizer.from_json(broken)
+    assert third is .Err(_)
+}
+
+test "a damaged tokenizer file never traps" {
+    for source in [BERT, UNIGRAM, DIGITS_BPE] {
+        let bytes: [u8] = source
+        for cut in 0..bytes.len() {
+            let text = std.text.from_utf8_lossy(bytes[..cut])
+            let _ = try Tokenizer.from_json(text)
+        }
+        for digit in ["0", "7", "8", "99999999999"] {
+            let _ = use_if_accepted(source.replace("1", digit))
+        }
+    }
+    // Reaching here without a trap is the point; the originals still load.
+    let original = try Tokenizer.from_json(BERT)
+    assert original is .Ok(_)
+}
+
+/// Encodes and decodes with a mutated file; false if it was refused.
+fn use_if_accepted(text: str) -> bool {
+    let used = true
+    try {
+        let t = Tokenizer.from_json(text)?
+        let ids = t.encode("Café ab 12 [CLS]</s>")
+        let decoded = t.decode(ids.view_of())
+        assert ids.len() > 0 || decoded.is_empty()
+    } catch {
+        FormatError { .. } => used = false
+    }
+    used
+}
+
+test "a character map that points outside itself is harmless" {
+    // A four-byte trie whose one unit leads out of range.
+    let source = UNIGRAM.replace("\"added_tokens\"",
+        "\"normalizer\":{\"type\":\"Precompiled\",\"precompiled_charsmap\":\"BAAAAP////8=\"},\"added_tokens\"")
+    let t = Tokenizer.from_json(source)?
+    let ids = t.encode("ab")
+    assert ids.len() > 0
+}
+
+test "known chat templates render, others are refused" {
+    let chatml = r#"{"chat_template":"{% for message in messages %}{{'<|im_start|>' + message['role'] + '\\n' + message['content'] + '<|im_end|>' + '\\n'}}{% endfor %}{% if add_generation_prompt %}{{ '<|im_start|>assistant\\n' }}{% endif %}"}"#
+    let template = ChatTemplate.from_config(chatml)?
+    let messages = [ChatMessage { role: "user", content: "Hi" }].to_vec()
+    let prompt = template.render(messages.view_of(), true)?
+    assert prompt == "<|im_start|>user\nHi<|im_end|>\n<|im_start|>assistant\n"
+    let changed = chatml.replace("assistant", "bot")
+    let outcome = try ChatTemplate.from_config(changed)
+    assert outcome is .Err(_)
+}

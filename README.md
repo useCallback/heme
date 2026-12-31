@@ -43,7 +43,13 @@ heme generate my-model "Once upon" 100
 ```
 
 `generate` also runs GPT-2, LLaMA, Mistral and Qwen2 model directories from
-Hugging Face whose tokenizer is GPT-2 style byte-level BPE.
+Hugging Face. Byte-level BPE, WordPiece, Unigram and Metaspace tokenizers are
+read ([which ones are verified](docs/formats.md)).
+
+```sh
+heme serve path/to/model 8080 --int8          # OpenAI-compatible API
+heme finetune path/to/model data.txt out --lora 8
+```
 
 ```sh
 heme info model.safetensors
@@ -74,10 +80,12 @@ optimizer.step(mut params, g.grads_of(vars.view_of()).view_of())
 | Tensors | f32; broadcasting, reductions, matmul (AVX2/FMA, threaded), conv and pooling |
 | Autograd | arithmetic, activations, matmul, shape ops, softmax, layer, batch and RMS norm, convolution, pooling, dropout, losses |
 | Layers | MLP, convolution, batch norm, RNN / GRU / LSTM, transformer encoder |
-| Models | BERT, ViT, a small CNN; GPT-2 and LLaMA / Mistral / Qwen2 with KV cache, temperature and top-k sampling |
-| Training | AdamW, SGD with momentum, gradient clipping, cosine schedule, resume |
+| Models | BERT, ViT, a small CNN; GPT-2 and LLaMA / Mistral / Qwen2 |
+| Training | AdamW, SGD, RMSprop, Adagrad; schedules, checkpoints, fine-tuning, LoRA (PEFT format), data loader |
 | Files | safetensors (sharded too), npy/npz, PyTorch `.pt`, GGUF, ONNX |
-| Tokenizer | byte-level BPE: train, encode, decode, `tokenizer.json`, special tokens |
+| Tokenizer | byte-level BPE (also training), WordPiece, Unigram, Metaspace; common chat templates |
+| Generation | KV cache, int8 weights, continuous batching, prefix reuse, top-k / top-p / min-p, completion and chat server |
+| Reinforcement learning | REINFORCE, DQN, PPO; cart-pole and grid world |
 | Data | CSV DataFrame: filter, sort, group-by, merge, describe, to tensor |
 | Maths | solve, inverse, determinant, Cholesky, symmetric eigen, FFT, quantile, variance |
 | GPU | matrix multiply only: OpenCL (tested) and CUDA (**never run**), Windows |

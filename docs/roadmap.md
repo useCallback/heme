@@ -29,6 +29,8 @@ decoding, constrained output and an HTTP server.
 6. Convolution gradients, dropout, batch norm.
 7. More architectures (BERT, T5, ViT), rotary scaling, sliding windows.
 8. Distributed training.
-9. TensorFlow, Keras, TFLite and CoreML formats; K-quantized GGUF.
-10. More of NumPy and pandas: SVD, QR, general eigenvalues, time series, Parquet.
+9. TensorFlow, Keras, TFLite and CoreML formats; IQ GGUF types and the
+   tokenizer inside GGUF files.
+10. More of NumPy and pandas: general eigenvectors, complex numbers, time
+    zones, Parquet.
 11. macOS and ARM; GPU loading on Linux.

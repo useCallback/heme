@@ -129,8 +129,30 @@ let ordered = totals.sort_values("units", false)?
 let features = df.to_tensor(["units", "price"])?
 ```
 
-`heme.linalg`: `solve`, `inv`, `det`, `cholesky`, `eigh`, `fft`, `quantile`,
-`sort`, `variance`.
+Time series and reshaping:
+
+```blood
+df.to_datetime("when")?                       // text to timestamps
+let daily = df.resample("when", .Day { n: 1 }, ["units"], [.Sum])?
+let smooth = df.rolling("price", 7, .Mean, 7)?
+let wide = df.pivot_table("city", "kind", "units", .Sum)?
+let all = heme.frame.concat([df, more])?
+df.fillna("price", 0.0)?
+let complete = df.dropna([])?
+let summary = df.describe_all()?
+```
+
+Also `pivot`, `ffill`, `bfill`, `fill_text`, `shift`, `diff`, `pct_change`,
+`date_part`, `rename`, `drop_columns`. Timestamps have no time zone (offsets are
+converted to UTC).
+
+`heme.linalg`: `solve`, `inv`, `det`, `cholesky`, `eigh`, `eigvals`, `svd`, `qr`,
+`pinv`, `lstsq`, `matrix_rank`, `cond`, `norm`, `fft`, `quantile`, `sort`,
+`variance`. Singular values and ranks are cut off at f32 precision.
+
+Statistics on tensors: `min`, `max`, `prod`, `var`, `std`, `median`,
+`reduce_axis`, `argmin`, `argsort`, `unique`, `histogram`, `cumsum`, `cumprod`,
+`diff`, `clip`, and `heme.cov`, `heme.corrcoef`.
 
 ## ONNX
 

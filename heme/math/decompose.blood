@@ -1,0 +1,344 @@
+namespace heme.linalg
+
+// SVD, QR, general eigenvalues and what follows from them. Computed in f64.
+
+/// The machine epsilon of f32, the precision the inputs arrive in.
+const F32_EPS: f64 = 0.00000011920928955078125
+
+/// Rows, columns and elements of a finite matrix.
+fn matrix(a: heme.Tensor) -> (u64, u64, Vec<f64>) fails { LinalgError } {
+    if a.rank() != 2 { fail LinalgError { message: "expected a matrix" } }
+    let data = widen(a)
+    for x in data {
+        if std.f64.is_nan(x) || std.f64.is_infinite(x) {
+            fail LinalgError { message: "matrix has values that are not finite" }
+        }
+    }
+    (a.shape[0], a.shape[1], data)
+}
+
+fn flipped(a: [f64], rows: u64, cols: u64) -> Vec<f64> {
+    let out: Vec<f64> = Vec.filled(a.len(), 0.0)
+    for r in 0..rows {
+        for c in 0..cols { out[c * rows + r] = a[r * cols + c] }
+    }
+    out
+}
+
+/// Thin SVD of a tall (`m >= n`) row-major matrix by one-sided Jacobi
+/// rotations: `u` is `m x n`, `s` descending, `v` is `n x n` (columns).
+fn jacobi_svd(a: [f64], m: u64, n: u64) -> (Vec<f64>, Vec<f64>, Vec<f64>) {
+    // Columns of the working copy and of `v`, each stored contiguously.
+    let w = flipped(a, m, n)
+    let v: Vec<f64> = Vec.filled(n * n, 0.0)
+    for i in 0..n { v[i * n + i] = 1.0 }
+    for _sweep in 0..80u64 {
+        let turned = false
+        for p in 0..n {
+            for q in (p + 1)..n {
+                let alpha: f64 = 0.0
+                let beta: f64 = 0.0
+                let gamma: f64 = 0.0
+                for k in 0..m {
+                    let x = w[p * m + k]
+                    let y = w[q * m + k]
+                    alpha += x * x
+                    beta += y * y
+                    gamma += x * y
+                }
+                if gamma == 0.0 || magnitude(gamma) <= 1.0e-15 * (alpha.sqrt() * beta.sqrt()) { continue }
+                turned = true
+                let zeta = (beta - alpha) / (2.0 * gamma)
+                let sign: f64 = if zeta < 0.0 { -1.0 } else { 1.0 }
+                let t = sign / (magnitude(zeta) + (1.0 + zeta * zeta).sqrt())
+                let c = 1.0 / (1.0 + t * t).sqrt()
+                let s = c * t
+                for k in 0..m {
+                    let x = w[p * m + k]
+                    let y = w[q * m + k]
+                    w[p * m + k] = c * x - s * y
+                    w[q * m + k] = s * x + c * y
+                }
+                for k in 0..n {
+                    let x = v[p * n + k]
+                    let y = v[q * n + k]
+                    v[p * n + k] = c * x - s * y
+                    v[q * n + k] = s * x + c * y
+                }
+            }
+        }
+        if !turned { break }
+    }
+    let norms: Vec<f64> = []
+    let order: Vec<u64> = []
+    for j in 0..n {
+        let total: f64 = 0.0
+        for k in 0..m { total += w[j * m + k] * w[j * m + k] }
+        norms.push(total.sqrt())
+        order.push(j)
+    }
+    order.sort_by { (x: u64, y: u64) -> Ordering =>
+        if norms[x] > norms[y] { .Less } else if norms[x] < norms[y] { .Greater } else { x.cmp(y) }
+    }
+    let largest = if n == 0 { 0.0f64 } else { norms[order[0]] }
+    let u: Vec<f64> = Vec.filled(m * n, 0.0)
+    let s: Vec<f64> = []
+    let right: Vec<f64> = Vec.filled(n * n, 0.0)
+    for c in 0..n {
+        let j = order[c]
+        s.push(norms[j])
+        for k in 0..n { right[k * n + c] = v[j * n + k] }
+        if norms[j] > largest * 1.0e-14 {
+            for k in 0..m { u[k * n + c] = w[j * m + k] / norms[j] }
+        } else {
+            complete_column(mut u, m, n, c)
+        }
+    }
+    (u, s, right)
+}
+
+/// Makes column `c` of `u` a unit vector orthogonal to the columns before it,
+/// for a singular value that is zero.
+fn complete_column(mut u: Vec<f64>, m: u64, n: u64, c: u64) {
+    for axis in 0..m {
+        let x: Vec<f64> = Vec.filled(m, 0.0)
+        x[axis] = 1.0
+        for _pass in 0..2u64 {
+            for j in 0..c {
+                let dot: f64 = 0.0
+                for k in 0..m { dot += x[k] * u[k * n + j] }
+                for k in 0..m { x[k] -= dot * u[k * n + j] }
+            }
+        }
+        let total: f64 = 0.0
+        for k in 0..m { total += x[k] * x[k] }
+        // Some axis keeps at least `1 - c / m` of its length.
+        if total > 0.5 / m.to_f64() {
+            let length = total.sqrt()
+            for k in 0..m { u[k * n + c] = x[k] / length }
+            return
+        }
+    }
+}
+
+/// `(u, s, v_transposed)` with `k = min(m, n)` singular values.
+fn svd_parts(a: [f64], m: u64, n: u64) -> (Vec<f64>, Vec<f64>, Vec<f64>) {
+    if m >= n {
+        let (u, s, v) = jacobi_svd(a, m, n)
+        let vt = flipped(v.view_of(), n, n)
+        (u, s, vt)
+    } else {
+        // The SVD of the transpose, with the factors swapped.
+        let t = flipped(a, m, n)
+        let (u, s, v) = jacobi_svd(t.view_of(), n, m)
+        let ut = flipped(u.view_of(), n, m)
+        (v, s, ut)
+    }
+}
+
+/// Reduced singular value decomposition, `a = u diag(s) vt`, with `u` `[m, k]`,
+/// `s` `[k]` descending and `vt` `[k, n]`, like
+/// `numpy.linalg.svd(a, full_matrices=False)`. Signs of the pairs are arbitrary.
+pub fn svd(a: heme.Tensor) -> (heme.Tensor, heme.Tensor, heme.Tensor) fails { LinalgError } {
+    let (m, n, data) = matrix(a)?
+    let k = if m < n { m } else { n }
+    let (u, s, vt) = svd_parts(data.view_of(), m, n)
+    (narrow([m, k], u.view_of()), narrow([k], s.view_of()), narrow([k, n], vt.view_of()))
+}
+
+/// Reduced QR factorisation by Householder reflections: `q` `[m, k]` with
+/// orthonormal columns and `r` `[k, n]` upper triangular, like `numpy.linalg.qr`.
+pub fn qr(a: heme.Tensor) -> (heme.Tensor, heme.Tensor) fails { LinalgError } {
+    let (m, n, r) = matrix(a)?
+    let k = if m < n { m } else { n }
+    let reflectors: Vec<Vec<f64>> = []
+    for col in 0..k {
+        let v: Vec<f64> = Vec.filled(m, 0.0)
+        let tail: f64 = 0.0
+        for i in (col + 1)..m { tail += r[i * n + col] * r[i * n + col] }
+        if tail > 0.0 {
+            let head = r[col * n + col]
+            let length = (head * head + tail).sqrt()
+            let alpha = if head < 0.0 { length } else { 0.0 - length }
+            for i in col..m { v[i] = r[i * n + col] }
+            v[col] -= alpha
+            let total = v[col] * v[col] + tail
+            let unit = total.sqrt()
+            for i in col..m { v[i] /= unit }
+            reflect(mut r, v.view_of(), n, col)
+        }
+        reflectors.push(move v)
+    }
+    let q: Vec<f64> = Vec.filled(m * k, 0.0)
+    for i in 0..k { q[i * k + i] = 1.0 }
+    let col = k
+    while col > 0 {
+        col -= 1
+        reflect(mut q, reflectors[col].view_of(), k, 0)
+    }
+    let upper: Vec<f64> = Vec.filled(k * n, 0.0)
+    for i in 0..k {
+        for j in i..n { upper[i * n + j] = r[i * n + j] }
+    }
+    (narrow([m, k], q.view_of()), narrow([k, n], upper.view_of()))
+}
+
+/// Applies `1 - 2 v v^T` to the columns `from..cols` of a matrix with `v.len()` rows.
+fn reflect(mut a: Vec<f64>, v: [f64], cols: u64, from: u64) {
+    for c in from..cols {
+        let dot: f64 = 0.0
+        for i in 0..v.len() { dot += v[i] * a[i * cols + c] }
+        for i in 0..v.len() { a[i * cols + c] -= 2.0 * dot * v[i] }
+    }
+}
+
+/// The pseudo-inverse `[n, m]`. Singular values below `max(m, n)` f32 epsilons
+/// of the largest count as zero.
+pub fn pinv(a: heme.Tensor) -> heme.Tensor fails { LinalgError } {
+    let (m, n, data) = matrix(a)?
+    let k = if m < n { m } else { n }
+    let (u, s, vt) = svd_parts(data.view_of(), m, n)
+    let cut = cutoff(s.view_of(), m, n)
+    let out: Vec<f64> = Vec.filled(n * m, 0.0)
+    for c in 0..k {
+        if s[c] <= cut { continue }
+        for i in 0..n {
+            let weight = vt[c * n + i] / s[c]
+            for j in 0..m { out[i * m + j] += weight * u[j * k + c] }
+        }
+    }
+    narrow([n, m], out.view_of())
+}
+
+/// Below this a singular value is noise from f32 rounding.
+fn cutoff(s: [f64], m: u64, n: u64) -> f64 {
+    if s.len() == 0 { return 0.0 }
+    s[0] * F32_EPS * (if m > n { m } else { n }).to_f64()
+}
+
+pub fn matrix_rank(a: heme.Tensor) -> u64 fails { LinalgError } {
+    let (m, n, data) = matrix(a)?
+    let (_, s, _) = svd_parts(data.view_of(), m, n)
+    let cut = cutoff(s.view_of(), m, n)
+    let rank: u64 = 0
+    for x in s {
+        if x > cut { rank += 1 }
+    }
+    rank
+}
+
+/// The 2-norm condition number; infinite for a singular matrix.
+pub fn cond(a: heme.Tensor) -> f64 fails { LinalgError } {
+    let (m, n, data) = matrix(a)?
+    let (_, s, _) = svd_parts(data.view_of(), m, n)
+    if s.len() == 0 { fail LinalgError { message: "the matrix is empty" } }
+    s[0] / s[s.len() - 1]
+}
+
+pub struct LeastSquares {
+    /// `[n]` or `[n, k]`, matching `b`.
+    pub x: heme.Tensor
+    /// Squared error of each column; empty unless `m > n` and `a` has full rank,
+    /// as in NumPy.
+    pub residuals: Vec<f64>
+    pub rank: u64
+    pub singular_values: Vec<f64>
+}
+
+/// The `x` minimising `|a x - b|`, the shortest one when several do, like
+/// `numpy.linalg.lstsq`.
+pub fn lstsq(a: heme.Tensor, b: heme.Tensor) -> LeastSquares fails { LinalgError } {
+    let (m, n, data) = matrix(a)?
+    if b.rank() < 1 || b.rank() > 2 || b.shape[0] != m {
+        fail LinalgError { message: "right hand side has the wrong shape" }
+    }
+    let columns = if b.rank() == 1 { 1u64 } else { b.shape[1] }
+    let k = if m < n { m } else { n }
+    let (u, s, vt) = svd_parts(data.view_of(), m, n)
+    let cut = cutoff(s.view_of(), m, n)
+    let rank: u64 = 0
+    for x in s {
+        if x > cut { rank += 1 }
+    }
+    let x: Vec<f64> = Vec.filled(n * columns, 0.0)
+    for col in 0..columns {
+        for c in 0..k {
+            if s[c] <= cut { continue }
+            let dot: f64 = 0.0
+            for j in 0..m { dot += u[j * k + c] * b.data[j * columns + col].to_f64() }
+            for i in 0..n { x[i * columns + col] += vt[c * n + i] * dot / s[c] }
+        }
+    }
+    let residuals: Vec<f64> = []
+    if m > n && rank == n {
+        for col in 0..columns {
+            let total: f64 = 0.0
+            for r in 0..m {
+                let error = b.data[r * columns + col].to_f64()
+                for i in 0..n { error -= data[r * n + i] * x[i * columns + col] }
+                total += error * error
+            }
+            residuals.push(total)
+        }
+    }
+    let shape: Vec<u64> = if b.rank() == 1 { [n].to_vec() } else { [n, columns].to_vec() }
+    LeastSquares { x: narrow(shape.view_of(), x.view_of()), residuals, rank, singular_values: s }
+}
+
+@derive(Copy, Eq)
+pub enum Norm {
+    /// Frobenius, or the Euclidean norm of a vector.
+    Fro,
+    One,
+    /// The largest singular value of a matrix; Euclidean for a vector.
+    Two,
+    Inf,
+    /// The sum of the singular values (matrices only).
+    Nuclear,
+}
+
+/// Like `numpy.linalg.norm` for a vector or a matrix.
+pub fn norm(a: heme.Tensor, kind: Norm) -> f64 fails { LinalgError } {
+    if a.rank() == 2 && (kind == .Two || kind == .Nuclear) {
+        let (m, n, data) = matrix(a)?
+        let (_, s, _) = svd_parts(data.view_of(), m, n)
+        if kind == .Two { return if s.len() == 0 { 0.0 } else { s[0] } }
+        let total: f64 = 0.0
+        for x in s { total += x }
+        return total
+    }
+    if a.rank() < 1 || a.rank() > 2 || (kind == .Nuclear) {
+        fail LinalgError { message: "this norm needs a matrix" }
+    }
+    if kind == .Fro || kind == .Two {
+        let total: f64 = 0.0
+        for i in 0..a.len() { total += a.data[i].to_f64() * a.data[i].to_f64() }
+        return total.sqrt()
+    }
+    // One and Inf: the largest absolute column or row sum of a matrix, and the
+    // sum or largest magnitude of a vector.
+    let groups: u64 = if a.rank() == 1 {
+        if kind == .One { 1 } else { a.len() }
+    } else if kind == .One {
+        a.shape[1]
+    } else {
+        a.shape[0]
+    }
+    let sums: Vec<f64> = Vec.filled(groups, 0.0)
+    for i in 0..a.len() {
+        let group: u64 = if a.rank() == 1 {
+            if kind == .One { 0 } else { i }
+        } else if kind == .One {
+            i % a.shape[1]
+        } else {
+            i / a.shape[1]
+        }
+        sums[group] += magnitude(a.data[i].to_f64())
+    }
+    let best: f64 = 0.0
+    for x in sums {
+        // A NaN stays.
+        if x > best || std.f64.is_nan(x) { best = x }
+    }
+    best
+}

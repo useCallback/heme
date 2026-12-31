@@ -27,6 +27,8 @@ blood build heme_checks.main -o build/heme-checks     # .exe on Windows
 | `python tools/onnx_check.py make` (after parity) | `heme-checks onnx` | `python tools/onnx_check.py verify` |
 | `python tools/data_check.py make` | `heme-checks data` | `python tools/data_check.py verify` |
 | `python tools/real_model.py` (downloads 270 MB) | `heme-checks logits build/real` | |
+| `python tools/gguf_check.py make` | `heme-checks gguf` | `python tools/gguf_check.py verify` |
+| download a llama.cpp `.gguf` | `heme-checks gguf model.gguf` | `python tools/gguf_check.py verify model.gguf` |
 
 On Windows set `PYTHONUTF8=1`.
 

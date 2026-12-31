@@ -1,6 +1,7 @@
 namespace heme
 
-// GGUF (llama.cpp) tensors, including the Q4_0, Q4_1 and Q8_0 block formats.
+// GGUF (llama.cpp) tensors, including the Q4, Q5 and Q8 block formats and the
+// Q2_K to Q6_K K-quants.
 
 struct Reader {
     at: u64
@@ -57,7 +58,14 @@ fn block_of(kind: u64) -> (u64, u64) fails { FormatError } {
         1 | 30 => (1, 2)
         2 => (32, 18)
         3 => (32, 20)
+        6 => (32, 22)
+        7 => (32, 24)
         8 => (32, 34)
+        10 => (256, 84)
+        11 => (256, 110)
+        12 => (256, 144)
+        13 => (256, 176)
+        14 => (256, 210)
         24 => (1, 1)
         26 => (1, 4)
         _ => fail FormatError { message: "unsupported gguf tensor type $kind" }
@@ -73,16 +81,34 @@ fn dequantize(kind: u64, b: [u8], count: u64) -> Vec<f32> fails { FormatError } 
         26 => return decode_elements("I32", b, count)?
         _ => {}
     }
-    let (_, block_bytes) = block_of(kind)?
+    let (per_block, block_bytes) = block_of(kind)?
     let out: Vec<f32> = Vec.filled(count, 0.0)
-    for block in 0..(count / 32) {
+    for block in 0..(count / per_block) {
         let at = block * block_bytes
-        let scale = half_to_f32(std.bytes.load_u16_le(b, at).to_u32())
-        let first = block * 32
-        if kind == 8 {
+        let first = block * per_block
+        match kind {
+            2 | 3 | 6 | 7 | 8 => decode_block(kind, b, at, mut out, first)
+            10 => decode_q2_k(b, at, mut out, first)
+            11 => decode_q3_k(b, at, mut out, first)
+            12 | 13 => decode_q45_k(kind, b, at, mut out, first)
+            14 => decode_q6_k(b, at, mut out, first)
+            _ => fail FormatError { message: "unsupported gguf tensor type $kind" }
+        }
+    }
+    out
+}
+
+fn half_at(b: [u8], at: u64) -> f32 { half_to_f32(std.bytes.load_u16_le(b, at).to_u32()) }
+
+/// The 32-value blocks: one scale, sometimes a minimum, then the integers.
+fn decode_block(kind: u64, b: [u8], at: u64, mut out: Vec<f32>, first: u64) {
+    let scale = half_at(b, at)
+    match kind {
+        8 => {
             for i in 0..32u64 { out[first + i] = b[at + 2 + i].to_i8().to_f32() * scale }
-        } else {
-            let base: f32 = if kind == 3 { half_to_f32(std.bytes.load_u16_le(b, at + 2).to_u32()) } else { -8.0 * scale }
+        }
+        2 | 3 => {
+            let base: f32 = if kind == 3 { half_at(b, at + 2) } else { -8.0 * scale }
             let nibbles = if kind == 3 { at + 4 } else { at + 2 }
             for i in 0..16u64 {
                 let byte = b[nibbles + i]
@@ -90,29 +116,197 @@ fn dequantize(kind: u64, b: [u8], count: u64) -> Vec<f32> fails { FormatError } 
                 out[first + 16 + i] = (byte >> 4).to_f32() * scale + base
             }
         }
+        _ => {
+            // Q5_0 and Q5_1: a fifth bit per value in a 32-bit mask.
+            let base: f32 = if kind == 7 { half_at(b, at + 2) } else { -16.0 * scale }
+            let high = if kind == 7 { at + 4 } else { at + 2 }
+            let bits = std.bytes.load_u32_le(b, high)
+            for i in 0..32u64 {
+                let byte = b[high + 4 + i % 16]
+                let low = if i < 16 { byte & 0x0f } else { byte >> 4 }
+                let top = ((bits >> i.to_u32()) & 1).to_u8()
+                out[first + i] = (low | (top << 4)).to_f32() * scale + base
+            }
+        }
     }
-    out
 }
 
-/// Every tensor in a GGUF file, dequantized to f32. Shapes are in PyTorch order.
-pub fn parse_gguf(b: [u8]) -> Params fails { FormatError } {
-    let r = Reader { at: 0 }
+// The K-quants hold 256 values in sub-blocks of 16 or 32, each with its own
+// scale, itself quantized against one or two half-precision numbers per block.
+
+/// 16 scale/minimum bytes, 64 bytes of 2-bit values, then `d` and `dmin`.
+fn decode_q2_k(b: [u8], at: u64, mut out: Vec<f32>, first: u64) {
+    let d = half_at(b, at + 80)
+    let dmin = half_at(b, at + 82)
+    for i in 0..256u64 {
+        let packed = b[at + i / 16]
+        let value = (b[at + 16 + i / 128 * 32 + i % 32] >> (i / 32 % 4 * 2).to_u8()) & 3
+        out[first + i] = d * (packed & 0x0f).to_f32() * value.to_f32() - dmin * (packed >> 4).to_f32()
+    }
+}
+
+/// 32 bytes of third bits, 64 of 2-bit values, 12 of 6-bit scales, then `d`.
+fn decode_q3_k(b: [u8], at: u64, mut out: Vec<f32>, first: u64) {
+    let d = half_at(b, at + 108)
+    let scales = at + 96
+    for i in 0..256u64 {
+        let sub = i / 16
+        let low = (b[scales + sub % 8] >> (sub / 8 * 4).to_u8()) & 0x0f
+        let high = (b[scales + 8 + sub % 4] >> (sub / 4 * 2).to_u8()) & 3
+        let scale = (low | (high << 4)).to_f32() - 32.0
+        let value = (b[at + 32 + i / 128 * 32 + i % 32] >> (i / 32 % 4 * 2).to_u8()) & 3
+        // A clear third bit subtracts 4.
+        let bit = (b[at + i % 32] >> (i / 32).to_u8()) & 1
+        let q = value.to_f32() - (if bit == 1 { 0.0f32 } else { 4.0 })
+        out[first + i] = d * scale * q
+    }
+}
+
+/// The 6-bit scale or minimum `i` of 8, from Q4_K's 12 packed bytes.
+/// `row` is 0 for scales and 4 for minimums.
+fn packed_six(b: [u8], scales: u64, row: u64, i: u64) -> u8 {
+    if i < 4 { return b[scales + row + i] & 0x3f }
+    let shared = b[scales + 8 + i - 4]
+    let low = if row == 0 { shared & 0x0f } else { shared >> 4 }
+    low | ((b[scales + row + i - 4] >> 2) & 0x30)
+}
+
+/// `d`, `dmin`, 12 scale bytes, then (Q5_K) 32 bytes of fifth bits and 128
+/// bytes of nibbles.
+fn decode_q45_k(kind: u64, b: [u8], at: u64, mut out: Vec<f32>, first: u64) {
+    let d = half_at(b, at)
+    let dmin = half_at(b, at + 2)
+    let five = kind == 13
+    let values = at + 16 + (if five { 32u64 } else { 0 })
+    for sub in 0..8u64 {
+        let scale = d * packed_six(b, at + 4, 0, sub).to_f32()
+        let base = dmin * packed_six(b, at + 4, 4, sub).to_f32()
+        for j in 0..32u64 {
+            let q = (b[values + sub / 2 * 32 + j] >> (sub % 2 * 4).to_u8()) & 0x0f
+            let top: u8 = if five { (b[at + 16 + j] >> sub.to_u8()) & 1 } else { 0 }
+            out[first + sub * 32 + j] = scale * (q | (top << 4)).to_f32() - base
+        }
+    }
+}
+
+/// 128 bytes of low nibbles, 64 of high bit pairs, 16 signed scales, then `d`.
+fn decode_q6_k(b: [u8], at: u64, mut out: Vec<f32>, first: u64) {
+    let d = half_at(b, at + 208)
+    for i in 0..256u64 {
+        let scale = d * b[at + 192 + i / 16].to_i8().to_f32()
+        let low = (b[at + i / 128 * 64 + i % 64] >> (i / 64 % 2 * 4).to_u8()) & 0x0f
+        let high = (b[at + 128 + i / 128 * 32 + i % 32] >> (i / 32 % 4 * 2).to_u8()) & 3
+        out[first + i] = scale * ((low | (high << 4)).to_f32() - 32.0)
+    }
+}
+
+/// One scalar or string of GGUF metadata. Arrays are skipped.
+pub enum GgufValue {
+    Int(i64),
+    Real(f64),
+    Text(str),
+    Array,
+}
+
+/// The `key: value` header of a GGUF file.
+pub struct GgufMetadata {
+    pub keys: Vec<str>
+    pub values: Vec<GgufValue>
+}
+
+fn GgufMetadata.find(m: GgufMetadata, key: str) -> Option<u64> {
+    for i in 0..m.keys.len() {
+        if m.keys[i] == key { return Option.Some(i) }
+    }
+    Option.None
+}
+
+/// A non-negative whole number, or `None` when absent or of another type.
+pub fn GgufMetadata.whole(m: GgufMetadata, key: str) -> Option<u64> {
+    let .Some(i) = m.find(key) else { return .None }
+    match m.values[i] {
+        .Int(n) => if n < 0 { Option.None } else { Option.Some(n.to_u64()) }
+        _ => .None
+    }
+}
+
+pub fn GgufMetadata.real(m: GgufMetadata, key: str) -> Option<f64> {
+    let .Some(i) = m.find(key) else { return .None }
+    match m.values[i] {
+        .Real(x) => .Some(x)
+        .Int(n) => .Some(n.to_f64())
+        _ => .None
+    }
+}
+
+/// The text of a string value, or `""`.
+pub fn GgufMetadata.text(m: GgufMetadata, key: str) -> str {
+    let .Some(i) = m.find(key) else { return "" }
+    match m.values[i] {
+        .Text(s) => s.clone()
+        _ => ""
+    }
+}
+
+pub fn GgufMetadata.has(m: GgufMetadata, key: str) -> bool { m.find(key).is_some() }
+
+fn Reader.value(mut r: Reader, b: [u8], kind: u64) -> GgufValue fails { FormatError } {
+    let value: GgufValue = match kind {
+        0 | 7 => { let at = r.take(b, 1)?
+            .Int(b[at].to_i64()) }
+        1 => { let at = r.take(b, 1)?
+            .Int(b[at].to_i8().to_i64()) }
+        2 => { let at = r.take(b, 2)?
+            .Int(std.bytes.load_u16_le(b, at).to_i64()) }
+        3 => { let at = r.take(b, 2)?
+            .Int(std.bytes.load_u16_le(b, at).to_i16().to_i64()) }
+        4 => .Int(r.u32(b)?.to_i64())
+        5 => { let at = r.take(b, 4)?
+            .Int(std.bytes.load_u32_le(b, at).to_i32().to_i64()) }
+        6 => { let at = r.take(b, 4)?
+            .Real(std.f32.from_bits(std.bytes.load_u32_le(b, at)).to_f64()) }
+        8 => .Text(r.text(b)?)
+        10 | 11 => .Int(r.u64(b)?.to_i64())
+        12 => .Real(std.f64.from_bits(r.u64(b)?))
+        _ => {
+            r.skip_value(b, kind, 0)?
+            .Array
+        }
+    }
+    value
+}
+
+/// Reads the magic number, counts and metadata; `r` ends at the tensor list.
+fn read_header(mut r: Reader, b: [u8], mut meta: GgufMetadata) -> u64 fails { FormatError } {
     if r.u32(b)? != 0x46554747 { fail FormatError { message: "not a gguf file" } }
     let version = r.u32(b)?
     if version < 2 || version > 3 { fail FormatError { message: "unsupported gguf version $version" } }
     let tensors = r.u64(b)?
     let entries = r.u64(b)?
-    let alignment: u64 = 32
     for _i in 0..entries {
         let key = r.text(b)?
         let kind = r.u32(b)?
-        if key == "general.alignment" && kind == 4 {
-            alignment = r.u32(b)?
-        } else {
-            r.skip_value(b, kind, 0)?
-        }
+        meta.keys.push(key)
+        meta.values.push(r.value(b, kind)?)
     }
-    if alignment == 0 || alignment > 65536 { fail FormatError { message: "gguf alignment is zero" } }
+    tensors
+}
+
+/// The metadata of a GGUF file, without its tensors.
+pub fn parse_gguf_metadata(b: [u8]) -> GgufMetadata fails { FormatError } {
+    let r = Reader { at: 0 }
+    let meta = GgufMetadata { keys: [], values: [] }
+    let _ = read_header(mut r, b, mut meta)?
+    meta
+}
+
+/// Every tensor in a GGUF file, dequantized to f32. Shapes are in PyTorch order.
+pub fn parse_gguf(b: [u8]) -> Params fails { FormatError } {
+    let r = Reader { at: 0 }
+    let meta = GgufMetadata { keys: [], values: [] }
+    let tensors = read_header(mut r, b, mut meta)?
+    let alignment = meta.whole("general.alignment") ?? 32
+    if alignment == 0 || alignment > 65536 { fail FormatError { message: "gguf alignment is out of range" } }
 
     let names: Vec<str> = []
     let shapes: Vec<Vec<u64>> = []

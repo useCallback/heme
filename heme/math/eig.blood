@@ -1,0 +1,221 @@
+namespace heme.linalg
+
+// Eigenvalues of a general real matrix: reduction to Hessenberg form by
+// Householder reflections, then the Francis double-shift QR iteration.
+
+/// Zeroes everything below the first subdiagonal, keeping the eigenvalues.
+fn hessenberg(mut a: Vec<f64>, n: u64) {
+    for col in 0..n {
+        if col + 2 >= n { break }
+        let tail: f64 = 0.0
+        for i in (col + 2)..n { tail += a[i * n + col] * a[i * n + col] }
+        if tail == 0.0 { continue }
+        let v: Vec<f64> = Vec.filled(n, 0.0)
+        for i in (col + 1)..n { v[i] = a[i * n + col] }
+        let length = (v[col + 1] * v[col + 1] + tail).sqrt()
+        v[col + 1] += if v[col + 1] < 0.0 { 0.0 - length } else { length }
+        let total = v[col + 1] * v[col + 1] + tail
+        let unit = total.sqrt()
+        for i in (col + 1)..n { v[i] /= unit }
+        // `H a H` with `H = 1 - 2 v v^T`.
+        for c in 0..n {
+            let dot: f64 = 0.0
+            for i in (col + 1)..n { dot += v[i] * a[i * n + c] }
+            for i in (col + 1)..n { a[i * n + c] -= 2.0 * dot * v[i] }
+        }
+        for r in 0..n {
+            let dot: f64 = 0.0
+            for i in (col + 1)..n { dot += a[r * n + i] * v[i] }
+            for i in (col + 1)..n { a[r * n + i] -= 2.0 * dot * v[i] }
+        }
+    }
+}
+
+fn signed(size: f64, sign: f64) -> f64 { if sign < 0.0 { 0.0 - magnitude(size) } else { magnitude(size) } }
+
+/// Eigenvalues of an upper Hessenberg matrix, destroying it.
+fn francis(mut a: Vec<f64>, n: u64, mut re: Vec<f64>, mut im: Vec<f64>) fails { LinalgError } {
+    let size: f64 = 0.0
+    for i in 0..n {
+        for j in (if i == 0 { 0u64 } else { i - 1 })..n { size += magnitude(a[i * n + j]) }
+    }
+    // The shifts taken so far, to be added back.
+    let shifted: f64 = 0.0
+    // The order of the block still to be solved.
+    let left = n
+    let its: u64 = 0
+    while left > 0 {
+        let last = left - 1
+        // The start of the trailing block that no longer couples to the rest.
+        let low = last
+        while low > 0 {
+            let near = magnitude(a[(low - 1) * n + low - 1]) + magnitude(a[low * n + low])
+            let s = if near == 0.0 { size } else { near }
+            if magnitude(a[low * n + low - 1]) <= 0.000000000000000222 * s {
+                a[low * n + low - 1] = 0.0
+                break
+            }
+            low -= 1
+        }
+        let x = a[last * n + last]
+        if low == last {
+            re[last] = x + shifted
+            im[last] = 0.0
+            left -= 1
+            its = 0
+            continue
+        }
+        let y = a[(last - 1) * n + last - 1]
+        let w = a[last * n + last - 1] * a[(last - 1) * n + last]
+        if low == last - 1 {
+            // A two by two block.
+            let p = 0.5 * (y - x)
+            let q = p * p + w
+            let z = magnitude(q).sqrt()
+            let base = x + shifted
+            if q >= 0.0 {
+                let big = p + signed(z, p)
+                re[last - 1] = base + big
+                re[last] = if big != 0.0 { base - w / big } else { base + big }
+                im[last - 1] = 0.0
+                im[last] = 0.0
+            } else {
+                re[last - 1] = base + p
+                re[last] = base + p
+                im[last - 1] = 0.0 - z
+                im[last] = z
+            }
+            left -= 2
+            its = 0
+            continue
+        }
+        if its == 100 { fail LinalgError { message: "eigenvalues did not converge" } }
+        let sx = x
+        let sy = y
+        let sw = w
+        if its > 0 && its % 10 == 0 {
+            // An exceptional shift, to break a cycle.
+            shifted += x
+            for i in 0..left { a[i * n + i] -= x }
+            let s = magnitude(a[last * n + last - 1]) + magnitude(a[(last - 1) * n + last - 2])
+            sx = 0.75 * s
+            sy = 0.75 * s
+            sw = -0.4375 * s * s
+        }
+        its += 1
+        francis_step(mut a, n, low, last, sx, sy, sw)
+    }
+}
+
+/// One implicit double-shift sweep over rows and columns `low..=last`.
+fn francis_step(mut a: Vec<f64>, n: u64, low: u64, last: u64, x: f64, y: f64, w: f64) {
+    // Start the bulge below two small consecutive subdiagonals, if any.
+    let m = last - 2
+    let p: f64 = 0.0
+    let q: f64 = 0.0
+    let r: f64 = 0.0
+    while true {
+        let z = a[m * n + m]
+        let dx = x - z
+        let dy = y - z
+        p = (dx * dy - w) / a[(m + 1) * n + m] + a[m * n + m + 1]
+        q = a[(m + 1) * n + m + 1] - z - dx - dy
+        r = a[(m + 2) * n + m + 1]
+        let s = magnitude(p) + magnitude(q) + magnitude(r)
+        if s != 0.0 {
+            p /= s
+            q /= s
+            r /= s
+        }
+        if m == low { break }
+        let u = magnitude(a[m * n + m - 1]) * (magnitude(q) + magnitude(r))
+        let v = magnitude(p)
+            * (magnitude(a[(m - 1) * n + m - 1]) + magnitude(z) + magnitude(a[(m + 1) * n + m + 1]))
+        if u <= 0.000000000000000222 * v { break }
+        m -= 1
+    }
+    for i in (m + 2)..(last + 1) {
+        a[i * n + i - 2] = 0.0
+        if i != m + 2 { a[i * n + i - 3] = 0.0 }
+    }
+    for k in m..last {
+        let scale: f64 = 0.0
+        if k != m {
+            p = a[k * n + k - 1]
+            q = a[(k + 1) * n + k - 1]
+            r = if k + 1 != last { a[(k + 2) * n + k - 1] } else { 0.0 }
+            scale = magnitude(p) + magnitude(q) + magnitude(r)
+            if scale != 0.0 {
+                p /= scale
+                q /= scale
+                r /= scale
+            }
+        }
+        let s = signed((p * p + q * q + r * r).sqrt(), p)
+        if s == 0.0 { continue }
+        if k == m {
+            if low != m { a[k * n + k - 1] = 0.0 - a[k * n + k - 1] }
+        } else {
+            a[k * n + k - 1] = 0.0 - s * scale
+        }
+        p += s
+        let fx = p / s
+        let fy = q / s
+        let fz = r / s
+        q /= p
+        r /= p
+        let three = k + 1 != last
+        for j in k..(last + 1) {
+            let t = a[k * n + j] + q * a[(k + 1) * n + j]
+            if three {
+                t += r * a[(k + 2) * n + j]
+                a[(k + 2) * n + j] -= t * fz
+            }
+            a[(k + 1) * n + j] -= t * fy
+            a[k * n + j] -= t * fx
+        }
+        let bottom = if last < k + 3 { last } else { k + 3 }
+        for i in low..(bottom + 1) {
+            let t = fx * a[i * n + k] + fy * a[i * n + k + 1]
+            if three {
+                t += fz * a[i * n + k + 2]
+                a[i * n + k + 2] -= t * r
+            }
+            a[i * n + k + 1] -= t * q
+            a[i * n + k] -= t
+        }
+    }
+}
+
+/// Eigenvalues of a square matrix as real and imaginary parts, sorted by real
+/// part and then imaginary part.
+pub fn eigvals(a: heme.Tensor) -> (Vec<f64>, Vec<f64>) fails { LinalgError } {
+    let n = square(a)?
+    let (_, _, h) = matrix(a)?
+    hessenberg(mut h, n)
+    let re: Vec<f64> = Vec.filled(n, 0.0)
+    let im: Vec<f64> = Vec.filled(n, 0.0)
+    francis(mut h, n, mut re, mut im)?
+    let order: Vec<u64> = []
+    for i in 0..n { order.push(i) }
+    order.sort_by { (x: u64, y: u64) -> Ordering =>
+        if re[x] < re[y] {
+            .Less
+        } else if re[x] > re[y] {
+            .Greater
+        } else if im[x] < im[y] {
+            .Less
+        } else if im[x] > im[y] {
+            .Greater
+        } else {
+            .Equal
+        }
+    }
+    let real: Vec<f64> = []
+    let imaginary: Vec<f64> = []
+    for i in order {
+        real.push(re[i])
+        imaginary.push(im[i])
+    }
+    (real, imaginary)
+}

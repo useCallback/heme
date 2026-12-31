@@ -1,0 +1,217 @@
+namespace heme
+
+fn close64(a: f64, b: f64) -> bool { a - b < 0.00001 && b - a < 0.00001 }
+
+test "svd, qr and least squares reconstruct their input" {
+    provide { std.tasks.PoolTasks } {
+        let a = Tensor.from_vec([3, 2], [1.0f32, 2.0, 3.0, 4.0, 5.0, 6.0].to_vec())
+        let (u, s, vt) = heme.linalg.svd(a)?
+        let scaled = u.dup()
+        for i in 0..scaled.len() { scaled.data[i] *= s.data[i % 2] }
+        let back = scaled.matmul(vt)
+        let (q, r) = heme.linalg.qr(a)?
+        let again = q.matmul(r)
+        for i in 0..a.len() {
+            assert close64(back.data[i].to_f64(), a.data[i].to_f64())
+            assert close64(again.data[i].to_f64(), a.data[i].to_f64())
+        }
+        let b = Tensor.from_vec([3], [3.0f32, 7.0, 11.0].to_vec())
+        let fit = heme.linalg.lstsq(a, b)?
+        assert fit.rank == 2
+        assert close64(fit.x.data[0].to_f64(), 1.0) && close64(fit.x.data[1].to_f64(), 1.0)
+    }
+}
+
+test "a rank deficient matrix has a pseudo-inverse" {
+    provide { std.tasks.PoolTasks } {
+        let a = Tensor.from_vec([2, 2], [1.0f32, 1.0, 1.0, 1.0].to_vec())
+        assert heme.linalg.matrix_rank(a)? == 1
+        let p = heme.linalg.pinv(a)?
+        for i in 0..4u64 { assert close64(p.data[i].to_f64(), 0.25) }
+        let two = heme.linalg.norm(a, .Two)?
+        assert close64(two, 2.0)
+    }
+}
+
+test "eigenvalues of a rotation are complex" {
+    let a = Tensor.from_vec([2, 2], [0.0f32, -1.0, 1.0, 0.0].to_vec())
+    let (re, im) = heme.linalg.eigvals(a)?
+    assert close64(re[0], 0.0) && close64(im[0], -1.0) && close64(im[1], 1.0)
+}
+
+test "matrices that are not finite are refused" {
+    let a = Tensor.full([3, 3], std.f32.from_bits(0x7fc00000))
+    let svd = try heme.linalg.svd(a)
+    assert svd is .Err(_)
+    let values = try heme.linalg.eigvals(a)
+    assert values is .Err(_)
+}
+
+test "reductions propagate NaN and accept empty tensors" {
+    let t = Tensor.from_vec([2, 3], [4.0f32, 1.0, 3.0, 2.0, 6.0, 5.0].to_vec())
+    assert t.min() == 1.0 && t.max() == 6.0 && t.median() == 3.5
+    let lows = t.reduce_axis(0, .Min)
+    assert lows.data[0] == 2.0 && lows.data[1] == 1.0 && lows.data[2] == 3.0
+    let holes = Tensor.from_vec([2], [1.0f32, std.f32.from_bits(0x7fc00000)].to_vec())
+    let highest = holes.max()
+    assert highest != highest
+    let empty = Tensor.zeros([0])
+    let none = empty.min()
+    assert none != none
+    assert empty.prod() == 1.0
+}
+
+const LOG: str = """
+when,city,units
+2024-01-01 10:00:00,Oslo,1
+2024-01-03,Lima,2
+2024-01-03T23:30:00+01:00,Oslo,3
+"""
+
+test "time series: parsing, resampling, rolling and pivoting" {
+    let df = heme.frame.parse_csv(LOG)?
+    df.to_datetime("when")?
+    let daily = df.resample("when", .Day { n: 1 }, ["units"], [.Sum])?
+    assert daily.rows() == 3
+    let sums = daily.numbers("units")?
+    assert sums[0] == 1.0 && sums[1] == 0.0 && sums[2] == 5.0
+    let when = daily.column("when")?
+    assert when.text(1) == "2024-01-02"
+    let rolled = df.rolling("units", 2, .Mean, 2)?
+    assert std.f64.is_nan(rolled[0]) && rolled[2] == 2.5
+    let wide = df.pivot_table("city", "units", "units", .Count)?
+    assert wide.rows() == 2
+    let twice = try df.pivot("city", "city", "units")
+    assert twice is .Err(_)
+    let both = heme.frame.concat([df.head(1), df.select(["city"])?])?
+    assert both.rows() == 4
+    let complete = both.dropna([])?
+    assert complete.rows() == 1
+    assert heme.frame.parse_datetime("2024-02-30").is_none()
+}
+
+test "bad dates and oversized resampling are errors" {
+    let df = heme.frame.parse_csv("when,n\n0001-01-01,1\n9999-01-01,2\n")?
+    df.to_datetime("when")?
+    let fine = try df.resample("when", .Second { n: 1 }, ["n"], [.Sum])
+    assert fine is .Err(_)
+    let bad = heme.frame.parse_csv("when\nyesterday\n")?
+    let parsed = try bad.to_datetime("when")
+    assert parsed is .Err(_)
+    let moved = df.shift("n", -9223372036854775807)?
+    assert moved.len() == 2
+}
+
+fn gguf_name(mut out: std.bytes.Bytes, s: str) {
+    let b: [u8] = s
+    out.push_u64_le(b.len())
+    out.push_bytes(b)
+}
+
+fn gguf_number(mut out: std.bytes.Bytes, key: str, value: u32) {
+    gguf_name(mut out, key)
+    out.push_u32_le(4)
+    out.push_u32_le(value)
+}
+
+/// A one-layer llama.cpp `qwen2` or `llama` file holding the weights of `model`,
+/// whose query and key rows are in llama.cpp's order for `llama`.
+fn llama_file(model: Llama, arch: str) -> Vec<u8> {
+    let out = std.bytes.Bytes.new()
+    out.push_u32_le(0x46554747)
+    out.push_u32_le(3)
+    out.push_u64_le(model.params.names.len())
+    out.push_u64_le(7)
+    gguf_name(mut out, "general.architecture")
+    out.push_u32_le(8)
+    gguf_name(mut out, arch)
+    gguf_number(mut out, "$arch.embedding_length", model.config.width.to_u32())
+    gguf_number(mut out, "$arch.feed_forward_length", model.config.hidden.to_u32())
+    gguf_number(mut out, "$arch.attention.head_count", model.config.heads.to_u32())
+    gguf_number(mut out, "$arch.attention.head_count_kv", model.config.kv_heads.to_u32())
+    gguf_number(mut out, "$arch.block_count", model.config.layers.to_u32())
+    gguf_number(mut out, "$arch.context_length", model.config.context.to_u32())
+    let theirs = ["token_embd", "output_norm", "output", "blk.0.attn_norm", "blk.0.attn_q", "blk.0.attn_k",
+        "blk.0.attn_v", "blk.0.attn_output", "blk.0.ffn_norm", "blk.0.ffn_gate", "blk.0.ffn_up",
+        "blk.0.ffn_down"]
+    let offset: u64 = 0
+    let data = std.bytes.Bytes.new()
+    for i in 0..model.params.names.len() {
+        let ours = model.params.names[i].clone()
+        let name = ours.clone()
+        for k in 0..theirs.len() {
+            for suffix in [".weight", ".bias"] {
+                let candidate = "${theirs[k]}$suffix"
+                if gguf_tensor_name(candidate) == ours { name = candidate.clone() }
+            }
+        }
+        gguf_name(mut out, name)
+        let rank = model.params.tensors[i].rank()
+        out.push_u32_le(rank.to_u32())
+        let d = rank
+        while d > 0 {
+            d -= 1
+            out.push_u64_le(model.params.tensors[i].shape[d])
+        }
+        out.push_u32_le(0)
+        out.push_u64_le(offset)
+        offset += (model.params.tensors[i].len() * 4 + 31) / 32 * 32
+        for k in 0..model.params.tensors[i].len() {
+            data.push_u32_le(std.f32.to_bits(model.params.tensors[i].data[k]))
+        }
+        while data.len() % 32 != 0 { data.push_byte(0) }
+    }
+    while out.len() % 32 != 0 { out.push_byte(0) }
+    out.push_bytes(data.view_of())
+    std.bytes.Bytes.into_vec(move out)
+}
+
+fn tiny(qwen: bool) -> Llama {
+    Llama.new(.{ vocab: 6, context: 8, width: 8, hidden: 8, heads: 2, kv_heads: 1, head_width: 4, layers: 1,
+        qkv_bias: qwen }, 3)
+}
+
+test "llama.cpp names, config and row order load as a Heme model" {
+    for arch in ["qwen2", "llama"] {
+        let model = tiny(arch == "qwen2")
+        let file = llama_file(model, arch)
+        let loaded = parse_gguf_model(file.view_of())?
+        let .Llama(got) = loaded else { assert false
+            return }
+        assert got.config.heads == 2 && got.config.kv_heads == 1 && !got.config.tied
+        for i in 0..model.params.names.len() {
+            let at = got.params.find(model.params.names[i]) ?? 0
+            let name = model.params.names[i].clone()
+            let reordered = arch == "llama" && (name.ends_with("q_proj.weight") || name.ends_with("k_proj.weight"))
+            for k in 0..model.params.tensors[i].len() {
+                // Heads have 4 rows of 8: stored rows 0 1 2 3 load as 0 2 1 3.
+                let row = k / 8
+                let from = if reordered && (row % 4 == 1 || row % 4 == 2) {
+                    (row / 4 * 4 + 3 - row % 4) * 8 + k % 8
+                } else {
+                    k
+                }
+                assert got.params.tensors[at].data[k] == model.params.tensors[i].data[from]
+            }
+        }
+    }
+}
+
+test "a damaged llama.cpp file is refused, never a trap" {
+    let file = llama_file(tiny(false), "llama")
+    for len in 0..file.len() {
+        if len % 7 != 0 { continue }
+        let part = file.slice(0, len)
+        let outcome: Option<CausalLm> = try parse_gguf_model(part.view_of())
+        assert outcome.is_none()
+    }
+    // Flip each header byte; loading may succeed or fail but must return.
+    for at in 0..(file.len() - 1) {
+        if at > 1400 { break }
+        for value in [0u8, 1, 0x7f, 0xff] {
+            let broken = file.clone()
+            broken[at] = value
+            let _outcome: Option<CausalLm> = try parse_gguf_model(broken.view_of())
+        }
+    }
+}

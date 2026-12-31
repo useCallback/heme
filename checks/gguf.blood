@@ -1,0 +1,50 @@
+namespace heme_checks.gguf
+
+/// Token ids every GGUF model is evaluated on.
+const TOKENS: [u64; 8] = [504, 3575, 282, 4649, 314, 1000, 42, 7]
+
+/// Dequantizes `build/gguf/blocks.gguf`.
+fn blocks() needs { std.sys.Fs } fails { std.sys.IoError, heme.FormatError } {
+    let params = heme.load_weights("build/gguf/blocks.gguf")?
+    heme.save_safetensors("build/gguf/blocks.safetensors", params)?
+}
+
+/// Logits of a llama.cpp model file, written next to it.
+fn logits(path: str) needs { std.sys.Fs, std.tasks.Tasks } fails { std.sys.IoError, heme.FormatError, heme.ModelError } {
+    let model = heme.load_model(path)?
+    let g = heme.Graph.new()
+    let tokens = TOKENS
+    let out = match model {
+        .Llama(llama) => {
+            let vars = llama.params.freeze(mut g)
+            let cache = heme.KvCache.disabled()
+            let y = llama.forward(mut g, vars.view_of(), tokens, 1, mut cache)
+            g.values[y.id].dup()
+        }
+        .Gpt2(_) => fail heme.ModelError { message: "expected a llama or qwen2 file" }
+    }
+    let results = heme.Params.new()
+    let ids = heme.Tensor.zeros([tokens.len()])
+    for i in 0..tokens.len() { ids.data[i] = tokens[i].to_f32() }
+    let _ = results.add("tokens", ids)
+    let _ = results.add("logits", out)
+    heme.save_safetensors("$path.logits.safetensors", results)?
+}
+
+/// Without a path: the block formats. With one: that model's logits.
+pub fn run(path: str) -> u8 needs { std.sys.Stdio, std.sys.Fs, std.tasks.Tasks } fails { std.sys.IoError } {
+    let failure = ""
+    try {
+        if path.is_empty() { blocks()? } else { logits(path)? }
+    } catch {
+        heme.FormatError { message } => failure = message.clone()
+        heme.ModelError { message } => failure = message.clone()
+        std.sys.IoError { .. } => failure = "file error (run `python tools/gguf_check.py make` first)"
+    }
+    if !failure.is_empty() {
+        std.sys.Stdio.eprintln("gguf check failed: $failure")
+        return 1
+    }
+    std.sys.Stdio.write_out("wrote results; now run `python tools/gguf_check.py verify`\n")?
+    0
+}

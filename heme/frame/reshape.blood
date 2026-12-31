@@ -1,0 +1,422 @@
+namespace heme.frame
+
+// Aggregation, pivoting, concatenation, missing values and moving windows.
+
+/// The most rows or cells an operation may create out of fewer: a short file
+/// must not be able to ask for an enormous frame.
+const MAX_CELLS: u64 = 10000000
+
+pub fn Column.is_missing(c: Column, row: u64) -> bool {
+    match c {
+        .Float(v) => std.f64.is_nan(v[row])
+        .Int(_) => false
+        .Text(v) => v[row].is_empty()
+        .Time(v) => v[row] == NOT_A_TIME
+    }
+}
+
+/// Reduces values that are all present. `Std` divides by `n - 1`.
+fn summarise(mut values: Vec<f64>, how: Agg) -> f64 {
+    let n = values.len()
+    if how == .Count { return n.to_f64() }
+    if how == .Sum {
+        let total: f64 = 0.0
+        for x in values { total += x }
+        return total
+    }
+    if n == 0 { return nan() }
+    match how {
+        .First => values[0]
+        .Last => values[n - 1]
+        .Min | .Max => {
+            let best = values[0]
+            for x in values {
+                if (how == .Min && x < best) || (how == .Max && x > best) { best = x }
+            }
+            best
+        }
+        .Median => quantile_of(mut values, 0.5)
+        _ => {
+            let mean: f64 = 0.0
+            for x in values { mean += x }
+            mean /= n.to_f64()
+            if how == .Mean { return mean }
+            if n < 2 { return nan() }
+            let squares: f64 = 0.0
+            for x in values { squares += (x - mean) * (x - mean) }
+            (squares / (n - 1).to_f64()).sqrt()
+        }
+    }
+}
+
+/// Linear interpolation between order statistics; `values` is sorted in place
+/// and not empty.
+fn quantile_of(mut values: Vec<f64>, q: f64) -> f64 {
+    values.sort_by { (a: f64, b: f64) -> Ordering => if a < b { .Less } else if a > b { .Greater } else { .Equal } }
+    let at = q * (values.len() - 1).to_f64()
+    let low = at.to_u64()
+    let high = if low + 1 < values.len() { low + 1 } else { low }
+    values[low] + (values[high] - values[low]) * (at - low.to_f64())
+}
+
+/// One value per group of rows, typed as pandas would.
+fn aggregate(c: Column, name: str, groups: [Vec<u64>], how: Agg) -> Column fails { FrameError } {
+    let text = c is .Text(_)
+    let time = c is .Time(_)
+    let positional = how == .Count || how == .Min || how == .Max || how == .First || how == .Last
+    if (text && how != .Count) || (time && !positional) {
+        fail FrameError { message: "cannot aggregate column $name this way" }
+    }
+    let values: Vec<f64> = []
+    let whole = true
+    for g in 0..groups.len() {
+        let present: Vec<f64> = []
+        for r in groups[g] {
+            if !c.is_missing(r) { present.push(if text { 0.0 } else { c.number(r) }) }
+        }
+        let value = summarise(mut present, how)
+        if std.f64.is_nan(value) { whole = false }
+        values.push(value)
+    }
+    if time && how != .Count {
+        let stamps: Vec<i64> = []
+        for v in values { stamps.push(if std.f64.is_nan(v) { NOT_A_TIME } else { v.to_i64() }) }
+        return .Time(stamps)
+    }
+    let exact = c is .Int(_) && how != .Mean && how != .Std && how != .Median
+    if how == .Count || (exact && whole) {
+        let ints: Vec<i64> = []
+        for v in values { ints.push(v.to_i64()) }
+        return .Int(ints)
+    }
+    .Float(values)
+}
+
+/// The distinct present values of a column in order, as one row of each, and
+/// the number of each row's value (`std.u64.MAX` when missing).
+fn factorize(c: Column) -> (Vec<u64>, Vec<u64>) {
+    let ids: Vec<u64> = []
+    for r in 0..c.len() {
+        if !c.is_missing(r) { ids.push(r) }
+    }
+    ids.sort_by { (a: u64, b: u64) -> Ordering =>
+        let order = compare_rows(c, a, b)
+        if order is .Equal { a.cmp(b) } else { order }
+    }
+    let codes: Vec<u64> = Vec.filled(c.len(), std.u64.MAX)
+    let firsts: Vec<u64> = []
+    for i in 0..ids.len() {
+        if i == 0 || !(compare_rows(c, ids[i - 1], ids[i]) is .Equal) { firsts.push(ids[i]) }
+        codes[ids[i]] = firsts.len() - 1
+    }
+    (firsts, codes)
+}
+
+/// Spreads `values` into one column per distinct value of `columns`, one row per
+/// distinct value of `index`, aggregating cells that have several rows.
+pub fn DataFrame.pivot_table(df: DataFrame, index: str, columns: str, values: str, how: Agg) -> DataFrame
+    fails { FrameError } {
+    let at_index = df.position(index)?
+    let at_columns = df.position(columns)?
+    let at_values = df.position(values)?
+    let (row_firsts, row_codes) = factorize(df.columns[at_index])
+    let (column_firsts, column_codes) = factorize(df.columns[at_columns])
+    let height = row_firsts.len()
+    let width = column_firsts.len()
+    if width > 0 && height > MAX_CELLS / width { fail FrameError { message: "the pivoted table is too large" } }
+    let cells: Vec<Vec<u64>> = []
+    for _i in 0..(height * width) { cells.push([]) }
+    for r in 0..df.rows() {
+        if row_codes[r] == std.u64.MAX || column_codes[r] == std.u64.MAX { continue }
+        cells[column_codes[r] * height + row_codes[r]].push(r)
+    }
+    let out = DataFrame.new()
+    out.set(index.clone(), df.columns[at_index].take(row_firsts.view_of()))?
+    for k in 0..width {
+        let name = df.columns[at_columns].text(column_firsts[k])
+        if name == index { fail FrameError { message: "a pivoted column would be named $name, as the index is" } }
+        let part = cells.view_of()[(k * height)..((k + 1) * height)]
+        let column = aggregate(df.columns[at_values], values, part, how)?
+        // A cell with no rows is missing, whatever the aggregation.
+        let ids: Vec<u64> = []
+        for i in 0..height { ids.push(if part[i].len() == 0 { std.u64.MAX } else { i }) }
+        out.set(name, column.take(ids.view_of()))?
+    }
+    out
+}
+
+/// [[DataFrame.pivot_table]] without aggregation: two rows for one cell are an error.
+pub fn DataFrame.pivot(df: DataFrame, index: str, columns: str, values: str) -> DataFrame fails { FrameError } {
+    if df.columns[df.position(values)?] is .Text(_) {
+        fail FrameError { message: "cannot pivot text values" }
+    }
+    let at_index = df.position(index)?
+    let at_columns = df.position(columns)?
+    let (_, row_codes) = factorize(df.columns[at_index])
+    let (column_firsts, column_codes) = factorize(df.columns[at_columns])
+    let cells: Vec<u64> = []
+    for r in 0..df.rows() {
+        if row_codes[r] == std.u64.MAX || column_codes[r] == std.u64.MAX { continue }
+        cells.push(row_codes[r] * column_firsts.len() + column_codes[r])
+    }
+    cells.sort()
+    for i in 1..cells.len() {
+        if cells[i] == cells[i - 1] { fail FrameError { message: "several rows share one cell; use pivot_table" } }
+    }
+    df.pivot_table(index, columns, values, .First)?
+}
+
+/// Stacks frames, matching columns by name. A column absent from a frame is
+/// missing there; integers and floats become floats, other mixtures text.
+pub fn concat(frames: [DataFrame]) -> DataFrame fails { FrameError } {
+    let names: Vec<str> = []
+    let total: u64 = 0
+    for f in 0..frames.len() {
+        total += frames[f].rows()
+        for n in 0..frames[f].names.len() {
+            let name = frames[f].names[n].clone()
+            let known = false
+            for k in 0..names.len() {
+                if names[k] == name { known = true }
+            }
+            if !known { names.push(name) }
+        }
+    }
+    if names.len() > 0 && total > MAX_CELLS * 10 / names.len() {
+        fail FrameError { message: "the combined frame is too large" }
+    }
+    let out = DataFrame.new()
+    for k in 0..names.len() {
+        let name = names[k].clone()
+        let ints: u64 = 0
+        let floats: u64 = 0
+        let times: u64 = 0
+        let texts: u64 = 0
+        let absent = false
+        for f in 0..frames.len() {
+            if !has_column(frames[f], name) {
+                absent = true
+                continue
+            }
+            match frames[f].columns[frames[f].position(name)?] {
+                .Int(_) => ints += 1
+                .Float(_) => floats += 1
+                .Time(_) => times += 1
+                .Text(_) => texts += 1
+            }
+        }
+        let numeric = texts == 0 && times == 0
+        let column: Column = if numeric && floats == 0 && !absent {
+            let all: Vec<i64> = []
+            for f in 0..frames.len() {
+                if frames[f].columns[frames[f].position(name)?] is .Int(v) {
+                    for x in v { all.push(x) }
+                }
+            }
+            .Int(all)
+        } else if numeric {
+            let all: Vec<f64> = []
+            for f in 0..frames.len() {
+                let present = has_column(frames[f], name)
+                for r in 0..frames[f].rows() {
+                    all.push(if present { frames[f].columns[frames[f].position(name)?].number(r) } else { nan() })
+                }
+            }
+            .Float(all)
+        } else if texts == 0 && ints == 0 && floats == 0 {
+            let all: Vec<i64> = []
+            for f in 0..frames.len() {
+                if has_column(frames[f], name) {
+                    if frames[f].columns[frames[f].position(name)?] is .Time(v) {
+                        for x in v { all.push(x) }
+                    }
+                } else {
+                    for _r in 0..frames[f].rows() { all.push(NOT_A_TIME) }
+                }
+            }
+            .Time(all)
+        } else {
+            let all: Vec<str> = []
+            for f in 0..frames.len() {
+                let present = has_column(frames[f], name)
+                for r in 0..frames[f].rows() {
+                    all.push(if present { frames[f].columns[frames[f].position(name)?].text(r) } else { "" })
+                }
+            }
+            .Text(all)
+        }
+        out.names.push(name)
+        out.columns.push(column)
+    }
+    out
+}
+
+/// Replaces missing numbers in a column.
+pub fn DataFrame.fillna(mut df: DataFrame, name: str, value: f64) fails { FrameError } {
+    let at = df.position(name)?
+    let out: Vec<f64> = []
+    match df.columns[at] {
+        .Int(_) => return
+        .Float(v) => {
+            for x in v { out.push(if std.f64.is_nan(x) { value } else { x }) }
+        }
+        _ => fail FrameError { message: "column $name is not numeric" }
+    }
+    df.columns[at] = .Float(out)
+}
+
+/// Replaces empty cells of a text column.
+pub fn DataFrame.fill_text(mut df: DataFrame, name: str, value: str) fails { FrameError } {
+    let at = df.position(name)?
+    let out: Vec<str> = []
+    match df.columns[at] {
+        .Text(v) => {
+            for i in 0..v.len() { out.push(if v[i].is_empty() { value.clone() } else { v[i].clone() }) }
+        }
+        _ => fail FrameError { message: "column $name is not text" }
+    }
+    df.columns[at] = .Text(out)
+}
+
+/// Fills each missing value with the nearest present one before it (`forward`)
+/// or after it. Values with none on that side stay missing.
+fn DataFrame.spread_fill(mut df: DataFrame, name: str, forward: bool) fails { FrameError } {
+    let at = df.position(name)?
+    let n = df.rows()
+    let ids: Vec<u64> = Vec.filled(n, 0)
+    let near: u64 = std.u64.MAX
+    for step in 0..n {
+        let r = if forward { step } else { n - 1 - step }
+        if !df.columns[at].is_missing(r) { near = r }
+        ids[r] = if near == std.u64.MAX { r } else { near }
+    }
+    let filled = df.columns[at].take(ids.view_of())
+    df.columns[at] = filled
+}
+
+pub fn DataFrame.ffill(mut df: DataFrame, name: str) fails { FrameError } { df.spread_fill(name, true)? }
+
+pub fn DataFrame.bfill(mut df: DataFrame, name: str) fails { FrameError } { df.spread_fill(name, false)? }
+
+/// The rows with no missing value in `subset`, or in any column when it is empty.
+pub fn DataFrame.dropna(df: DataFrame, subset: [str]) -> DataFrame fails { FrameError } {
+    let at: Vec<u64> = []
+    for i in 0..subset.len() { at.push(df.position(subset[i])?) }
+    if subset.len() == 0 {
+        for i in 0..df.columns.len() { at.push(i) }
+    }
+    let keep: Vec<bool> = []
+    for r in 0..df.rows() {
+        let complete = true
+        for c in at {
+            if df.columns[c].is_missing(r) { complete = false }
+        }
+        keep.push(complete)
+    }
+    df.filter(keep.view_of())
+}
+
+/// Without the named columns.
+pub fn DataFrame.drop_columns(df: DataFrame, names: [str]) -> DataFrame fails { FrameError } {
+    for i in 0..names.len() { let _ = df.position(names[i])? }
+    let out = DataFrame.new()
+    for c in 0..df.names.len() {
+        let dropped = false
+        for i in 0..names.len() {
+            if names[i] == df.names[c] { dropped = true }
+        }
+        if dropped { continue }
+        out.names.push(df.names[c].clone())
+        out.columns.push(df.columns[c].dup())
+    }
+    out
+}
+
+pub fn DataFrame.rename(mut df: DataFrame, from: str, to: str) fails { FrameError } {
+    let at = df.position(from)?
+    if from != to && has_column(df, to) { fail FrameError { message: "there is already a column $to" } }
+    df.names[at] = to.clone()
+}
+
+/// An aggregation over a window of rows ending at each row, like
+/// `series.rolling(window, min_periods=min_periods)`. pandas' default for
+/// `min_periods` is `window`.
+pub fn DataFrame.rolling(df: DataFrame, name: str, window: u64, how: Agg, min_periods: u64) -> Vec<f64>
+    fails { FrameError } {
+    if window == 0 { fail FrameError { message: "the window is empty" } }
+    let data = df.numbers(name)?
+    let out: Vec<f64> = []
+    for r in 0..data.len() {
+        let start = if r + 1 > window { r + 1 - window } else { 0 }
+        let present: Vec<f64> = []
+        for i in start..(r + 1) {
+            if !std.f64.is_nan(data[i]) { present.push(data[i]) }
+        }
+        out.push(if present.len() < min_periods { nan() } else { summarise(mut present, how) })
+    }
+    out
+}
+
+/// The column moved `periods` rows down (up when negative).
+pub fn DataFrame.shift(df: DataFrame, name: str, periods: i64) -> Column fails { FrameError } {
+    let at = df.position(name)?
+    let n = df.rows()
+    let limit: i64 = 0x1_0000_0000_0000
+    let held = std.num.clamp(periods, 0 - limit, limit)
+    let by = if held < 0 { (0 - held).to_u64() } else { held.to_u64() }
+    let ids: Vec<u64> = []
+    for r in 0..n {
+        let from = if periods >= 0 {
+            if r >= by { r - by } else { std.u64.MAX }
+        } else if by < n - r {
+            r + by
+        } else {
+            std.u64.MAX
+        }
+        ids.push(from)
+    }
+    df.columns[at].take(ids.view_of())
+}
+
+/// Each value minus the one `periods` rows before it.
+pub fn DataFrame.diff(df: DataFrame, name: str, periods: u64) -> Vec<f64> fails { FrameError } {
+    let data = df.numbers(name)?
+    let out: Vec<f64> = []
+    for r in 0..data.len() { out.push(if r < periods { nan() } else { data[r] - data[r - periods] }) }
+    out
+}
+
+/// The relative change from `periods` rows before.
+pub fn DataFrame.pct_change(df: DataFrame, name: str, periods: u64) -> Vec<f64> fails { FrameError } {
+    let data = df.numbers(name)?
+    let out: Vec<f64> = []
+    for r in 0..data.len() { out.push(if r < periods { nan() } else { data[r] / data[r - periods] - 1.0 }) }
+    out
+}
+
+/// `df.describe()`: count, mean, std, min, quartiles and max of every numeric
+/// column.
+pub fn DataFrame.describe_all(df: DataFrame) -> DataFrame fails { FrameError } {
+    let labels: Vec<str> = []
+    for label in ["count", "mean", "std", "min", "25%", "50%", "75%", "max"] { labels.push(label.clone()) }
+    let out = DataFrame.new()
+    out.set("statistic", .Text(labels))?
+    for c in 0..df.names.len() {
+        if !(df.columns[c] is .Int(_) || df.columns[c] is .Float(_)) { continue }
+        let present: Vec<f64> = []
+        for r in 0..df.rows() {
+            if !df.columns[c].is_missing(r) { present.push(df.columns[c].number(r)) }
+        }
+        let values: Vec<f64> = []
+        for how in [Agg.Count, Agg.Mean, Agg.Std, Agg.Min] {
+            let copy = present.clone()
+            values.push(summarise(mut copy, how))
+        }
+        for q in [0.25f64, 0.5, 0.75] {
+            values.push(if present.len() == 0 { nan() } else { quantile_of(mut present, q) })
+        }
+        values.push(summarise(mut present, .Max))
+        out.set(df.names[c].clone(), .Float(values))?
+    }
+    out
+}

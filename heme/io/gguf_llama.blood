@@ -1,0 +1,138 @@
+namespace heme
+
+// llama.cpp's LLaMA and Qwen2 files: the configuration from the metadata, and
+// tensor names and layouts as Hugging Face has them.
+
+fn gguf_need(meta: GgufMetadata, key: str) -> u64 fails { FormatError } {
+    let .Some(n) = meta.whole(key) else { fail FormatError { message: "gguf metadata lacks $key" } }
+    // No real model needs more, and it keeps the size arithmetic in range.
+    if n == 0 || n > 0x1000000 { fail FormatError { message: "gguf metadata: $key is out of range" } }
+    n
+}
+
+/// The model a `llama` or `qwen2` GGUF file describes. `weights` are its
+/// tensors, under either naming.
+pub fn gguf_llama_config(meta: GgufMetadata, weights: Params) -> LlamaConfig fails { FormatError } {
+    let arch = meta.text("general.architecture")
+    if arch != "llama" && arch != "qwen2" {
+        fail FormatError { message: "unsupported gguf architecture `$arch`" }
+    }
+    let width = gguf_need(meta, "$arch.embedding_length")?
+    let heads = gguf_need(meta, "$arch.attention.head_count")?
+    let kv_key = "$arch.attention.head_count_kv"
+    let kv_heads = if meta.has(kv_key) { gguf_need(meta, kv_key)? } else { heads }
+    let head_key = "$arch.attention.key_length"
+    let head_width = if meta.has(head_key) { gguf_need(meta, head_key)? } else { width / heads }
+    if heads % kv_heads != 0 || head_width == 0 || head_width % 2 != 0 {
+        fail FormatError { message: "gguf metadata describes impossible attention heads" }
+    }
+    let rotated = meta.whole("$arch.rope.dimension_count") ?? head_width
+    if rotated != head_width { fail FormatError { message: "partial rotary embedding is not supported" } }
+    let scaling = meta.text("$arch.rope.scaling.type")
+    if !(scaling.is_empty() || scaling == "none") || weights.find("rope_freqs.weight").is_some() {
+        fail FormatError { message: "rotary scaling is not supported" }
+    }
+    if (meta.whole("$arch.attention.sliding_window") ?? 0) != 0 {
+        fail FormatError { message: "sliding window attention is not supported" }
+    }
+    let embedding = match weights.find("token_embd.weight") {
+        .Some(at) => Option.Some(at)
+        .None => weights.find("model.embed_tokens.weight")
+    }
+    let .Some(at) = embedding else { fail FormatError { message: "gguf has no token embedding" } }
+    if weights.tensors[at].rank() != 2 || weights.tensors[at].shape[1] != width {
+        fail FormatError { message: "shape mismatch for the token embedding" }
+    }
+    let vocab = weights.tensors[at].shape[0]
+    if vocab == 0 { fail FormatError { message: "gguf has an empty vocabulary" } }
+    LlamaConfig {
+        vocab
+        context: gguf_need(meta, "$arch.context_length")?
+        width
+        hidden: gguf_need(meta, "$arch.feed_forward_length")?
+        heads
+        kv_heads
+        head_width
+        layers: gguf_need(meta, "$arch.block_count")?
+        rope_theta: (meta.real("$arch.rope.freq_base") ?? 10000.0).to_f32()
+        norm_eps: (meta.real("$arch.attention.layer_norm_rms_epsilon") ?? 0.00001).to_f32()
+        qkv_bias: arch == "qwen2"
+        tied: weights.find("output.weight").is_none() && weights.find("lm_head.weight").is_none()
+    }
+}
+
+/// The Hugging Face name of a llama.cpp LLaMA or Qwen2 tensor. Names that have
+/// none are returned unchanged.
+pub fn gguf_tensor_name(name: str) -> str {
+    let (stem, suffix) = if name.ends_with(".weight") {
+        (name[0..(name.len() - 7)].clone(), ".weight")
+    } else if name.ends_with(".bias") {
+        (name[0..(name.len() - 5)].clone(), ".bias")
+    } else {
+        return name.clone()
+    }
+    match stem {
+        "token_embd" => return "model.embed_tokens$suffix"
+        "output_norm" => return "model.norm$suffix"
+        "output" => return "lm_head$suffix"
+        _ => {}
+    }
+    // `blk.<layer>.<part>`
+    let pieces = stem.split(".")
+    if pieces.len() != 3 || pieces[0] != "blk" { return name.clone() }
+    let part = match pieces[2] {
+        "attn_norm" => "input_layernorm"
+        "attn_q" => "self_attn.q_proj"
+        "attn_k" => "self_attn.k_proj"
+        "attn_v" => "self_attn.v_proj"
+        "attn_output" => "self_attn.o_proj"
+        "ffn_norm" => "post_attention_layernorm"
+        "ffn_gate" => "mlp.gate_proj"
+        "ffn_up" => "mlp.up_proj"
+        "ffn_down" => "mlp.down_proj"
+        _ => return name.clone()
+    }
+    "model.layers.${pieces[1]}.$part$suffix"
+}
+
+/// llama.cpp's `llama` converter reorders the rows of the query and key weights
+/// for its own rotary layout; this puts row `j * 2 + side` of each head back at
+/// `side * half + j`.
+fn unpermute_rows(t: Tensor, heads: u64) -> Tensor fails { FormatError } {
+    if t.rank() != 2 || heads == 0 || t.shape[0] % heads != 0 || (t.shape[0] / heads) % 2 != 0 {
+        fail FormatError { message: "shape mismatch for an attention weight" }
+    }
+    let rows = t.shape[0] / heads
+    let half = rows / 2
+    let columns = t.shape[1]
+    let out = t.dup()
+    for h in 0..heads {
+        for side in 0..2u64 {
+            for j in 0..half {
+                let from = (h * rows + j * 2 + side) * columns
+                let to = (h * rows + side * half + j) * columns
+                for c in 0..columns { out.data[to + c] = t.data[from + c] }
+            }
+        }
+    }
+    out
+}
+
+/// The tensors of a llama.cpp file under Hugging Face names and layouts.
+pub fn gguf_llama_weights(meta: GgufMetadata, weights: Params, config: LlamaConfig) -> Params fails { FormatError } {
+    let reorder = meta.text("general.architecture") == "llama"
+    let out = Params.new()
+    for i in 0..weights.names.len() {
+        let name = gguf_tensor_name(weights.names[i])
+        if reorder && name.ends_with(".bias") { fail FormatError { message: "llama biases are not supported" } }
+        let tensor = if reorder && name.ends_with(".self_attn.q_proj.weight") {
+            unpermute_rows(weights.tensors[i], config.heads)?
+        } else if reorder && name.ends_with(".self_attn.k_proj.weight") {
+            unpermute_rows(weights.tensors[i], config.kv_heads)?
+        } else {
+            weights.tensors[i].dup()
+        }
+        let _ = out.add(move name, move tensor)
+    }
+    out
+}

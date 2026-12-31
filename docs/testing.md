@@ -30,6 +30,8 @@ blood build heme_checks.main -o build/heme-checks     # .exe on Windows
 | `python tools/lora_check.py make` | `heme-checks lora` | `python tools/lora_check.py verify` |
 | `python tools/tokenizer_check.py make` (downloads 30 MB) | `heme-checks tokenizers` | `python tools/tokenizer_check.py verify` |
 | `python tools/real_model.py` (downloads 270 MB) | `heme-checks logits build/real` | |
+| `python tools/gguf_check.py make` | `heme-checks gguf` | `python tools/gguf_check.py verify` |
+| download a llama.cpp `.gguf` | `heme-checks gguf model.gguf` | `python tools/gguf_check.py verify model.gguf` |
 
 On Windows set `PYTHONUTF8=1`.
 

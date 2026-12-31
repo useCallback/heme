@@ -26,7 +26,7 @@ io/        safetensors, npy, pickle/zip, GGUF, protobuf
 onnx/      parse, evaluate, export
 text/      tokenizer
 frame/     DataFrame
-math/      linear algebra, FFT
+math/      linear algebra, decompositions, statistics, FFT
 tests/     tests
 ```
 

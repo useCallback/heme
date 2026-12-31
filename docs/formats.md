@@ -4,7 +4,7 @@
 |---|---|---|---|
 | safetensors | yes, sharded too | yes | F32 written |
 | PyTorch `.pt` / `.bin` | yes | yes | zip format (PyTorch 1.6+); nested dicts become `outer.inner` |
-| GGUF | F32, F16, BF16, I8, I32, Q4_0, Q4_1, Q8_0 | F32 | K-quants (Q4_K, ...) not supported |
+| GGUF | F32, F16, BF16, I8, I32, Q4_0, Q4_1, Q5_0, Q5_1, Q8_0, Q2_K to Q6_K | F32 | IQ and ternary types not supported |
 | npy / npz | yes | yes | Fortran order and deflate supported |
 | ONNX | run | export | see below |
 
@@ -23,6 +23,16 @@ file size.
 | `qwen2` | no sliding window |
 
 Anything unsupported is refused with a message rather than loaded approximately.
+
+## llama.cpp GGUF models
+
+`heme.load_model("model.gguf")` (or `parse_gguf_model`) loads a file whose
+`general.architecture` is `llama` or `qwen2`: the configuration comes from the
+metadata, tensor names become Hugging Face's, and for `llama` the query and key
+rows are put back in Hugging Face's order. Weights are dequantized to f32. The
+tokenizer stored in the file is not read, so `heme generate` still needs a model
+directory. Rotary scaling, sliding windows and `llama` biases are refused.
+`load_weights` returns the tensors under llama.cpp's own names.
 
 ## Tokenizers
 

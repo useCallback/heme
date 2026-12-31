@@ -166,8 +166,25 @@ pub fn load_checkpoint(dir: str) -> Params needs { std.sys.Fs } fails { std.sys.
     out
 }
 
-/// Loads a GPT-2, LLaMA, Mistral or Qwen2 model directory.
+/// A llama.cpp `llama` or `qwen2` GGUF file, configured by its own metadata.
+/// The tokenizer inside the file is not read.
+pub fn parse_gguf_model(bytes: [u8]) -> CausalLm fails { FormatError, ModelError } {
+    let meta = parse_gguf_metadata(bytes)?
+    let stored = parse_gguf(bytes)?
+    let config = gguf_llama_config(meta, stored)?
+    let weights = gguf_llama_weights(meta, stored, config)?
+    check_llama_size(config, weights.names.len(), weights.count())?
+    let model = Llama.new(config, 0)
+    model.params.load_from(weights, "")?
+    .Llama(model)
+}
+
+/// Loads a GPT-2, LLaMA, Mistral or Qwen2 model directory, or a `.gguf` file.
 pub fn load_model(dir: str) -> CausalLm needs { std.sys.Fs } fails { std.sys.IoError, FormatError, ModelError } {
+    if dir.ends_with(".gguf") {
+        let bytes = std.sys.Fs.read(dir)?
+        return parse_gguf_model(bytes.view_of())?
+    }
     let root = parse_config(std.sys.decode_utf8_lossy(std.sys.Fs.read("$dir/config.json")?))?
     let kind = text_of(root, "model_type")
     match kind {

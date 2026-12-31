@@ -1,0 +1,339 @@
+namespace heme.frame
+
+// Timestamps: microseconds since 1970-01-01, without a time zone. A text with
+// an offset is converted to UTC. `NOT_A_TIME` marks a missing value.
+
+pub const NOT_A_TIME: i64 = -9223372036854775807
+
+const SECOND: i64 = 1000000
+const DAY: i64 = 86400000000
+
+/// Division and remainder rounding down, for a positive divisor.
+fn floor_div(a: i64, b: i64) -> i64 { if a % b < 0 { a / b - 1 } else { a / b } }
+
+fn floor_mod(a: i64, b: i64) -> i64 { a - floor_div(a, b) * b }
+
+/// Days since 1970-01-01 of a proleptic Gregorian date.
+fn days_from_civil(year: i64, month: i64, day: i64) -> i64 {
+    let y = if month <= 2 { year - 1 } else { year }
+    let era = floor_div(y, 400)
+    let of_era = y - era * 400
+    let of_year = (153 * ((month + 9) % 12) + 2) / 5 + day - 1
+    era * 146097 + of_era * 365 + of_era / 4 - of_era / 100 + of_year - 719468
+}
+
+/// `(year, month, day)` of a day count.
+fn civil_from_days(days: i64) -> (i64, i64, i64) {
+    let z = days + 719468
+    let era = floor_div(z, 146097)
+    let of_era = z - era * 146097
+    let year = (of_era - of_era / 1460 + of_era / 36524 - of_era / 146096) / 365
+    let of_year = of_era - (365 * year + year / 4 - year / 100)
+    let shifted = (5 * of_year + 2) / 153
+    let day = of_year - (153 * shifted + 2) / 5 + 1
+    let month = if shifted < 10 { shifted + 3 } else { shifted - 9 }
+    (year + era * 400 + (if month <= 2 { 1 } else { 0 }), month, day)
+}
+
+fn month_length(year: i64, month: i64) -> i64 {
+    match month {
+        4 | 6 | 9 | 11 => 30
+        2 => if year % 4 == 0 && (year % 100 != 0 || year % 400 == 0) { 29 } else { 28 }
+        _ => 31
+    }
+}
+
+/// `count` digits from `at`, or -1.
+fn digits(b: [u8], at: u64, count: u64) -> i64 {
+    if at + count > b.len() { return -1 }
+    let n: i64 = 0
+    for i in at..(at + count) {
+        if b[i] < '0' || b[i] > '9' { return -1 }
+        n = n * 10 + (b[i] - '0').to_i64()
+    }
+    n
+}
+
+fn is_at(b: [u8], at: u64, c: u8) -> bool { at < b.len() && b[at] == c }
+
+/// ISO 8601: `YYYY-MM-DD` (or with `/`), optionally followed by `T` or a space,
+/// `HH:MM[:SS[.fraction]]` and `Z` or `+HH[:MM]`. Fractions beyond
+/// microseconds are dropped.
+pub fn parse_datetime(text: str) -> Option<i64> {
+    let trimmed = text.trim()
+    let b: [u8] = trimmed
+    let year = digits(b, 0, 4)
+    let month = digits(b, 5, 2)
+    let day = digits(b, 8, 2)
+    let dashed = is_at(b, 4, '-') && is_at(b, 7, '-')
+    let slashed = is_at(b, 4, '/') && is_at(b, 7, '/')
+    if year < 0 || !(dashed || slashed) || month < 1 || month > 12 || day < 1 || day > month_length(year, month) {
+        return .None
+    }
+    let stamp = days_from_civil(year, month, day) * DAY
+    let at: u64 = 10
+    if at == b.len() { return .Some(stamp) }
+    if !(is_at(b, at, 'T') || is_at(b, at, ' ')) { return .None }
+    let hour = digits(b, at + 1, 2)
+    let minute = digits(b, at + 4, 2)
+    if hour < 0 || hour > 23 || !is_at(b, at + 3, ':') || minute < 0 || minute > 59 { return .None }
+    stamp += (hour * 3600 + minute * 60) * SECOND
+    at += 6
+    if is_at(b, at, ':') {
+        let second = digits(b, at + 1, 2)
+        if second < 0 || second > 59 { return .None }
+        stamp += second * SECOND
+        at += 3
+        if is_at(b, at, '.') {
+            at += 1
+            let unit: i64 = SECOND / 10
+            let start = at
+            while at < b.len() && b[at] >= '0' && b[at] <= '9' {
+                stamp += (b[at] - '0').to_i64() * unit
+                unit /= 10
+                at += 1
+            }
+            if at == start { return .None }
+        }
+    }
+    if is_at(b, at, 'Z') {
+        at += 1
+    } else if is_at(b, at, '+') || is_at(b, at, '-') {
+        let sign: i64 = if is_at(b, at, '-') { -1 } else { 1 }
+        let hours = digits(b, at + 1, 2)
+        if hours < 0 || hours > 23 { return .None }
+        at += 3
+        let minutes: i64 = 0
+        if at < b.len() {
+            if is_at(b, at, ':') { at += 1 }
+            minutes = digits(b, at, 2)
+            if minutes < 0 || minutes > 59 { return .None }
+            at += 2
+        }
+        stamp -= sign * (hours * 3600 + minutes * 60) * SECOND
+    }
+    if at == b.len() { .Some(stamp) } else { .None }
+}
+
+fn padded(mut out: std.bytes.Bytes, n: i64, width: u64) {
+    let text = "$n"
+    if n >= 0 {
+        for _i in text.len()..width { out.push_str("0") }
+    }
+    out.push_str(text)
+}
+
+/// How much of a timestamp to write: the date (0), to seconds (1) or to
+/// microseconds (2).
+fn precision(stamp: i64) -> u64 {
+    if stamp == NOT_A_TIME || floor_mod(stamp, DAY) == 0 {
+        0
+    } else if floor_mod(stamp, SECOND) == 0 {
+        1
+    } else {
+        2
+    }
+}
+
+/// `YYYY-MM-DD[ HH:MM:SS[.ffffff]]` as pandas writes it; missing is empty.
+fn format_stamp(stamp: i64, detail: u64) -> str {
+    if stamp == NOT_A_TIME { return "" }
+    let (year, month, day) = civil_from_days(floor_div(stamp, DAY))
+    let out = std.bytes.Bytes.new()
+    padded(mut out, year, 4)
+    out.push_str("-")
+    padded(mut out, month, 2)
+    out.push_str("-")
+    padded(mut out, day, 2)
+    if detail > 0 {
+        let of_day = floor_mod(stamp, DAY)
+        let seconds = of_day / SECOND
+        out.push_str(" ")
+        padded(mut out, seconds / 3600, 2)
+        out.push_str(":")
+        padded(mut out, seconds / 60 % 60, 2)
+        out.push_str(":")
+        padded(mut out, seconds % 60, 2)
+        if detail > 1 {
+            out.push_str(".")
+            padded(mut out, of_day % SECOND, 6)
+        }
+    }
+    std.sys.decode_utf8_lossy(std.bytes.Bytes.into_vec(move out))
+}
+
+/// The text of one timestamp, with as much detail as it needs.
+pub fn format_datetime(stamp: i64) -> str { format_stamp(stamp, precision(stamp)) }
+
+/// Turns a text column into timestamps. Empty cells and `NaT` are missing.
+pub fn DataFrame.to_datetime(mut df: DataFrame, name: str) fails { FrameError } {
+    let at = df.position(name)?
+    let out: Vec<i64> = []
+    match df.columns[at] {
+        .Time(_) => return
+        .Text(cells) => {
+            for r in 0..cells.len() {
+                if cells[r].is_empty() || cells[r] == "NaT" {
+                    out.push(NOT_A_TIME)
+                    continue
+                }
+                let .Some(stamp) = parse_datetime(cells[r]) else {
+                    fail FrameError { message: "column $name, row $r: not a date" }
+                }
+                out.push(stamp)
+            }
+        }
+        _ => fail FrameError { message: "column $name is not text" }
+    }
+    df.columns[at] = .Time(out)
+}
+
+fn DataFrame.times(df: DataFrame, name: str) -> Vec<i64> fails { FrameError } {
+    match df.columns[df.position(name)?] {
+        .Time(v) => v.clone()
+        _ => fail FrameError { message: "column $name is not a datetime; see to_datetime" }
+    }
+}
+
+@derive(Copy, Eq)
+pub enum DatePart {
+    Year,
+    Month,
+    Day,
+    Hour,
+    Minute,
+    Second,
+    /// Monday is 0.
+    Weekday,
+}
+
+fn part_of(stamp: i64, part: DatePart) -> i64 {
+    let days = floor_div(stamp, DAY)
+    let (year, month, day) = civil_from_days(days)
+    let seconds = floor_mod(stamp, DAY) / SECOND
+    match part {
+        .Year => year
+        .Month => month
+        .Day => day
+        .Hour => seconds / 3600
+        .Minute => seconds / 60 % 60
+        .Second => seconds % 60
+        .Weekday => floor_mod(days + 3, 7)
+    }
+}
+
+/// Like pandas' `.dt.year` and friends. Integers, or floats with NaN when some
+/// values are missing.
+pub fn DataFrame.date_part(df: DataFrame, name: str, part: DatePart) -> Column fails { FrameError } {
+    let stamps = df.times(name)?
+    let gaps = false
+    for s in stamps {
+        if s == NOT_A_TIME { gaps = true }
+    }
+    if gaps {
+        let out: Vec<f64> = []
+        for s in stamps { out.push(if s == NOT_A_TIME { nan() } else { part_of(s, part).to_f64() }) }
+        return .Float(out)
+    }
+    let out: Vec<i64> = []
+    for s in stamps { out.push(part_of(s, part)) }
+    .Int(out)
+}
+
+/// The width of a resampling bin. Fixed widths start at midnight of the first
+/// day and are labelled by their start, as are months, quarters and years
+/// (pandas `MS`, `QS`, `YS`). Weeks end on Sunday and are labelled by it (`W`).
+@derive(Copy, Eq)
+pub enum Freq {
+    Second { n: u64 },
+    Minute { n: u64 },
+    Hour { n: u64 },
+    Day { n: u64 },
+    Week,
+    Month,
+    Quarter,
+    Year,
+}
+
+/// The bin number of a timestamp.
+fn bin_of(stamp: i64, freq: Freq, origin: i64, width: i64) -> i64 {
+    match freq {
+        .Week => floor_div(floor_div(stamp, DAY) + 3, 7)
+        .Month | .Quarter | .Year => {
+            let (year, month, _) = civil_from_days(floor_div(stamp, DAY))
+            let months = year * 12 + month - 1
+            floor_div(months, width)
+        }
+        _ => floor_div(stamp - origin, width)
+    }
+}
+
+fn bin_label(bin: i64, freq: Freq, origin: i64, width: i64) -> i64 {
+    match freq {
+        // The Sunday that ends week `bin`.
+        .Week => (bin * 7 + 3) * DAY
+        .Month | .Quarter | .Year => {
+            let months = bin * width
+            days_from_civil(floor_div(months, 12), floor_mod(months, 12) + 1, 1) * DAY
+        }
+        _ => origin + bin * width
+    }
+}
+
+/// Microseconds, or months, per bin.
+fn bin_width(freq: Freq) -> i64 fails { FrameError } {
+    let (n, unit): (u64, i64) = match freq {
+        .Second { n } => (n, SECOND)
+        .Minute { n } => (n, 60 * SECOND)
+        .Hour { n } => (n, 3600 * SECOND)
+        .Day { n } => (n, DAY)
+        .Week => (1, 7 * DAY)
+        .Month => (1, 1)
+        .Quarter => (1, 3)
+        .Year => (1, 12)
+    }
+    if n == 0 || n > 1000000 { fail FrameError { message: "the resampling width is out of range" } }
+    n.to_i64() * unit
+}
+
+/// Groups rows into consecutive time bins of column `on`, like
+/// `df.resample(freq, on=on).agg(...)`. Bins with no rows are kept; rows with no
+/// time are dropped.
+pub fn DataFrame.resample(df: DataFrame, on: str, freq: Freq, targets: [str], how: [Agg]) -> DataFrame
+    fails { FrameError } {
+    assert targets.len() == how.len()
+    let stamps = df.times(on)?
+    let width = bin_width(freq)?
+    let first: i64 = 0
+    let last: i64 = 0
+    let seen = false
+    for s in stamps {
+        if s == NOT_A_TIME { continue }
+        if !seen || s < first { first = s }
+        if !seen || s > last { last = s }
+        seen = true
+    }
+    let origin = floor_div(first, DAY) * DAY
+    let low = if seen { bin_of(first, freq, origin, width) } else { 0 }
+    let count: u64 = if seen { (bin_of(last, freq, origin, width) - low + 1).to_u64() } else { 0 }
+    if count > MAX_CELLS { fail FrameError { message: "resampling would create too many bins" } }
+    let groups: Vec<Vec<u64>> = []
+    for _i in 0..count { groups.push([]) }
+    // In time order, so that `First` and `Last` mean earliest and latest.
+    let ordered = df.sort_values(on, true)?
+    let times = ordered.times(on)?
+    for r in 0..times.len() {
+        if times[r] == NOT_A_TIME { continue }
+        groups[(bin_of(times[r], freq, origin, width) - low).to_u64()].push(r)
+    }
+    let labels: Vec<i64> = []
+    for i in 0..count { labels.push(bin_label(low + i.to_i64(), freq, origin, width)) }
+    let out = DataFrame.new()
+    out.set(on.clone(), .Time(labels))?
+    for t in 0..targets.len() {
+        let column = ordered.position(targets[t])?
+        let result = aggregate(ordered.columns[column], targets[t], groups.view_of(), how[t])?
+        out.set(targets[t].clone(), result)?
+    }
+    out
+}

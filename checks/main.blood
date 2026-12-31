@@ -8,6 +8,7 @@ usage: heme-checks <check>
   onnx     ONNX import and export        (python tools/onnx_check.py make)
   data     tokenizer, DataFrame, maths   (python tools/data_check.py make)
   tokenizers  real tokenizers and chat templates (python tools/tokenizer_check.py make)
+  gguf [file.gguf]     GGUF block formats, or a llama.cpp model (python tools/gguf_check.py)
   logits <model dir>   a downloaded model against Transformers (python tools/real_model.py)
   lora     LoRA and fine-tuning         (python tools/lora_check.py make)
   bench    time matrix multiply and a training step
@@ -35,6 +36,7 @@ fn dispatch(command: str, dir: str) -> u8
             "data" => return heme_checks.data.run()?
             "lora" => return heme_checks.lora.run()?
             "tokenizers" => return heme_checks.tokenizers.run()?
+            "gguf" => return heme_checks.gguf.run(dir)?
             "bench" => {
                 heme_checks.bench.run()?
                 return 0

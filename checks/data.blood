@@ -77,6 +77,59 @@ fn frames() needs { std.sys.Fs } fails { std.sys.IoError, heme.frame.FrameError 
     save("build/data/out_left.csv", left.merge(right, "city", .Left)?)?
 }
 
+fn with_column(mut df: heme.frame.DataFrame, name: str, move values: Vec<f64>) fails { heme.frame.FrameError } {
+    df.set(name.clone(), .Float(values))?
+}
+
+/// Time series, reshaping and missing values.
+fn series() needs { std.sys.Fs } fails { std.sys.IoError, heme.frame.FrameError } {
+    let sales = heme.frame.read_csv("build/data/series.csv")?
+    sales.to_datetime("when")?
+    save("build/data/out_times.csv", sales)?
+
+    let names: Vec<str> = []
+    let how: Vec<heme.frame.Agg> = [.Sum, .Mean, .Count, .Min, .Max, .First, .Last, .Std, .Median]
+    let labels = ["sum", "mean", "count", "min", "max", "first", "last", "std", "median"]
+    for label in labels { names.push(label.clone()) }
+    let wide = sales.select(["when"])?
+    for i in 0..names.len() {
+        wide.set(names[i].clone(), sales.column("units")?)?
+    }
+    let freqs: Vec<heme.frame.Freq> = [.Minute { n: 90 }, .Hour { n: 7 }, .Day { n: 1 }, .Day { n: 3 }, .Week,
+        .Month, .Quarter, .Year]
+    for i in 0..freqs.len() {
+        save("build/data/out_resample$i.csv", wide.resample("when", freqs[i], names.view_of(), how.view_of())?)?
+    }
+
+    let rolled = heme.frame.DataFrame.new()
+    for i in 0..how.len() {
+        with_column(mut rolled, names[i], sales.rolling("price", 5, how[i], 2)?)?
+    }
+    rolled.set("shift_up", sales.shift("units", -3)?)?
+    rolled.set("shift_down", sales.shift("price", 2)?)?
+    with_column(mut rolled, "diff", sales.diff("price", 1)?)?
+    with_column(mut rolled, "pct", sales.pct_change("units", 2)?)?
+    rolled.set("weekday", sales.date_part("when", .Weekday)?)?
+    rolled.set("month", sales.date_part("when", .Month)?)?
+    rolled.set("hour", sales.date_part("when", .Hour)?)?
+    save("build/data/out_rolling.csv", rolled)?
+
+    save("build/data/out_pivot.csv", sales.pivot_table("city", "kind", "units", .Sum)?)?
+    save("build/data/out_pivot_mean.csv", sales.pivot_table("kind", "city", "price", .Mean)?)?
+    save("build/data/out_concat.csv", heme.frame.concat([sales.head(5), sales.select(["price", "city"])?.head(4)])?)?
+    save("build/data/out_dropna.csv", sales.dropna([])?)?
+    save("build/data/out_dropna_price.csv", sales.dropna(["price"])?)?
+    let filled = sales.select(["price", "city", "units"])?
+    filled.fillna("price", -1.5)?
+    filled.fill_text("city", "?")?
+    save("build/data/out_fillna.csv", filled)?
+    let carried = sales.select(["price", "city"])?
+    carried.ffill("price")?
+    carried.bfill("city")?
+    save("build/data/out_fill.csv", carried)?
+    save("build/data/out_describe.csv", sales.describe_all()?)?
+}
+
 fn spectrum(t: heme.Tensor) -> heme.Tensor {
     let n = t.len()
     let re: Vec<f64> = []
@@ -113,6 +166,83 @@ fn mathematics() needs { std.sys.Fs } fails { std.sys.IoError, heme.FormatError,
     heme.save_safetensors("build/data/results.safetensors", out)?
 }
 
+fn vector(values: [f64]) -> heme.Tensor {
+    let out: Vec<f32> = []
+    for x in values { out.push(x.to_f32()) }
+    heme.Tensor.from_vec([values.len()], out)
+}
+
+fn positions(ids: [u64]) -> heme.Tensor {
+    let out: Vec<f32> = []
+    for x in ids { out.push(x.to_f32()) }
+    heme.Tensor.from_vec([ids.len()], out)
+}
+
+/// Decompositions, least squares and norms.
+fn decompositions() needs { std.sys.Fs } fails { std.sys.IoError, heme.FormatError, heme.linalg.LinalgError } {
+    let inputs = heme.load_weights("build/data/math.safetensors")?
+    let out = heme.Params.new()
+    for name in ["a", "tall", "wide", "low", "general", "large"] {
+        let m = tensor(inputs, name)?
+        let (u, s, vt) = heme.linalg.svd(m)?
+        let _ = out.add("$name.u", u.dup())
+        let _ = out.add("$name.s", s.dup())
+        let _ = out.add("$name.vt", vt.dup())
+        let (q, r) = heme.linalg.qr(m)?
+        let _ = out.add("$name.q", q.dup())
+        let _ = out.add("$name.r", r.dup())
+        let _ = out.add("$name.pinv", heme.linalg.pinv(m)?)
+        let b = tensor(inputs, "rhs_$name")?
+        let fit = heme.linalg.lstsq(m, b)?
+        let _ = out.add("$name.x", fit.x.dup())
+        let _ = out.add("$name.residuals", vector(fit.residuals.view_of()))
+        let _ = out.add("$name.rank", heme.Tensor.scalar(fit.rank.to_f32()))
+        let norms: Vec<f64> = []
+        for kind in [heme.linalg.Norm.Fro, heme.linalg.Norm.One, heme.linalg.Norm.Two, heme.linalg.Norm.Inf,
+            heme.linalg.Norm.Nuclear] {
+            norms.push(heme.linalg.norm(m, kind)?)
+        }
+        let _ = out.add("$name.norms", vector(norms.view_of()))
+    }
+    for name in ["general", "large", "a", "cycle", "defective"] {
+        let (re, im) = heme.linalg.eigvals(tensor(inputs, name)?)?
+        let _ = out.add("$name.re", vector(re.view_of()))
+        let _ = out.add("$name.im", vector(im.view_of()))
+    }
+    heme.save_safetensors("build/data/decompositions.safetensors", out)?
+}
+
+/// Reductions and statistics.
+fn statistics() needs { std.sys.Fs } fails { std.sys.IoError, heme.FormatError } {
+    let inputs = heme.load_weights("build/data/math.safetensors")?
+    let cube = tensor(inputs, "cube")?
+    let out = heme.Params.new()
+    let whole: Vec<f64> = []
+    for x in [cube.min(), cube.max(), cube.prod(), cube.var(0), cube.std(1), cube.median()] { whole.push(x.to_f64()) }
+    let _ = out.add("whole", vector(whole.view_of()))
+    let how: Vec<heme.Reduction> = [.Min, .Max, .Prod, .Median, .Var { correction: 0 }, .Std { correction: 1 }]
+    for axis in 0..3u64 {
+        for i in 0..how.len() { let _ = out.add("reduce$axis.$i", cube.reduce_axis(axis, how[i])) }
+        let _ = out.add("cumsum$axis", cube.cumsum(axis))
+        let _ = out.add("cumprod$axis", cube.cumprod(axis))
+        let _ = out.add("diff$axis", cube.diff(axis))
+    }
+    let _ = out.add("clip", cube.clip(-0.5, 0.75))
+    let _ = out.add("argmin", positions(cube.argmin().view_of()))
+    let digits = tensor(inputs, "digits")?
+    let _ = out.add("argsort", positions(digits.argsort().view_of()))
+    let (values, counts) = digits.unique()
+    let _ = out.add("unique", values.dup())
+    let _ = out.add("counts", positions(counts.view_of()))
+    let (bins, edges) = cube.histogram(9)
+    let _ = out.add("histogram", positions(bins.view_of()))
+    let _ = out.add("edges", vector(edges.view_of()))
+    let rows = tensor(inputs, "tall")?.t()
+    let _ = out.add("cov", heme.cov(rows))
+    let _ = out.add("corrcoef", heme.corrcoef(rows))
+    heme.save_safetensors("build/data/statistics.safetensors", out)?
+}
+
 /// Runs the tokenizer, DataFrame and linear algebra workloads.
 pub fn run() -> u8 needs { std.sys.Stdio, std.sys.Fs } fails { std.sys.IoError } {
     let failure = ""
@@ -120,6 +250,9 @@ pub fn run() -> u8 needs { std.sys.Stdio, std.sys.Fs } fails { std.sys.IoError }
         tokenizers()?
         frames()?
         mathematics()?
+        series()?
+        decompositions()?
+        statistics()?
     } catch {
         heme.FormatError { message } => failure = message.clone()
         heme.frame.FrameError { message } => failure = message.clone()

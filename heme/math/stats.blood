@@ -1,0 +1,271 @@
+namespace heme
+
+// NumPy's reductions and statistics. As in NumPy a NaN propagates; a reduction
+// of nothing is NaN rather than an error, except `prod`, which is 1.
+
+fn sorted_values(mut data: Vec<f32>) {
+    // NaN sorts last.
+    data.sort_by { (a: f32, b: f32) -> Ordering =>
+        if a < b {
+            .Less
+        } else if a > b {
+            .Greater
+        } else if a == b {
+            .Equal
+        } else if a == a {
+            .Less
+        } else if b == b {
+            .Greater
+        } else {
+            .Equal
+        }
+    }
+}
+
+/// The smallest (`pick = -1`) or largest (`pick = 1`) value.
+fn extreme(data: [f32], pick: f32) -> f32 {
+    if data.len() == 0 { return std.f32.from_bits(0x7fc00000) }
+    let best = data[0]
+    for x in data {
+        if x != x { return x }
+        if (x - best) * pick > 0.0 { best = x }
+    }
+    best
+}
+
+/// The variance of `data`, dividing by `len - correction`.
+fn spread(data: [f32], correction: u64) -> f64 {
+    if data.len() <= correction { return std.f64.from_bits(0x7ff8000000000000) }
+    let mean: f64 = 0.0
+    for x in data { mean += x.to_f64() }
+    mean /= data.len().to_f64()
+    let total: f64 = 0.0
+    for x in data {
+        let d = x.to_f64() - mean
+        total += d * d
+    }
+    total / (data.len() - correction).to_f64()
+}
+
+fn middle(data: [f32]) -> f32 {
+    let nan = std.f32.from_bits(0x7fc00000)
+    if data.len() == 0 { return nan }
+    let sorted = data.to_vec()
+    sorted_values(mut sorted)
+    let n = sorted.len()
+    let last = sorted[n - 1]
+    if last != last { return nan }
+    if n % 2 == 1 { sorted[n / 2] } else { 0.5 * sorted[n / 2 - 1] + 0.5 * sorted[n / 2] }
+}
+
+pub fn Tensor.min(t: Tensor) -> f32 { extreme(t.data.view_of(), -1.0) }
+
+pub fn Tensor.max(t: Tensor) -> f32 { extreme(t.data.view_of(), 1.0) }
+
+pub fn Tensor.prod(t: Tensor) -> f32 {
+    let acc: f64 = 1.0
+    for i in 0..t.data.len() { acc *= t.data[i].to_f64() }
+    acc.to_f32()
+}
+
+/// `numpy.var`; `correction` is `ddof`.
+pub fn Tensor.var(t: Tensor, correction: u64) -> f32 { spread(t.data.view_of(), correction).to_f32() }
+
+pub fn Tensor.std(t: Tensor, correction: u64) -> f32 { spread(t.data.view_of(), correction).sqrt().to_f32() }
+
+pub fn Tensor.median(t: Tensor) -> f32 { middle(t.data.view_of()) }
+
+/// What [[Tensor.reduce_axis]] computes over one dimension.
+@derive(Copy, Eq)
+pub enum Reduction {
+    Min,
+    Max,
+    Prod,
+    Median,
+    Var { correction: u64 },
+    Std { correction: u64 },
+}
+
+/// Reduces one dimension away, like NumPy's `axis=`.
+pub fn Tensor.reduce_axis(t: Tensor, axis: u64, how: Reduction) -> Tensor {
+    assert axis < t.shape.len()
+    let (outer, size, inner) = split_at(t.shape, axis)
+    let shape: Vec<u64> = []
+    for i in 0..t.shape.len() {
+        if i != axis { shape.push(t.shape[i]) }
+    }
+    let out = Tensor.zeros(shape)
+    let lane: Vec<f32> = Vec.filled(size, 0.0)
+    for o in 0..outer {
+        for k in 0..inner {
+            for s in 0..size { lane[s] = t.data[(o * size + s) * inner + k] }
+            let value: f32 = match how {
+                .Min => extreme(lane.view_of(), -1.0)
+                .Max => extreme(lane.view_of(), 1.0)
+                .Prod => {
+                    let acc: f64 = 1.0
+                    for x in lane { acc *= x.to_f64() }
+                    acc.to_f32()
+                }
+                .Median => middle(lane.view_of())
+                .Var { correction } => spread(lane.view_of(), correction).to_f32()
+                .Std { correction } => spread(lane.view_of(), correction).sqrt().to_f32()
+            }
+            out.data[o * inner + k] = value
+        }
+    }
+    out
+}
+
+/// Index of the smallest value along the last dimension, one per row.
+pub fn Tensor.argmin(t: Tensor) -> Vec<u64> { t.scale(-1.0).argmax() }
+
+/// Running sums (`product = false`) or products along `axis`.
+fn running_totals(t: Tensor, axis: u64, product: bool) -> Tensor {
+    assert axis < t.shape.len()
+    let (outer, size, inner) = split_at(t.shape, axis)
+    let out = t.dup()
+    for o in 0..outer {
+        for k in 0..inner {
+            let acc: f64 = if product { 1.0 } else { 0.0 }
+            for s in 0..size {
+                let at = (o * size + s) * inner + k
+                let x = t.data[at].to_f64()
+                acc = if product { acc * x } else { acc + x }
+                out.data[at] = acc.to_f32()
+            }
+        }
+    }
+    out
+}
+
+pub fn Tensor.cumsum(t: Tensor, axis: u64) -> Tensor { running_totals(t, axis, false) }
+
+pub fn Tensor.cumprod(t: Tensor, axis: u64) -> Tensor { running_totals(t, axis, true) }
+
+/// `t[i + 1] - t[i]` along `axis`, like `numpy.diff`.
+pub fn Tensor.diff(t: Tensor, axis: u64) -> Tensor {
+    assert axis < t.shape.len()
+    let size = t.shape[axis]
+    if size == 0 { return t.dup() }
+    t.narrow(axis, 1, size).sub(t.narrow(axis, 0, size - 1))
+}
+
+pub fn Tensor.clip(t: Tensor, low: f32, high: f32) -> Tensor {
+    let out = t.dup()
+    for i in 0..out.data.len() {
+        if out.data[i] < low { out.data[i] = low }
+        if out.data[i] > high { out.data[i] = high }
+    }
+    out
+}
+
+/// Positions that would sort the flattened tensor; equal values keep their order.
+pub fn Tensor.argsort(t: Tensor) -> Vec<u64> {
+    let order: Vec<u64> = []
+    for i in 0..t.data.len() { order.push(i) }
+    order.sort_by { (a: u64, b: u64) -> Ordering =>
+        let x = t.data[a]
+        let y = t.data[b]
+        if x < y || (x == x && y != y) {
+            .Less
+        } else if x > y || (x != x && y == y) {
+            .Greater
+        } else {
+            a.cmp(b)
+        }
+    }
+    order
+}
+
+/// The distinct values in ascending order and how often each occurs.
+pub fn Tensor.unique(t: Tensor) -> (Tensor, Vec<u64>) {
+    let data = t.data.clone()
+    sorted_values(mut data)
+    let values: Vec<f32> = []
+    let counts: Vec<u64> = []
+    for x in data {
+        let n = values.len()
+        if n > 0 && (values[n - 1] == x || (x != x && values[n - 1] != values[n - 1])) {
+            counts[n - 1] += 1
+        } else {
+            values.push(x)
+            counts.push(1)
+        }
+    }
+    let n = values.len()
+    (Tensor.from_vec([n], values), counts)
+}
+
+/// Counts of values in `bins` equal-width bins from the minimum to the maximum,
+/// and the `bins + 1` edges, like `numpy.histogram`. Values that are not finite
+/// are not counted.
+pub fn Tensor.histogram(t: Tensor, bins: u64) -> (Vec<u64>, Vec<f64>) {
+    assert bins > 0
+    let low: f64 = 0.0
+    let high: f64 = 0.0
+    let seen = false
+    for i in 0..t.data.len() {
+        let x = t.data[i].to_f64()
+        if std.f64.is_nan(x) || std.f64.is_infinite(x) { continue }
+        if !seen || x < low { low = x }
+        if !seen || x > high { high = x }
+        seen = true
+    }
+    if !seen { high = 1.0 }
+    if low == high {
+        low -= 0.5
+        high += 0.5
+    }
+    let width = (high - low) / bins.to_f64()
+    let edges: Vec<f64> = []
+    for i in 0..bins { edges.push(low + width * i.to_f64()) }
+    edges.push(high)
+    let counts: Vec<u64> = Vec.filled(bins, 0)
+    for i in 0..t.data.len() {
+        let x = t.data[i].to_f64()
+        if !(x >= low && x <= high) { continue }
+        let at = std.num.min(((x - low) / width).to_u64(), bins - 1)
+        // Rounding can put a value one bin off.
+        if x < edges[at] { at -= 1 } else if at + 1 < bins && x >= edges[at + 1] { at += 1 }
+        counts[at] += 1
+    }
+    (counts, edges)
+}
+
+/// The sample covariance of the rows of a `[variables, observations]` matrix,
+/// like `numpy.cov`.
+pub fn cov(t: Tensor) -> Tensor {
+    assert t.rank() == 2
+    let rows = t.shape[0]
+    let n = t.shape[1]
+    let means: Vec<f64> = Vec.filled(rows, 0.0)
+    for r in 0..rows {
+        for i in 0..n { means[r] += t.data[r * n + i].to_f64() }
+        means[r] /= n.to_f64()
+    }
+    let out = Tensor.zeros([rows, rows])
+    for a in 0..rows {
+        for b in 0..rows {
+            let total: f64 = 0.0
+            for i in 0..n { total += (t.data[a * n + i].to_f64() - means[a]) * (t.data[b * n + i].to_f64() - means[b]) }
+            let divisor: f64 = if n > 1 { (n - 1).to_f64() } else { 0.0 }
+            out.data[a * rows + b] = (total / divisor).to_f32()
+        }
+    }
+    out
+}
+
+/// Pearson correlations between rows, like `numpy.corrcoef`.
+pub fn corrcoef(t: Tensor) -> Tensor {
+    let c = cov(t)
+    let rows = t.shape[0]
+    let out = c.dup()
+    for a in 0..rows {
+        for b in 0..rows {
+            let scale = (c.data[a * rows + a].to_f64() * c.data[b * rows + b].to_f64()).sqrt()
+            out.data[a * rows + b] = (c.data[a * rows + b].to_f64() / scale).to_f32()
+        }
+    }
+    out
+}

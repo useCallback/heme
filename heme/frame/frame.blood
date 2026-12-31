@@ -6,6 +6,8 @@ pub enum Column {
     Float(Vec<f64>),
     Int(Vec<i64>),
     Text(Vec<str>),
+    /// Microseconds since 1970; `NOT_A_TIME` is missing.
+    Time(Vec<i64>),
 }
 
 pub struct DataFrame {
@@ -18,7 +20,7 @@ pub struct FrameError {
 }
 
 @derive(Copy, Eq)
-pub enum Agg { Sum, Mean, Min, Max, Count }
+pub enum Agg { Sum, Mean, Min, Max, Count, Std, Median, First, Last }
 
 @derive(Copy, Eq)
 pub enum Join { Inner, Left }
@@ -28,6 +30,7 @@ pub fn Column.len(c: Column) -> u64 {
         .Float(v) => v.len()
         .Int(v) => v.len()
         .Text(v) => v.len()
+        .Time(v) => v.len()
     }
 }
 
@@ -36,17 +39,19 @@ pub fn Column.dup(c: Column) -> Column {
         .Float(v) => .Float(v.clone())
         .Int(v) => .Int(v.clone())
         .Text(v) => .Text(v.clone())
+        .Time(v) => .Time(v.clone())
     }
 }
 
 fn nan() -> f64 { std.f64.from_bits(0x7ff8000000000000) }
 
-/// The value at `row` as a number; text is NaN.
+/// The value at `row` as a number; text is NaN and a time is its microseconds.
 pub fn Column.number(c: Column, row: u64) -> f64 {
     match c {
         .Float(v) => v[row]
         .Int(v) => v[row].to_f64()
         .Text(_) => nan()
+        .Time(v) => if v[row] == NOT_A_TIME { nan() } else { v[row].to_f64() }
     }
 }
 
@@ -59,6 +64,7 @@ pub fn Column.text(c: Column, row: u64) -> str {
         }
         .Int(v) => "${v[row]}"
         .Text(v) => v[row].clone()
+        .Time(v) => format_datetime(v[row])
     }
 }
 
@@ -90,6 +96,11 @@ pub fn Column.take(c: Column, ids: [u64]) -> Column {
             let out: Vec<str> = []
             for id in ids { out.push(if id == std.u64.MAX { "" } else { v[id].clone() }) }
             .Text(out)
+        }
+        .Time(v) => {
+            let out: Vec<i64> = []
+            for id in ids { out.push(if id == std.u64.MAX { NOT_A_TIME } else { v[id] }) }
+            .Time(out)
         }
     }
 }
@@ -129,7 +140,9 @@ pub fn DataFrame.column(df: DataFrame, name: str) -> Column fails { FrameError }
 /// A numeric column as f64.
 pub fn DataFrame.numbers(df: DataFrame, name: str) -> Vec<f64> fails { FrameError } {
     let at = df.position(name)?
-    if df.columns[at] is .Text(_) { fail FrameError { message: "column $name is text" } }
+    if df.columns[at] is .Text(_) || df.columns[at] is .Time(_) {
+        fail FrameError { message: "column $name is not numeric" }
+    }
     let out: Vec<f64> = []
     for r in 0..df.rows() { out.push(df.columns[at].number(r)) }
     out
@@ -188,6 +201,19 @@ fn compare_rows(c: Column, a: u64, b: u64) -> Ordering {
             }
         }
         .Text(v) => v[a].cmp(v[b])
+        .Time(v) => {
+            let x = v[a]
+            let y = v[b]
+            if x == y {
+                .Equal
+            } else if x == NOT_A_TIME {
+                .Greater
+            } else if y == NOT_A_TIME || x < y {
+                .Less
+            } else {
+                .Greater
+            }
+        }
     }
 }
 
@@ -231,48 +257,15 @@ pub fn DataFrame.group_by(df: DataFrame, key: str, targets: [str], how: [Agg]) -
     out.set(key.clone(), sorted.columns[at].take(starts.view_of()))?
     starts.push(end)
 
+    let groups: Vec<Vec<u64>> = []
+    for g in 0..(starts.len() - 1) {
+        let rows: Vec<u64> = []
+        for r in starts[g]..starts[g + 1] { rows.push(r) }
+        groups.push(move rows)
+    }
     for t in 0..targets.len() {
         let column = sorted.position(targets[t])?
-        if sorted.columns[column] is .Text(_) && how[t] != .Count {
-            fail FrameError { message: "cannot aggregate text column ${targets[t]}" }
-        }
-        let values: Vec<f64> = []
-        for group in 0..(starts.len() - 1) {
-            let total: f64 = 0.0
-            let low: f64 = 0.0
-            let high: f64 = 0.0
-            let seen: u64 = 0
-            for r in starts[group]..starts[group + 1] {
-                let x = sorted.columns[column].number(r)
-                // A missing value is NaN, or an empty text cell.
-                let missing = if sorted.columns[column] is .Text(_) {
-                    sorted.columns[column].text(r).is_empty()
-                } else {
-                    std.f64.is_nan(x)
-                }
-                if missing { continue }
-                if seen == 0 || x < low { low = x }
-                if seen == 0 || x > high { high = x }
-                total += x
-                seen += 1
-            }
-            let value: f64 = match how[t] {
-                .Sum => total
-                .Mean => if seen == 0 { nan() } else { total / seen.to_f64() }
-                .Min => if seen == 0 { nan() } else { low }
-                .Max => if seen == 0 { nan() } else { high }
-                .Count => seen.to_f64()
-            }
-            values.push(value)
-        }
-        let whole = how[t] == .Count || (sorted.columns[column] is .Int(_) && how[t] != .Mean)
-        let result: Column = if whole {
-            let ints: Vec<i64> = []
-            for v in values { ints.push(v.to_i64()) }
-            .Int(ints)
-        } else {
-            .Float(values)
-        }
+        let result = aggregate(sorted.columns[column], targets[t], groups.view_of(), how[t])?
         out.set(targets[t].clone(), result)?
     }
     out
@@ -480,10 +473,22 @@ pub fn DataFrame.to_csv(df: DataFrame) -> str {
         out.push_str(name)
     }
     out.push_str("\n")
+    // As in pandas, one column writes its times in one format.
+    let details: Vec<u64> = []
+    for c in 0..df.columns.len() {
+        let detail: u64 = 0
+        if df.columns[c] is .Time(v) {
+            for x in v { detail = std.num.max(detail, precision(x)) }
+        }
+        details.push(detail)
+    }
     for r in 0..df.rows() {
         for c in 0..df.columns.len() {
             if c > 0 { out.push_str(",") }
-            let cell = df.columns[c].text(r)
+            let cell = match df.columns[c] {
+                .Time(v) => format_stamp(v[r], details[c])
+                _ => df.columns[c].text(r)
+            }
             let quoted = csv_field(cell)
             out.push_str(quoted)
         }

@@ -42,6 +42,14 @@ MaxPool AveragePool GlobalAveragePool BatchNormalization.
 Not supported: external weight files, dilated convolutions, `auto_pad` SAME,
 uneven padding.
 
+## Limits
+
+To bound what a crafted file can cost: tensors may not share bytes in
+safetensors, GGUF or zip archives; npy rank is at most 64; an ONNX tensor
+computed while running a graph is at most 2^28 elements; pickle names are at
+most 256 bytes. A large language model exported to ONNX with long sequences can
+exceed the ONNX limit.
+
 ## Safety
 
 Model files are untrusted input. Pickle data is interpreted by a small machine

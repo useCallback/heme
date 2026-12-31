@@ -18,8 +18,12 @@ heme export model-dir out.onnx            # GPT-2 only
 ## Library
 
 ```sh
-blood pkg add github:useCallback/heme@v0.1.0 --path heme
+blood pkg add github:useCallback/heme@v0.1.0 --path heme --caps Scheduler,Fs
 ```
+
+Blood gives a fetched package no host access unless you grant it: `Scheduler` is
+for threads, `Fs` for loading and saving files. Leave one out if you do not use
+that part.
 
 Fit a model (complete program):
 

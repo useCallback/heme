@@ -1,0 +1,296 @@
+namespace heme_checks.layers
+
+// The Heme half of tools/model_parity.py: the same weights and inputs, then
+// outputs and the gradients of `sum(output * probe)` against PyTorch's.
+
+/// Largest error accepted, relative to `1 + max |reference|`.
+const TOLERANCE: f32 = 0.00005
+
+fn tensor(p: heme.Params, name: str) -> heme.Tensor fails { heme.FormatError } {
+    let .Some(i) = p.find(name) else { fail heme.FormatError { message: "reference lacks $name" } }
+    p.tensors[i].dup()
+}
+
+fn ids(t: heme.Tensor) -> Vec<u64> {
+    let out: Vec<u64> = []
+    for i in 0..t.len() { out.push(t.data[i].to_u64()) }
+    out
+}
+
+/// `max |got - want| / (1 + max |want|)`; 1000 when the sizes differ.
+fn error_of(got: heme.Tensor, want: heme.Tensor) -> f32 {
+    if got.len() != want.len() { return 1000.0 }
+    let worst: f32 = 0.0
+    let size: f32 = 0.0
+    for i in 0..got.len() {
+        let d = got.data[i] - want.data[i]
+        // A NaN must fail, and `max` would drop it.
+        if !(d == d) { return 1000.0 }
+        worst = std.f32.max(worst, std.f32.max(d, 0.0 - d))
+        size = std.f32.max(size, std.f32.max(want.data[i], 0.0 - want.data[i]))
+    }
+    worst / (1.0 + size)
+}
+
+/// One model being compared: its graph and the named nodes to check.
+struct Case {
+    g: heme.Graph
+    reference: heme.Params
+    input_names: Vec<str>
+    inputs: Vec<heme.Var>
+    output_names: Vec<str>
+    outputs: Vec<heme.Var>
+}
+
+fn open(name: str) -> Case needs { std.sys.Fs } fails { std.sys.IoError, heme.FormatError } {
+    let reference = heme.load_safetensors("build/layers/$name/reference.safetensors")?
+    Case { g: heme.Graph.new(), reference, input_names: [], inputs: [], output_names: [], outputs: [] }
+}
+
+/// The input `in.$name`, with a gradient.
+fn Case.input(mut c: Case, name: str) -> heme.Var fails { heme.FormatError } {
+    let v = c.g.param(tensor(c.reference, "in.$name")?)
+    c.input_names.push(name.clone())
+    c.inputs.push(v)
+    v
+}
+
+fn Case.output(mut c: Case, name: str, v: heme.Var) {
+    c.output_names.push(name.clone())
+    c.outputs.push(v)
+}
+
+/// Loads the reference weights into `params` and records them in the graph.
+fn Case.bind(mut c: Case, mut params: heme.Params) -> Vec<heme.Var> fails { heme.FormatError } {
+    params.load_from(c.reference, "w.")?
+    params.bind(mut c.g)
+}
+
+/// Runs backward and reports the worst output and gradient errors.
+fn Case.grade(mut c: Case, label: str, names: [str], vars: [heme.Var]) -> u64
+    needs { std.tasks.Tasks, std.sys.Stdio } fails { std.sys.IoError, heme.FormatError } {
+    let loss = c.g.input(heme.Tensor.scalar(0.0))
+    for i in 0..c.outputs.len() {
+        let probe = tensor(c.reference, "probe.${c.output_names[i]}")?
+        let shape = c.g.value(c.outputs[i]).shape.clone()
+        let weights = c.g.input(probe.reshape(shape.view_of()))
+        let product = c.g.mul(c.outputs[i], weights)
+        let part = c.g.sum(product)
+        loss = c.g.add(loss, part)
+    }
+    c.g.backward(loss)
+
+    let out_error: f32 = 0.0
+    for i in 0..c.outputs.len() {
+        let want = tensor(c.reference, "out.${c.output_names[i]}")?
+        out_error = std.f32.max(out_error, error_of(c.g.value(c.outputs[i]).dup(), want))
+    }
+    let grad_error: f32 = 0.0
+    let worst = ""
+    for i in 0..vars.len() {
+        let name = names[i].clone()
+        let err = error_of(c.g.grad(vars[i]), tensor(c.reference, "grad.$name")?)
+        if err >= grad_error {
+            grad_error = err
+            worst = name
+        }
+    }
+    for i in 0..c.inputs.len() {
+        let name = "in.${c.input_names[i]}"
+        let err = error_of(c.g.grad(c.inputs[i]), tensor(c.reference, "grad.$name")?)
+        if err >= grad_error {
+            grad_error = err
+            worst = name
+        }
+    }
+    let ok = out_error <= TOLERANCE && grad_error <= TOLERANCE
+    let verdict = if ok { "ok  " } else { "FAIL" }
+    let tensors = vars.len() + c.inputs.len()
+    std.sys.Stdio.write_out(
+        "$verdict $label: output error $out_error, gradient error $grad_error over $tensors tensors (worst $worst)\n")?
+    if ok { 0 } else { 1 }
+}
+
+fn cnn(name: str, train: bool) -> u64
+    needs { std.tasks.Tasks, std.sys.Stdio, std.sys.Fs } fails { std.sys.IoError, heme.FormatError } {
+    let c = open(name)?
+    let model = heme.Cnn.new(.{ channels: 2, height: 8, width: 12, classes: 5, filters: 4 }, 0)
+    model.buffers.load_from(c.reference, "buffer.")?
+    let vars = c.bind(mut model.params)?
+    let x = c.input("x")?
+    let logits = model.forward(mut c.g, vars.view_of(), x, train)
+    c.output("logits", logits)
+    let failures = c.grade(name, model.params.names.view_of(), vars.view_of())?
+    for i in 0..model.buffers.names.len() {
+        let buffer = model.buffers.names[i].clone()
+        let err = error_of(model.buffers.tensors[i].dup(), tensor(c.reference, "after.$buffer")?)
+        if err > TOLERANCE {
+            std.sys.Stdio.write_out("FAIL $name: $buffer error $err\n")?
+            failures += 1
+        }
+    }
+    failures
+}
+
+fn convs() -> u64 needs { std.tasks.Tasks, std.sys.Stdio, std.sys.Fs } fails { std.sys.IoError, heme.FormatError } {
+    let c = open("convs")?
+    let rng = heme.Rng.new(0)
+    let params = heme.Params.new()
+    let window = heme.Window { kernel_h: 3, kernel_w: 2, stride_h: 2, pad_h: 1, pad_w: 1 }
+    let grouped = heme.Conv2d.new(mut params, "grouped", 4, 6, window, 2, mut rng)
+    let line = heme.Conv1d.new(mut params, "line", 3, 4, 3, 2, 1, 1, mut rng)
+    let vars = c.bind(mut params)?
+    let image = c.input("image")?
+    let signal = c.input("signal")?
+    let two = grouped.forward(mut c.g, vars.view_of(), image)
+    c.output("conv2d", two)
+    let one = line.forward(mut c.g, vars.view_of(), signal)
+    c.output("conv1d", one)
+    let pool = heme.Window { kernel_h: 3, kernel_w: 3, stride_h: 2, stride_w: 2, pad_h: 1, pad_w: 1 }
+    let max = c.g.pool2d(image, pool, .Max)
+    c.output("max", max)
+    let average = c.g.pool2d(image, pool, .Average)
+    c.output("average", average)
+    let padded = c.g.pool2d(image, pool, .AverageWithPadding)
+    c.output("padded", padded)
+    let max1d = c.g.pool1d(signal, 3, 2, 1, .Max)
+    c.output("max1d", max1d)
+    let average1d = c.g.pool1d(signal, 2, 2, 0, .Average)
+    c.output("average1d", average1d)
+    c.grade("convs and pooling", params.names.view_of(), vars.view_of())?
+}
+
+fn losses() -> u64 needs { std.tasks.Tasks, std.sys.Stdio, std.sys.Fs } fails { std.sys.IoError, heme.FormatError } {
+    let c = open("losses")?
+    let x = c.input("x")?
+    let y = c.input("y")?
+    let logits = c.input("logits")?
+    let p = c.input("p")?
+    let mse = c.g.mse(x, y)
+    c.output("mse", mse)
+    let bce = c.g.bce_with_logits(logits, p)
+    c.output("bce", bce)
+    let tripled = c.g.scale(x, 3.0)
+    let huber = c.g.huber(tripled, y, 0.8)
+    c.output("huber", huber)
+    let none: [str; 0] = []
+    let vars: [heme.Var; 0] = []
+    c.grade("mse, bce-with-logits, huber", none, vars)?
+}
+
+fn mlp() -> u64 needs { std.tasks.Tasks, std.sys.Stdio, std.sys.Fs } fails { std.sys.IoError, heme.FormatError } {
+    let c = open("mlp")?
+    let rng = heme.Rng.new(0)
+    let params = heme.Params.new()
+    let model = heme.Mlp.new(mut params, "mlp", [5, 9, 7, 3], .Tanh, mut rng)
+    let vars = c.bind(mut params)?
+    let x = c.input("x")?
+    let y = model.forward(mut c.g, vars.view_of(), x)
+    c.output("y", y)
+    c.grade("mlp", params.names.view_of(), vars.view_of())?
+}
+
+/// The final states of all layers as `[layers, batch, hidden]`, like PyTorch.
+fn stacked(mut g: heme.Graph, states: [heme.Var]) -> heme.Var {
+    let parts: Vec<heme.Var> = []
+    for s in states {
+        let shape = g.value(s).shape.clone()
+        parts.push(g.reshape(s, [1, shape[0], shape[1]]))
+    }
+    g.concat(parts.view_of(), 0)
+}
+
+fn recurrent(name: str) -> u64
+    needs { std.tasks.Tasks, std.sys.Stdio, std.sys.Fs } fails { std.sys.IoError, heme.FormatError } {
+    let c = open(name)?
+    let rng = heme.Rng.new(0)
+    let params = heme.Params.new()
+    let out = match name {
+        "rnn" => {
+            let layer = heme.Rnn.new(mut params, "rnn", 5, 7, 2, mut rng)
+            let vars = c.bind(mut params)?
+            let x = c.input("x")?
+            (layer.forward(mut c.g, vars.view_of(), x), vars)
+        }
+        "gru" => {
+            let layer = heme.Gru.new(mut params, "rnn", 5, 7, 2, mut rng)
+            let vars = c.bind(mut params)?
+            let x = c.input("x")?
+            (layer.forward(mut c.g, vars.view_of(), x), vars)
+        }
+        _ => {
+            let layer = heme.Lstm.new(mut params, "rnn", 5, 7, 2, mut rng)
+            let vars = c.bind(mut params)?
+            let x = c.input("x")?
+            (layer.forward(mut c.g, vars.view_of(), x), vars)
+        }
+    }
+    let (result, vars) = out
+    c.output("output", result.output)
+    let hidden = stacked(mut c.g, result.hidden.view_of())
+    c.output("hidden", hidden)
+    if result.cell.len() > 0 {
+        let cell = stacked(mut c.g, result.cell.view_of())
+        c.output("cell", cell)
+    }
+    c.grade("$name, 2 layers", params.names.view_of(), vars.view_of())?
+}
+
+fn encoder(name: str, norm_first: bool, activation: heme.Unary) -> u64
+    needs { std.tasks.Tasks, std.sys.Stdio, std.sys.Fs } fails { std.sys.IoError, heme.FormatError } {
+    let c = open(name)?
+    let rng = heme.Rng.new(0)
+    let params = heme.Params.new()
+    let model = heme.TransformerEncoder.new(mut params, "encoder",
+        .{ width: 8, heads: 2, hidden: 12, layers: 2, activation, norm_first }, mut rng)
+    let vars = c.bind(mut params)?
+    let x = c.input("x")?
+    let keep = ids(tensor(c.reference, "keep")?)
+    let mask = c.g.input(heme.padding_mask(keep.view_of(), 3))
+    let y = model.forward(mut c.g, vars.view_of(), x, .Some(mask))
+    c.output("y", y)
+    c.grade(name, params.names.view_of(), vars.view_of())?
+}
+
+fn bert() -> u64
+    needs { std.tasks.Tasks, std.sys.Stdio, std.sys.Fs }
+    fails { std.sys.IoError, heme.FormatError, heme.ModelError } {
+    let c = open("bert")?
+    let model = heme.load_bert("build/layers/bert")?
+    let vars = model.params.bind(mut c.g)
+    let tokens = ids(tensor(c.reference, "tokens")?)
+    let types = ids(tensor(c.reference, "types")?)
+    let keep = ids(tensor(c.reference, "keep")?)
+    let out = model.forward(mut c.g, vars.view_of(), tokens.view_of(), types.view_of(), keep.view_of(), 2)
+    let .Some(logits) = out.logits else { fail heme.ModelError { message: "the classifier did not load" } }
+    c.output("logits", logits)
+    c.output("hidden", out.hidden)
+    c.grade("bert (load_bert)", model.params.names.view_of(), vars.view_of())?
+}
+
+fn vit() -> u64
+    needs { std.tasks.Tasks, std.sys.Stdio, std.sys.Fs }
+    fails { std.sys.IoError, heme.FormatError, heme.ModelError } {
+    let c = open("vit")?
+    let model = heme.load_vit("build/layers/vit")?
+    let vars = model.params.bind(mut c.g)
+    let images = c.input("images")?
+    let out = model.forward(mut c.g, vars.view_of(), images)
+    let .Some(logits) = out.logits else { fail heme.ModelError { message: "the classifier did not load" } }
+    c.output("logits", logits)
+    c.output("hidden", out.hidden)
+    c.grade("vit (load_vit)", model.params.names.view_of(), vars.view_of())?
+}
+
+/// Checks Heme's layers against the files `tools/model_parity.py` writes.
+pub fn run() -> u8
+    needs { std.tasks.Tasks, std.sys.Stdio, std.sys.Fs }
+    fails { std.sys.IoError, heme.FormatError, heme.ModelError } {
+    let failures = cnn("cnn_train", true)? + cnn("cnn_eval", false)?
+    failures += convs()? + losses()? + mlp()?
+    for name in ["rnn", "gru", "lstm"] { failures += recurrent(name)? }
+    failures += encoder("encoder_post", false, .Relu)? + encoder("encoder_pre", true, .Gelu)?
+    failures += bert()? + vit()?
+    std.sys.Stdio.write_out(if failures == 0 { "LAYER PARITY OK\n" } else { "LAYER PARITY FAILED\n" })?
+    if failures == 0 { 0 } else { 1 }
+}

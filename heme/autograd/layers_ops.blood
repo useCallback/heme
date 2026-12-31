@@ -1,0 +1,104 @@
+namespace heme
+
+// Graph operations for building networks: convolution, pooling, normalization,
+// dropout and losses.
+
+/// `torch.nn.functional.conv2d` without the bias: `x` is `[n, c, h, w]`,
+/// `weight` is `[out, c / groups, kh, kw]`.
+pub fn Graph.conv2d(mut g: Graph, x: Var, weight: Var, win: Window, groups: u64) -> Var needs { std.tasks.Tasks } {
+    let out = g.values[x.id].conv2d(g.values[weight.id], win, groups)
+    let needs = g.needs_grad[x.id] || g.needs_grad[weight.id]
+    g.push(out, .Conv2d(win, groups, x.id, weight.id), needs)
+}
+
+/// `torch.nn.functional.conv1d` without the bias: `x` is `[n, c, length]`,
+/// `weight` is `[out, c / groups, k]`.
+pub fn Graph.conv1d(mut g: Graph, x: Var, weight: Var, stride: u64, padding: u64, groups: u64) -> Var
+    needs { std.tasks.Tasks } {
+    let shape = g.values[x.id].shape.clone()
+    let filter = g.values[weight.id].shape.clone()
+    assert shape.len() == 3 && filter.len() == 3
+    let flat = g.reshape(x, [shape[0], shape[1], 1, shape[2]])
+    let kernel = g.reshape(weight, [filter[0], filter[1], 1, filter[2]])
+    let win = Window { kernel_h: 1, kernel_w: filter[2], stride_w: stride, pad_w: padding }
+    let out = g.conv2d(flat, kernel, win, groups)
+    let length = g.values[out.id].shape[3]
+    g.reshape(out, [shape[0], filter[0], length])
+}
+
+/// Max or average pooling of `[n, c, h, w]`.
+pub fn Graph.pool2d(mut g: Graph, x: Var, win: Window, how: Pooling) -> Var {
+    let out = g.values[x.id].pool2d(win, how)
+    let needs = g.needs_grad[x.id]
+    g.push(out, .Pool2d(win, how, x.id), needs)
+}
+
+/// Max or average pooling of `[n, c, length]`.
+pub fn Graph.pool1d(mut g: Graph, x: Var, kernel: u64, stride: u64, padding: u64, how: Pooling) -> Var {
+    let shape = g.values[x.id].shape.clone()
+    assert shape.len() == 3
+    let flat = g.reshape(x, [shape[0], shape[1], 1, shape[2]])
+    let win = Window { kernel_h: 1, kernel_w: kernel, stride_w: stride, pad_w: padding }
+    let out = g.pool2d(flat, win, how)
+    let length = g.values[out.id].shape[3]
+    g.reshape(out, [shape[0], shape[1], length])
+}
+
+/// Training-mode batch normalization of `[n, channels, ..]` with the batch's own
+/// statistics. [[BatchNorm]] also keeps the running ones for evaluation.
+pub fn Graph.batch_norm(mut g: Graph, x: Var, weight: Var, bias: Var, eps: f32) -> Var {
+    let out = batch_norm_apply(g.values[x.id], g.values[weight.id], g.values[bias.id], eps)
+    let needs = g.needs_grad[x.id] || g.needs_grad[weight.id] || g.needs_grad[bias.id]
+    g.push(out, .BatchNorm(eps, x.id, weight.id, bias.id), needs)
+}
+
+/// Zeroes each element with probability `p` and scales the rest by
+/// `1 / (1 - p)`. For training only; leave it out when evaluating.
+pub fn Graph.dropout(mut g: Graph, x: Var, p: f32, mut rng: Rng) -> Var {
+    assert p >= 0.0 && p <= 1.0
+    if p == 0.0 { return x }
+    let keep: f32 = if p < 1.0 { 1.0 / (1.0 - p) } else { 0.0 }
+    let mask = Tensor.zeros(g.values[x.id].shape)
+    for i in 0..mask.len() {
+        if rng.uniform() >= p { mask.data[i] = keep }
+    }
+    let constant = g.input(mask)
+    g.mul(x, constant)
+}
+
+pub fn Graph.softplus(mut g: Graph, a: Var) -> Var { g.map(a, .Softplus) }
+
+/// `torch.nn.functional.mse_loss`: the mean squared difference.
+pub fn Graph.mse(mut g: Graph, predicted: Var, target: Var) -> Var {
+    assert g.values[predicted.id].same_shape(g.values[target.id])
+    let difference = g.sub(predicted, target)
+    let squared = g.mul(difference, difference)
+    g.mean(squared)
+}
+
+/// `torch.nn.functional.binary_cross_entropy_with_logits`, mean reduction.
+/// Targets are probabilities in `[0, 1]`.
+pub fn Graph.bce_with_logits(mut g: Graph, logits: Var, target: Var) -> Var {
+    assert g.values[logits.id].same_shape(g.values[target.id])
+    // softplus(x) - x * y equals -(y ln s(x) + (1 - y) ln(1 - s(x))).
+    let soft = g.softplus(logits)
+    let product = g.mul(logits, target)
+    let each = g.sub(soft, product)
+    g.mean(each)
+}
+
+/// `torch.nn.functional.huber_loss`, mean reduction: quadratic within `delta`
+/// of the target, linear beyond.
+pub fn Graph.huber(mut g: Graph, predicted: Var, target: Var, delta: f32) -> Var {
+    assert delta > 0.0 && g.values[predicted.id].same_shape(g.values[target.id])
+    let difference = g.sub(predicted, target)
+    let size = g.map(difference, .Abs)
+    let limit = g.input(Tensor.scalar(delta))
+    let near = g.zip(size, limit, .Min)
+    let squared = g.mul(near, near)
+    let quadratic = g.scale(squared, 0.5)
+    let excess = g.sub(size, near)
+    let linear = g.scale(excess, delta)
+    let each = g.add(quadratic, linear)
+    g.mean(each)
+}

@@ -27,6 +27,11 @@ pub enum Op {
     LayerNorm(f32, u64, u64, u64),
     RmsNorm(f32, u64, u64),
     CausalMask(u64),
+    /// Geometry, groups, input and weight.
+    Conv2d(Window, u64, u64, u64),
+    Pool2d(Window, Pooling, u64),
+    /// Batch normalization over batch statistics: epsilon, input, weight, bias.
+    BatchNorm(f32, u64, u64, u64),
 }
 
 /// The autograd tape. Values live in an arena and ops refer to them by index,

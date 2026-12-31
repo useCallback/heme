@@ -23,6 +23,7 @@ blood build heme_checks.main -o build/heme-checks     # .exe on Windows
 | Make | Check | Verify |
 |---|---|---|
 | `python tools/parity.py make` | `heme-checks parity` | `python tools/parity.py verify` |
+| `python tools/model_parity.py make` | `heme-checks layers` | |
 | `python tools/compat.py make` | `heme-checks compat` | `python tools/compat.py verify` |
 | `python tools/onnx_check.py make` (after parity) | `heme-checks onnx` | `python tools/onnx_check.py verify` |
 | `python tools/data_check.py make` | `heme-checks data` | `python tools/data_check.py verify` |

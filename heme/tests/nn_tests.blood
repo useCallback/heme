@@ -1,0 +1,284 @@
+namespace heme
+
+// Layers and the ops behind them, without Python. tools/model_parity.py
+// compares the same pieces with PyTorch.
+
+/// Builds one op over `a` (and `b`) and a weighted sum of its output.
+fn network_probe(kind: u64, a: Tensor, b: Tensor, mut g: Graph, mut vars: Vec<Var>) -> Var needs { std.tasks.Tasks } {
+    let x = g.param(a.dup())
+    let y = g.param(b.dup())
+    vars.push(x)
+    vars.push(y)
+    let window = Window { kernel_h: 3, kernel_w: 2, stride_h: 2, pad_h: 1, pad_w: 1 }
+    let pool = Window { kernel_h: 2, kernel_w: 3, stride_h: 2, stride_w: 2, pad_h: 1, pad_w: 1 }
+    let out = match kind {
+        0 => g.conv2d(x, y, window, 2)
+        1 => g.conv1d(x, y, 2, 1, 1)
+        2 => g.pool2d(x, pool, .Max)
+        3 => g.pool2d(x, pool, .Average)
+        4 => g.pool2d(x, pool, .AverageWithPadding)
+        5 => {
+            let weight = g.input(Tensor.from_vec([2], [1.5f32, -0.5].to_vec()))
+            let bias = g.input(Tensor.from_vec([2], [0.25f32, 1.0].to_vec()))
+            g.batch_norm(x, weight, bias, 0.00001)
+        }
+        6 => g.softplus(x)
+        7 => g.mse(x, y)
+        8 => g.bce_with_logits(x, y)
+        _ => g.huber(x, y, 0.3)
+    }
+    let n = g.values[out.id].len()
+    let weights: Vec<f32> = []
+    for i in 0..n { weights.push(0.2 + 0.03 * (i % 11).to_f32()) }
+    let shape = g.values[out.id].shape.clone()
+    let w = g.input(Tensor.from_vec(shape.view_of(), weights))
+    let weighted = g.mul(out, w)
+    g.sum(weighted)
+}
+
+fn network_value(kind: u64, a: Tensor, b: Tensor) -> f32 needs { std.tasks.Tasks } {
+    let g = Graph.new()
+    let vars: Vec<Var> = []
+    let loss = network_probe(kind, a, b, mut g, mut vars)
+    g.values[loss.id].item()
+}
+
+/// Largest difference between a gradient and central differences.
+fn network_gradient_error(kind: u64, a: Tensor, b: Tensor, which: u64) -> f32 needs { std.tasks.Tasks } {
+    let g = Graph.new()
+    let vars: Vec<Var> = []
+    let loss = network_probe(kind, a, b, mut g, mut vars)
+    g.backward(loss)
+    let analytic = g.grad(vars[which])
+    let step: f32 = 0.005
+    let worst: f32 = 0.0
+    for i in 0..analytic.len() {
+        let up = if which == 0 { a.dup() } else { b.dup() }
+        let down = up.dup()
+        up.data[i] += step
+        down.data[i] -= step
+        let high = if which == 0 { network_value(kind, up, b) } else { network_value(kind, a, up) }
+        let low = if which == 0 { network_value(kind, down, b) } else { network_value(kind, a, down) }
+        let numeric = (high - low) / (2.0 * step)
+        let diff = numeric - analytic.data[i]
+        let size = std.f32.max(numeric, 0.0 - numeric)
+        worst = std.f32.max(worst, std.f32.max(diff, 0.0 - diff) / (1.0 + size))
+    }
+    worst
+}
+
+/// Values at least 0.04 apart, so no maximum changes place within a difference step.
+fn distinct(shape: [u64], mut rng: Rng) -> Tensor {
+    let n = numel(shape)
+    let t = Tensor.zeros(shape)
+    for i in 0..n { t.data[i] = -1.0 + 2.0 * i.to_f32() / n.to_f32() }
+    let i = n
+    while i > 1 {
+        i -= 1
+        let j = rng.below(i + 1)
+        let held = t.data[i]
+        t.data[i] = t.data[j]
+        t.data[j] = held
+    }
+    t
+}
+
+fn uniform_tensor(shape: [u64], mut rng: Rng) -> Tensor {
+    let t = Tensor.zeros(shape)
+    for i in 0..t.len() { t.data[i] = 0.05 + 0.9 * rng.uniform() }
+    t
+}
+
+test "network ops match finite differences" {
+    provide { std.tasks.PoolTasks } {
+        let rng = Rng.new(5)
+        for kind in 0..10u64 {
+            let a = match kind {
+                0 => uniform_tensor([2, 4, 5, 4], mut rng)
+                1 => uniform_tensor([2, 3, 7], mut rng)
+                2 | 3 | 4 => distinct([1, 2, 5, 5], mut rng)
+                5 => uniform_tensor([3, 2, 2, 2], mut rng)
+                _ => uniform_tensor([3, 4], mut rng)
+            }
+            let b = match kind {
+                0 => uniform_tensor([4, 2, 3, 2], mut rng)
+                1 => uniform_tensor([2, 3, 3], mut rng)
+                _ => uniform_tensor([3, 4], mut rng)
+            }
+            // A failure reports the op number plus 1000 or 2000.
+            let first_bad: f32 =
+                if network_gradient_error(kind, a, b, 0) < 0.01 { 0.0 } else { 1000.0 + kind.to_f32() }
+            assert first_bad < 1.0
+            if kind <= 1 || kind >= 7 {
+                let second_bad: f32 =
+                    if network_gradient_error(kind, a, b, 1) < 0.01 { 0.0 } else { 2000.0 + kind.to_f32() }
+                assert second_bad < 1.0
+            }
+        }
+    }
+}
+
+test "softplus and the losses stay finite far from zero" {
+    let g = Graph.new()
+    let logits = g.param(Tensor.from_vec([2], [200.0f32, -200.0].to_vec()))
+    let targets = g.input(Tensor.from_vec([2], [0.0f32, 1.0].to_vec()))
+    let loss = g.bce_with_logits(logits, targets)
+    assert g.values[loss.id].item() == 200.0
+}
+
+test "dropout drops about p and keeps the mean" {
+    provide { std.tasks.PoolTasks } {
+        let rng = Rng.new(3)
+        let g = Graph.new()
+        let x = g.param(Tensor.ones([10000]))
+        let same = g.dropout(x, 0.0, mut rng)
+        assert same.id == x.id
+        let dropped = g.dropout(x, 0.25, mut rng)
+        let zeros: u64 = 0
+        for i in 0..10000u64 {
+            if g.values[dropped.id].data[i] == 0.0 { zeros += 1 }
+        }
+        assert zeros > 2300 && zeros < 2700
+        let mean = g.values[dropped.id].mean()
+        assert mean > 0.96 && mean < 1.04
+        let total = g.sum(dropped)
+        g.backward(total)
+        // The gradient is the mask itself.
+        let gradient = g.grad(x)
+        for i in 0..10000u64 { assert gradient.data[i] == g.values[dropped.id].data[i] }
+    }
+}
+
+test "batch norm keeps running statistics for evaluation" {
+    provide { std.tasks.PoolTasks } {
+        let params = Params.new()
+        let buffers = Params.new()
+        let norm = BatchNorm.new(mut params, mut buffers, "bn", 1)
+        let data = Tensor.from_vec([4, 1], [1.0f32, 3.0, 5.0, 7.0].to_vec())
+        for _step in 0..200u64 {
+            let g = Graph.new()
+            let vars = params.bind(mut g)
+            let x = g.input(data.dup())
+            let _ = norm.forward(mut g, vars.view_of(), x, mut buffers, true)
+        }
+        // Mean 4 and unbiased variance 20/3.
+        let mean = buffers.tensors[0].data[0]
+        let variance = buffers.tensors[1].data[0]
+        assert mean > 3.999 && mean < 4.001 && variance > 6.666 && variance < 6.667
+        let g = Graph.new()
+        let vars = params.bind(mut g)
+        let x = g.input(Tensor.from_vec([1, 1], [4.0f32].to_vec()))
+        let y = norm.forward(mut g, vars.view_of(), x, mut buffers, false)
+        let centred = g.values[y.id].data[0]
+        assert centred > -0.001 && centred < 0.001
+    }
+}
+
+test "padding does not reach the encoder's real positions" {
+    provide { std.tasks.PoolTasks } {
+        let rng = Rng.new(4)
+        let params = Params.new()
+        let encoder = TransformerEncoder.new(mut params, "encoder",
+            .{ width: 8, heads: 2, hidden: 16, layers: 2 }, mut rng)
+        let short = Tensor.randn([1, 3, 8], 1.0, mut rng)
+        let padded = concat([short.dup(), Tensor.randn([1, 2, 8], 9.0, mut rng)], 1)
+        let g = Graph.new()
+        let vars = params.freeze(mut g)
+        let a = g.input(short)
+        let alone = encoder.forward(mut g, vars.view_of(), a, .None)
+        let b = g.input(padded)
+        let mask = g.input(padding_mask([1, 1, 1, 0, 0], 1))
+        let together = encoder.forward(mut g, vars.view_of(), b, .Some(mask))
+        for i in 0..24u64 {
+            let d = g.values[alone.id].data[i] - g.values[together.id].data[i]
+            assert d < 0.0001 && d > -0.0001
+        }
+    }
+}
+
+/// A model directory for a small BERT.
+fn write_bert(dir: str, model: Bert) needs { std.sys.Fs } fails { std.sys.IoError } {
+    std.sys.Fs.make_dir_all(dir)?
+    let json = "{\"model_type\":\"bert\",\"vocab_size\":20,\"max_position_embeddings\":8,\"hidden_size\":8,\"num_attention_heads\":2,\"intermediate_size\":12,\"num_hidden_layers\":1,\"type_vocab_size\":2}"
+    std.sys.write_text("$dir/config.json", json)?
+    let saved = Params.new()
+    for i in 0..model.params.names.len() {
+        // The `bert.` prefix and the old `gamma` spelling both load.
+        let name = model.params.names[i].replace("LayerNorm.weight", "LayerNorm.gamma")
+        let _ = saved.add("bert.$name", model.params.tensors[i].dup())
+    }
+    save_safetensors("$dir/model.safetensors", saved)?
+}
+
+fn bert_hidden(model: Bert) -> Vec<f32> needs { std.tasks.Tasks } {
+    let g = Graph.new()
+    let vars = model.params.freeze(mut g)
+    let out = model.forward(mut g, vars.view_of(), [1, 2, 3, 4], [], [], 1)
+    g.values[out.hidden.id].data.clone()
+}
+
+test "a BERT checkpoint loads back" {
+    provide { std.tasks.PoolTasks } {
+        provide { std.sys.MemFs } {
+            let model = Bert.new(.{ vocab: 20, context: 8, width: 8, heads: 2, hidden: 12, layers: 1 }, 7)
+            write_bert("bert", model)?
+            let loaded = load_bert("bert")?
+            assert loaded.config.pooler && loaded.config.classes == 0
+            let want = bert_hidden(model)
+            let got = bert_hidden(loaded)
+            assert want.len() == 32
+            for i in 0..want.len() { assert want[i] == got[i] }
+        }
+    }
+}
+
+/// Images with a bright left or right half, and which it is.
+fn halves(count: u64, mut rng: Rng) -> (Tensor, Vec<u64>) {
+    let images = Tensor.randn([count, 1, 8, 8], 0.3, mut rng)
+    let labels: Vec<u64> = []
+    for n in 0..count {
+        let label = n % 2
+        labels.push(label)
+        for y in 0..8u64 {
+            for x in (label * 4)..(label * 4 + 4) { images.data[(n * 8 + y) * 8 + x] += 1.0 }
+        }
+    }
+    (images, labels)
+}
+
+test "a CNN learns and its evaluation graph exports to ONNX" {
+    provide { std.tasks.PoolTasks } {
+        let rng = Rng.new(2)
+        let model = Cnn.new(.{ height: 8, width: 8, classes: 2, filters: 2 }, 1)
+        let (images, labels) = halves(8, mut rng)
+        let optimizer = AdamW.new(model.params, 0.02)
+        let first: f32 = 0.0
+        let last: f32 = 0.0
+        for step in 0..15u64 {
+            let g = Graph.new()
+            let vars = model.params.bind(mut g)
+            let x = g.input(images.dup())
+            let logits = model.forward(mut g, vars.view_of(), x, true)
+            let loss = g.cross_entropy(logits, labels.view_of())
+            last = g.values[loss.id].item()
+            if step == 0 { first = last }
+            g.backward(loss)
+            let grads = g.grads_of(vars.view_of())
+            optimizer.step(mut model.params, grads.view_of())
+        }
+        assert last < 0.5 * first
+
+        let g = Graph.new()
+        let vars = model.params.freeze(mut g)
+        let x = g.input(images.dup())
+        let logits = model.forward(mut g, vars.view_of(), x, false)
+        let names: Vec<str> = []
+        for i in 0..model.params.names.len() { names.push(model.params.names[i].clone()) }
+        let bytes = heme.onnx.export(g, logits, .{ params: vars, names, id_inputs: [], id_names: [], id_shapes: [] })?
+        let out = heme.onnx.parse(bytes.view_of())?.run([])?
+        for i in 0..16u64 {
+            let d = out[0].tensor.data[i] - g.values[logits.id].data[i]
+            assert d < 0.0001 && d > -0.0001
+        }
+    }
+}

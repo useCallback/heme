@@ -50,8 +50,65 @@ let gradient = g.grad(x)
 
 Operations: `add sub mul div zip`, `map relu gelu gelu_tanh tanh sigmoid silu
 exp ln`, `scale`, `matmul`, `reshape permute narrow concat gather`, `sum mean`,
-`softmax log_softmax nll cross_entropy`, `layer_norm rms_norm causal_mask`.
-Convolution and pooling have no gradient yet.
+`softmax log_softmax nll cross_entropy`, `layer_norm rms_norm causal_mask`,
+`conv1d conv2d pool1d pool2d`, `batch_norm dropout softplus`, and the losses
+`mse bce_with_logits huber` (mean reduction, as PyTorch computes them).
+
+## Building models
+
+Layers keep indices into a `Params`, so a model is a struct of layers plus one
+`forward` function. Names and layouts are PyTorch's, so a saved `state_dict`
+loads with `params.load_from(weights, "")?`.
+
+| Layer | Like | Input |
+|---|---|---|
+| `DenseLayer` | `nn.Linear` (`Linear` is GPT-2's transposed form) | `[.., in]` |
+| `Mlp` | linear layers with an activation between | `[.., in]` |
+| `Conv1d`, `Conv2d` | `nn.Conv1d`, `nn.Conv2d` with groups | `[n, c, l]`, `[n, c, h, w]` |
+| `BatchNorm` | `nn.BatchNorm1d` / `2d` | `[n, channels, ..]` |
+| `Rnn`, `Gru`, `Lstm` | stacked, `batch_first`, one direction | `[batch, time, in]` |
+| `TransformerEncoder` | `nn.TransformerEncoder`, pre- or post-norm, `padding_mask` | `[batch, time, width]` |
+
+```blood
+let params = heme.Params.new()
+let rng = heme.Rng.new(1)
+let lstm = heme.Lstm.new(mut params, "lstm", 4, 32, 2, mut rng)
+let head = heme.DenseLayer.new(mut params, "head", 32, 3, heme.fan_in_std(32), mut rng)
+// each step:
+let vars = params.bind(mut g)
+let states = lstm.forward(mut g, vars.view_of(), x)
+let logits = head.forward(mut g, vars.view_of(), states.hidden[1])
+let loss = g.cross_entropy(logits, targets.view_of())
+```
+
+Two things are explicit:
+
+- **Training or evaluating.** `BatchNorm.forward` takes `train` and a second
+  `Params` of buffers for its running statistics; no optimizer should see those,
+  and they are saved separately. `g.dropout(x, p, mut rng)` is for training:
+  do not call it when evaluating. The bundled models apply no dropout.
+- **Initialisation** is a zero-mean normal and zero biases, not PyTorch's default.
+
+`examples/train_models.blood` trains a CNN and an LSTM from scratch.
+
+### BERT, ViT and a CNN
+
+```blood
+let bert = heme.load_bert("path/to/bert")?     // config.json + safetensors
+let out = bert.forward(mut g, vars.view_of(), tokens, [], [], batch)
+// out.hidden, out.pooled, out.logits (with a sequence classifier)
+
+let vit = heme.load_vit("path/to/vit")?
+let logits = vit.forward(mut g, vars.view_of(), images).logits
+
+let cnn = heme.Cnn.new(.{ height: 28, width: 28, classes: 10 }, 1)
+let logits = cnn.forward(mut g, vars.view_of(), images, true)
+```
+
+`vars` comes from the model's `params`. `Bert.new` and `Vit.new` make random
+models to train. Weights are saved with `heme.save_safetensors(path, model.params)`
+(no `config.json` is written). There is no WordPiece tokenizer yet, so BERT takes
+token ids.
 
 ## Parameters and optimizers
 

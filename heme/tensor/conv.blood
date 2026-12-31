@@ -148,3 +148,85 @@ pub fn Tensor.pool2d(x: Tensor, win: Window, how: Pooling) -> Tensor {
     }
     out
 }
+
+/// Gradient of [[Tensor.conv2d]] with respect to its input. `grad` is the
+/// gradient of the `[n, out, out_h, out_w]` result, `shape` the input's shape.
+pub fn Tensor.conv2d_input_grad(grad: Tensor, weight: Tensor, shape: [u64], win: Window, groups: u64) -> Tensor
+    needs { std.tasks.Tasks } {
+    let n = grad.shape[0]
+    let per_out = weight.shape[0] / groups
+    let rows = shape[1] / groups * win.kernel_h * win.kernel_w
+    let places = grad.shape[2] * grad.shape[3]
+    let flat = weight.reshape([weight.shape[0], rows])
+    let joined = grad.reshape([n, weight.shape[0], places])
+    let parts: Vec<Tensor> = []
+    for g in 0..groups {
+        let w = flat.narrow(0, g * per_out, (g + 1) * per_out)
+        parts.push(w.t().matmul(joined.narrow(1, g * per_out, (g + 1) * per_out)))
+    }
+    concat(parts.view_of(), 1).fold(shape, win)
+}
+
+/// Gradient of [[Tensor.conv2d]] with respect to its weight, of shape `shape`.
+pub fn Tensor.conv2d_weight_grad(grad: Tensor, x: Tensor, shape: [u64], win: Window, groups: u64) -> Tensor
+    needs { std.tasks.Tasks } {
+    let n = grad.shape[0]
+    let per_out = shape[0] / groups
+    let rows = shape[1] * win.kernel_h * win.kernel_w
+    let places = grad.shape[2] * grad.shape[3]
+    let patches = x.unfold(win)
+    let joined = grad.reshape([n, shape[0], places])
+    let parts: Vec<Tensor> = []
+    for g in 0..groups {
+        // Both with the batch folded into the columns: `[channels, n * places]`.
+        let out = joined.narrow(1, g * per_out, (g + 1) * per_out).permute([1, 0, 2])
+        let cols = patches.narrow(1, g * rows, (g + 1) * rows).permute([1, 0, 2])
+        parts.push(out.reshape([per_out, n * places]).matmul(cols.reshape([rows, n * places]).t()))
+    }
+    concat(parts.view_of(), 0).reshape(shape)
+}
+
+/// Gradient of [[Tensor.pool2d]] with respect to `x`. A maximum passes it to the
+/// first largest value, as PyTorch does; an average shares it out.
+pub fn Tensor.pool2d_grad(grad: Tensor, x: Tensor, win: Window, how: Pooling) -> Tensor {
+    let n = x.shape[0]
+    let c = x.shape[1]
+    let h = x.shape[2]
+    let w = x.shape[3]
+    let (oh, ow) = win.output(h, w)
+    let out = Tensor.zeros(x.shape)
+    for plane in 0..(n * c) {
+        for y in 0..oh {
+            for xx in 0..ow {
+                let share = grad.data[(plane * oh + y) * ow + xx]
+                let best: f32 = 0.0
+                let at: u64 = 0
+                let seen: u64 = 0
+                let inside: Vec<u64> = []
+                for ky in 0..win.kernel_h {
+                    let sy = y * win.stride_h + ky
+                    if sy < win.pad_h || sy - win.pad_h >= h { continue }
+                    for kx in 0..win.kernel_w {
+                        let sx = xx * win.stride_w + kx
+                        if sx < win.pad_w || sx - win.pad_w >= w { continue }
+                        let from = (plane * h + sy - win.pad_h) * w + sx - win.pad_w
+                        if how != .Max {
+                            inside.push(from)
+                        } else if seen == 0 || x.data[from] > best {
+                            best = x.data[from]
+                            at = from
+                        }
+                        seen += 1
+                    }
+                }
+                if how == .Max {
+                    if seen > 0 { out.data[at] += share }
+                } else {
+                    let area = if how == .AverageWithPadding { win.kernel_h * win.kernel_w } else { seen }
+                    for from in inside { out.data[from] += share / area.to_f32() }
+                }
+            }
+        }
+    }
+    out
+}

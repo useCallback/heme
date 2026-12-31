@@ -26,8 +26,9 @@ decoding, constrained output and an HTTP server.
 3. f16 / bf16 and quantized tensors in memory.
 4. GPU training, and CUDA tested on hardware.
 5. Data loaders, optimizer checkpoints, LoRA.
-6. Convolution gradients, dropout, batch norm.
-7. More architectures (BERT, T5, ViT), rotary scaling, sliding windows.
+6. Bidirectional and stateful recurrent layers, attention dropout, transposed
+   convolution, group norm.
+7. More architectures (T5), rotary scaling, sliding windows.
 8. Distributed training.
 9. TensorFlow, Keras, TFLite and CoreML formats; K-quantized GGUF.
 10. More of NumPy and pandas: SVD, QR, general eigenvalues, time series, Parquet.

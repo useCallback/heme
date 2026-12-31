@@ -1,0 +1,89 @@
+namespace heme
+
+// Statistics and gradients of batch normalization. Dimension 1 is the channel;
+// the batch and every dimension after the channel are reduced over.
+
+/// Per-channel mean and (biased) variance of `[n, channels, ..]`.
+pub fn Tensor.channel_stats(x: Tensor) -> (Tensor, Tensor) {
+    assert x.rank() >= 2 && x.len() > 0
+    let (outer, channels, inner) = split_at(x.shape, 1)
+    let count = (outer * inner).to_f64()
+    let mean = Tensor.zeros([channels])
+    let variance = Tensor.zeros([channels])
+    for c in 0..channels {
+        let total: f64 = 0.0
+        for o in 0..outer {
+            for k in 0..inner { total += x.data[(o * channels + c) * inner + k].to_f64() }
+        }
+        let m = total / count
+        let squares: f64 = 0.0
+        for o in 0..outer {
+            for k in 0..inner {
+                let d = x.data[(o * channels + c) * inner + k].to_f64() - m
+                squares += d * d
+            }
+        }
+        mean.data[c] = m.to_f32()
+        variance.data[c] = (squares / count).to_f32()
+    }
+    (mean, variance)
+}
+
+/// `(x - mean) / sqrt(variance + eps) * weight + bias`, channel by channel.
+pub fn batch_norm_apply(x: Tensor, weight: Tensor, bias: Tensor, eps: f32) -> Tensor {
+    let (mean, variance) = x.channel_stats()
+    let (outer, channels, inner) = split_at(x.shape, 1)
+    assert weight.len() == channels && bias.len() == channels
+    let out = Tensor.zeros(x.shape)
+    for c in 0..channels {
+        let inv = 1.0 / (variance.data[c] + eps).sqrt()
+        for o in 0..outer {
+            for k in 0..inner {
+                let at = (o * channels + c) * inner + k
+                out.data[at] = (x.data[at] - mean.data[c]) * inv * weight.data[c] + bias.data[c]
+            }
+        }
+    }
+    out
+}
+
+/// Gradients of [[batch_norm_apply]] for the input, weight and bias. The mean
+/// and variance depend on the input, so their gradients are included.
+pub fn batch_norm_grads(x: Tensor, weight: Tensor, grad: Tensor, eps: f32) -> (Tensor, Tensor, Tensor) {
+    let (mean, variance) = x.channel_stats()
+    let (outer, channels, inner) = split_at(x.shape, 1)
+    let count = (outer * inner).to_f64()
+    let dx = Tensor.zeros(x.shape)
+    let dw = Tensor.zeros([channels])
+    let db = Tensor.zeros([channels])
+    for c in 0..channels {
+        let inv = 1.0 / (variance.data[c] + eps).sqrt()
+        let up_total: f64 = 0.0
+        let dot_total: f64 = 0.0
+        let weight_total: f64 = 0.0
+        let bias_total: f64 = 0.0
+        for o in 0..outer {
+            for k in 0..inner {
+                let at = (o * channels + c) * inner + k
+                let unit = (x.data[at] - mean.data[c]) * inv
+                let up = grad.data[at] * weight.data[c]
+                up_total += up.to_f64()
+                dot_total += (up * unit).to_f64()
+                weight_total += (grad.data[at] * unit).to_f64()
+                bias_total += grad.data[at].to_f64()
+            }
+        }
+        dw.data[c] = weight_total.to_f32()
+        db.data[c] = bias_total.to_f32()
+        let mean_up = (up_total / count).to_f32()
+        let mean_dot = (dot_total / count).to_f32()
+        for o in 0..outer {
+            for k in 0..inner {
+                let at = (o * channels + c) * inner + k
+                let unit = (x.data[at] - mean.data[c]) * inv
+                dx.data[at] = inv * (grad.data[at] * weight.data[c] - mean_up - unit * mean_dot)
+            }
+        }
+    }
+    (dx, dw, db)
+}

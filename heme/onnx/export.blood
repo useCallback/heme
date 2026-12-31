@@ -80,6 +80,15 @@ fn text_attribute(name: str, value: str) -> std.bytes.Bytes {
     a
 }
 
+/// `kernel_shape`, `strides` and `pads` of a 2-D window.
+fn window_attributes(win: heme.Window) -> Vec<std.bytes.Bytes> {
+    let out: Vec<std.bytes.Bytes> = []
+    out.push(ints_attribute("kernel_shape", [win.kernel_h, win.kernel_w]))
+    out.push(ints_attribute("strides", [win.stride_h, win.stride_w]))
+    out.push(ints_attribute("pads", [win.pad_h, win.pad_w, win.pad_h, win.pad_w]))
+    out
+}
+
 fn Exporter.node(mut e: Exporter, kind: str, inputs: [str], output: str, attributes: [std.bytes.Bytes]) {
     let n = std.bytes.Bytes.new()
     for i in 0..inputs.len() { heme.put_string(mut n, 1, inputs[i]) }
@@ -121,6 +130,16 @@ fn parents(op: heme.Op) -> Vec<u64> {
         .Narrow(_, _, a) => out.push(a)
         .Concat(ids, _) => {
             for id in ids { out.push(id) }
+        }
+        .Conv2d(_, _, x, w) => {
+            out.push(x)
+            out.push(w)
+        }
+        .Pool2d(_, _, x) => out.push(x)
+        .BatchNorm(_, x, w, b) => {
+            out.push(x)
+            out.push(w)
+            out.push(b)
         }
         .RmsNorm(_, x, w) => {
             out.push(x)
@@ -208,6 +227,7 @@ pub fn export(g: heme.Graph, output: heme.Var, spec: ExportSpec) -> Vec<u8> fail
                         .Tanh => "Tanh"
                         .Sigmoid => "Sigmoid"
                         .Silu => "Identity"
+                        .Softplus => "Softplus"
                     }
                     e.node(op, from.view_of(), out, [])
                 }
@@ -257,6 +277,18 @@ pub fn export(g: heme.Graph, output: heme.Var, spec: ExportSpec) -> Vec<u8> fail
                 let constant = e.constant(mask, false)
                 e.node("Add", [from[0].clone(), constant], out, [])
             }
+            .Conv2d(win, groups, _, _) => {
+                let attributes = window_attributes(win)
+                attributes.push(int_attribute("group", groups.to_i64()))
+                e.node("Conv", from.view_of(), out, attributes.view_of())
+            }
+            .Pool2d(win, how, _) => {
+                let attributes = window_attributes(win)
+                if how == .AverageWithPadding { attributes.push(int_attribute("count_include_pad", 1)) }
+                e.node(if how == .Max { "MaxPool" } else { "AveragePool" }, from.view_of(), out, attributes.view_of())
+            }
+            .BatchNorm(_, _, _, _) =>
+                fail heme.FormatError { message: "batch norm in training mode cannot be exported; build the graph in eval mode" }
             .RmsNorm(eps, _, _) => {
                 let square = "${out}_square"
                 let mean = "${out}_mean"

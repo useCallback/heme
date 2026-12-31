@@ -1,0 +1,170 @@
+namespace heme
+
+// Feed-forward layers with PyTorch's parameter names and layouts, so a
+// `state_dict` loads with [[Params.load_from]].
+
+/// `y = x @ weight^T + bias`, like `torch.nn.Linear`: the weight is `[out, in]`.
+/// ([[Linear]] keeps GPT-2's transposed layout.)
+@derive(Copy)
+pub struct DenseLayer {
+    pub weight: u64
+    pub bias: u64
+}
+
+pub fn DenseLayer.new(mut p: Params, name: str, inputs: u64, outputs: u64, std_dev: f32, mut rng: Rng) -> DenseLayer {
+    let weight = p.add("$name.weight", Tensor.randn([outputs, inputs], std_dev, mut rng))
+    let bias = p.add("$name.bias", Tensor.zeros([outputs]))
+    DenseLayer { weight, bias }
+}
+
+/// The standard deviation used by default for `inputs` incoming values.
+pub fn fan_in_std(inputs: u64) -> f32 {
+    assert inputs > 0
+    1.0 / inputs.to_f32().sqrt()
+}
+
+/// `x` is `[.., in]` with rank 2 or more.
+pub fn DenseLayer.forward(l: DenseLayer, mut g: Graph, vars: [Var], x: Var) -> Var needs { std.tasks.Tasks } {
+    let weight = g.permute(vars[l.weight], [1, 0])
+    let y = g.matmul(x, weight)
+    g.add(y, vars[l.bias])
+}
+
+/// A multilayer perceptron: [[DenseLayer]] layers with `activation` between them.
+/// The last layer has no activation, so its output can be logits.
+pub struct Mlp {
+    pub layers: Vec<DenseLayer>
+    pub activation: Unary
+}
+
+/// `sizes` lists the widths from input to output, so `[4, 16, 3]` is two layers.
+pub fn Mlp.new(mut p: Params, name: str, sizes: [u64], activation: Unary, mut rng: Rng) -> Mlp {
+    assert sizes.len() >= 2
+    let layers: Vec<DenseLayer> = []
+    for i in 0..(sizes.len() - 1) {
+        layers.push(DenseLayer.new(mut p, "$name.layers.$i", sizes[i], sizes[i + 1], fan_in_std(sizes[i]), mut rng))
+    }
+    Mlp { layers, activation }
+}
+
+/// `x` is `[.., sizes[0]]`.
+pub fn Mlp.forward(m: Mlp, mut g: Graph, vars: [Var], x: Var) -> Var needs { std.tasks.Tasks } {
+    let y = x
+    for i in 0..m.layers.len() {
+        y = m.layers[i].forward(mut g, vars, y)
+        if i + 1 < m.layers.len() { y = g.map(y, m.activation) }
+    }
+    y
+}
+
+/// `torch.nn.Conv2d`: the weight is `[out, in / groups, kh, kw]`.
+@derive(Copy)
+pub struct Conv2d {
+    pub weight: u64
+    pub bias: u64
+    pub window: Window
+    pub groups: u64
+}
+
+pub fn Conv2d.new(mut p: Params, name: str, inputs: u64, outputs: u64, window: Window, groups: u64, mut rng: Rng)
+    -> Conv2d {
+    assert groups > 0 && inputs % groups == 0 && outputs % groups == 0
+    let shape: [u64; 4] = [outputs, inputs / groups, window.kernel_h, window.kernel_w]
+    let spread = fan_in_std(shape[1] * shape[2] * shape[3])
+    let weight = p.add("$name.weight", Tensor.randn(shape, spread, mut rng))
+    let bias = p.add("$name.bias", Tensor.zeros([outputs]))
+    Conv2d { weight, bias, window, groups }
+}
+
+/// `x` is `[n, in, h, w]`.
+pub fn Conv2d.forward(c: Conv2d, mut g: Graph, vars: [Var], x: Var) -> Var needs { std.tasks.Tasks } {
+    let y = g.conv2d(x, vars[c.weight], c.window, c.groups)
+    let outputs = g.values[vars[c.bias].id].len()
+    let bias = g.reshape(vars[c.bias], [outputs, 1, 1])
+    g.add(y, bias)
+}
+
+/// `torch.nn.Conv1d`: the weight is `[out, in / groups, k]`.
+@derive(Copy)
+pub struct Conv1d {
+    pub weight: u64
+    pub bias: u64
+    pub stride: u64
+    pub padding: u64
+    pub groups: u64
+}
+
+pub fn Conv1d.new(mut p: Params, name: str, inputs: u64, outputs: u64, kernel: u64, stride: u64, padding: u64,
+    groups: u64, mut rng: Rng) -> Conv1d {
+    assert groups > 0 && inputs % groups == 0 && outputs % groups == 0
+    let shape: [u64; 3] = [outputs, inputs / groups, kernel]
+    let weight = p.add("$name.weight", Tensor.randn(shape, fan_in_std(shape[1] * kernel), mut rng))
+    let bias = p.add("$name.bias", Tensor.zeros([outputs]))
+    Conv1d { weight, bias, stride, padding, groups }
+}
+
+/// `x` is `[n, in, length]`.
+pub fn Conv1d.forward(c: Conv1d, mut g: Graph, vars: [Var], x: Var) -> Var needs { std.tasks.Tasks } {
+    let y = g.conv1d(x, vars[c.weight], c.stride, c.padding, c.groups)
+    let outputs = g.values[vars[c.bias].id].len()
+    let bias = g.reshape(vars[c.bias], [outputs, 1])
+    g.add(y, bias)
+}
+
+/// `torch.nn.BatchNorm1d` / `2d`. The scale and shift are parameters; the
+/// running statistics are buffers, kept in a second [[Params]] that no
+/// optimizer touches.
+@derive(Copy)
+pub struct BatchNorm {
+    pub weight: u64
+    pub bias: u64
+    /// Indices into the buffers.
+    pub running_mean: u64
+    pub running_var: u64
+    pub eps: f32
+    pub momentum: f32
+}
+
+pub fn BatchNorm.new(mut p: Params, mut buffers: Params, name: str, channels: u64) -> BatchNorm {
+    let weight = p.add("$name.weight", Tensor.ones([channels]))
+    let bias = p.add("$name.bias", Tensor.zeros([channels]))
+    let running_mean = buffers.add("$name.running_mean", Tensor.zeros([channels]))
+    let running_var = buffers.add("$name.running_var", Tensor.ones([channels]))
+    BatchNorm { weight, bias, running_mean, running_var, eps: 0.00001, momentum: 0.1 }
+}
+
+/// `x` is `[n, channels, ..]`. With `train`, normalizes by the batch and moves
+/// the running statistics towards it; otherwise normalizes by them.
+pub fn BatchNorm.forward(b: BatchNorm, mut g: Graph, vars: [Var], x: Var, mut buffers: Params, train: bool) -> Var {
+    let shape = g.values[x.id].shape.clone()
+    let channels = shape[1]
+    if train {
+        let (mean, variance) = g.values[x.id].channel_stats()
+        let count = g.values[x.id].len() / channels
+        assert count > 1
+        // PyTorch tracks the unbiased variance.
+        let unbias = count.to_f32() / (count - 1).to_f32()
+        let keep = 1.0 - b.momentum
+        for c in 0..channels {
+            let old_mean = buffers.tensors[b.running_mean].data[c]
+            let old_var = buffers.tensors[b.running_var].data[c]
+            buffers.tensors[b.running_mean].data[c] = keep * old_mean + b.momentum * mean.data[c]
+            buffers.tensors[b.running_var].data[c] = keep * old_var + b.momentum * variance.data[c] * unbias
+        }
+        return g.batch_norm(x, vars[b.weight], vars[b.bias], b.eps)
+    }
+    // One value per channel, broadcast over the dimensions after it.
+    let along: Vec<u64> = Vec.filled(shape.len() - 1, 1)
+    along[0] = channels
+    let mean = buffers.tensors[b.running_mean].reshape(along.view_of())
+    let inverse = buffers.tensors[b.running_var].reshape(along.view_of())
+    for c in 0..channels { inverse.data[c] = 1.0 / (inverse.data[c] + b.eps).sqrt() }
+    let shift = g.input(mean)
+    let factor = g.input(inverse)
+    let centred = g.sub(x, shift)
+    let unit = g.mul(centred, factor)
+    let weight = g.reshape(vars[b.weight], along.view_of())
+    let bias = g.reshape(vars[b.bias], along.view_of())
+    let scaled = g.mul(unit, weight)
+    g.add(scaled, bias)
+}

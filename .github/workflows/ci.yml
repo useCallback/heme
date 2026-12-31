@@ -60,7 +60,7 @@ jobs:
           file="blood-${BLOOD_VERSION}-windows-x86_64.zip"
           curl -fsSLO "https://github.com/anomalyco/blood/releases/download/v${BLOOD_VERSION}/${file}"
           echo "096ab95093b94792736121437f43f5eed7a240d14030196c126db79dd1f6aa0b  ${file}" | sha256sum -c
-          unzip -q "$file" -d "$(cygpath -u "$RUNNER_TEMP")/blood"
+          7z x -bso0 -o"$(cygpath -u "$RUNNER_TEMP")/blood" "$file"
           cygpath -w "$(cygpath -u "$RUNNER_TEMP")/blood/bin" >> "$GITHUB_PATH"
           echo 'BLOOD_CC=C:\Program Files\LLVM\bin\clang.exe' >> "$GITHUB_ENV"
           rm "$file"

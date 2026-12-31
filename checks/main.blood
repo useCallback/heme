@@ -1,0 +1,48 @@
+namespace heme_checks
+
+const USAGE: str = """
+usage: heme-checks <check>
+  parity   models against Transformers   (python tools/parity.py make)
+  compat   model files both ways         (python tools/compat.py make)
+  onnx     ONNX import and export        (python tools/onnx_check.py make)
+  data     tokenizer, DataFrame, maths   (python tools/data_check.py make)
+  logits <model dir>   a downloaded model against Transformers (python tools/real_model.py)
+  bench    time matrix multiply and a training step
+
+Run from the repository root, after the named Python step.
+"""
+
+pub fn main() -> u8 needs { std.sys.Stdio, std.sys.Fs, std.sys.Clock, std.sys.Env } {
+    let args = std.os.args()
+    let command = if args.len() > 0 { args[0].clone() } else { "" }
+    let dir = if args.len() > 1 { args[1].clone() } else { "" }
+    provide { std.tasks.PoolTasks } { dispatch(command, dir) }
+}
+
+fn dispatch(command: str, dir: str) -> u8
+    needs { std.tasks.Tasks, std.sys.Stdio, std.sys.Fs, std.sys.Clock } {
+    let failure = ""
+    try {
+        match command {
+            "parity" => return heme_checks.parity.run()?
+            "logits" => return heme_checks.parity.logits(dir)?
+            "compat" => return heme_checks.compat.run()?
+            "onnx" => return heme_checks.onnx.run()?
+            "data" => return heme_checks.data.run()?
+            "bench" => {
+                heme_checks.bench.run()?
+                return 0
+            }
+            _ => {
+                std.sys.Stdio.write_out(USAGE)?
+                return 2
+            }
+        }
+    } catch {
+        heme.FormatError { message } => failure = message.clone()
+        heme.ModelError { message } => failure = message.clone()
+        std.sys.IoError { .. } => failure = "cannot read the check files; run the Python `make` step first"
+    }
+    std.sys.Stdio.eprintln(failure)
+    1
+}

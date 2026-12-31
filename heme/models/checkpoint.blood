@@ -1,0 +1,194 @@
+namespace heme
+
+// Hugging Face model directories: config.json plus safetensors weights, sharded
+// or not.
+
+pub struct ModelError {
+    pub message: str
+}
+
+fn parse_config(text: str) -> std.json.Value fails { ModelError } {
+    let root = std.json.Value.parse(text) catch {
+        std.json.Bad { .. } => { fail ModelError { message: "config.json is not valid JSON" } }
+    }
+    root
+}
+
+fn field(root: std.json.Value, key: str) -> Option<std.json.Value> {
+    let value = root.get(key) catch { NotFound { .. } => { return .None } }
+    if value is .Null { return .None }
+    .Some(value.clone())
+}
+
+fn whole(root: std.json.Value, key: str) -> u64 fails { ModelError } {
+    let .Some(value) = field(root, key) else { fail ModelError { message: "config.json lacks $key" } }
+    let .Some(n) = value.as_u64() else { fail ModelError { message: "config.json: $key is not a whole number" } }
+    // No real model needs more, and it keeps the size arithmetic in range.
+    if n == 0 || n > 0x1000000 { fail ModelError { message: "config.json: $key is out of range" } }
+    n
+}
+
+fn real(root: std.json.Value, key: str, fallback: f32) -> f32 {
+    let .Some(value) = field(root, key) else { return fallback }
+    match value.as_f64() {
+        .Some(x) => x.to_f32()
+        .None => fallback
+    }
+}
+
+fn flag(root: std.json.Value, key: str, fallback: bool) -> bool {
+    let .Some(value) = field(root, key) else { return fallback }
+    value.as_bool() ?? fallback
+}
+
+fn text_of(root: std.json.Value, key: str) -> str {
+    let .Some(value) = field(root, key) else { return "" }
+    let found = value.as_str() ?? ""
+    found.clone()
+}
+
+fn gpt_config(root: std.json.Value) -> GptConfig fails { ModelError } {
+    let config = GptConfig {
+        vocab: whole(root, "vocab_size")?
+        context: whole(root, "n_positions")?
+        width: whole(root, "n_embd")?
+        heads: whole(root, "n_head")?
+        layers: whole(root, "n_layer")?
+    }
+    if config.width % config.heads != 0 { fail ModelError { message: "n_embd must be a multiple of n_head" } }
+    config
+}
+
+fn llama_config(root: std.json.Value, kind: str) -> LlamaConfig fails { ModelError } {
+    let width = whole(root, "hidden_size")?
+    let heads = whole(root, "num_attention_heads")?
+    let kv_heads = if field(root, "num_key_value_heads") is .Some(_) { whole(root, "num_key_value_heads")? } else { heads }
+    let head_width = if field(root, "head_dim") is .Some(_) { whole(root, "head_dim")? } else { width / heads }
+    if heads % kv_heads != 0 || head_width == 0 || head_width % 2 != 0 {
+        fail ModelError { message: "config.json describes impossible attention heads" }
+    }
+    if field(root, "sliding_window") is .Some(_) && (kind == "mistral" || flag(root, "use_sliding_window", false)) {
+        fail ModelError { message: "sliding window attention is not supported" }
+    }
+
+    // LLaMA's `attention_bias` also adds one to the output projection.
+    if kind != "qwen2" && (flag(root, "attention_bias", false) || flag(root, "mlp_bias", false)) {
+        fail ModelError { message: "attention_bias and mlp_bias are not supported" }
+    }
+
+    // transformers 5 nests the rotary settings under `rope_parameters`.
+    let theta = real(root, "rope_theta", 10000.0)
+    for key in ["rope_parameters", "rope_scaling"] {
+        if field(root, key) is .Some(rope) {
+            let scheme = text_of(rope, "rope_type")
+            if !(scheme.is_empty() || scheme == "default") {
+                fail ModelError { message: "rotary scaling `$scheme` is not supported" }
+            }
+            theta = real(rope, "rope_theta", theta)
+        }
+    }
+    LlamaConfig {
+        vocab: whole(root, "vocab_size")?
+        context: whole(root, "max_position_embeddings")?
+        width
+        hidden: whole(root, "intermediate_size")?
+        heads
+        kv_heads
+        head_width
+        layers: whole(root, "num_hidden_layers")?
+        rope_theta: theta
+        norm_eps: real(root, "rms_norm_eps", 0.000001)
+        qkv_bias: kind == "qwen2"
+        tied: flag(root, "tie_word_embeddings", false)
+    }
+}
+
+/// All weights of a model directory, from one safetensors file or its shards.
+pub fn load_checkpoint(dir: str) -> Params needs { std.sys.Fs } fails { std.sys.IoError, FormatError, ModelError } {
+    let index = "$dir/model.safetensors.index.json"
+    if !std.sys.Fs.exists(index)? { return load_weights("$dir/model.safetensors")? }
+
+    let root = parse_config(std.sys.decode_utf8_lossy(std.sys.Fs.read(index)?))?
+    let .Some(map) = field(root, "weight_map") else { fail ModelError { message: "the index lacks weight_map" } }
+    let shards: Vec<str> = []
+    match map {
+        .Object { keys, values } => {
+            for i in 0..keys.len() {
+                let name = values[i].as_str() ?? ""
+                // A shard is a plain file name inside the model directory.
+                if name.is_empty() || name.contains("/") || name.contains("\\") || name.contains(":") {
+                    fail ModelError { message: "the index names an unexpected file" }
+                }
+                let seen = false
+                for k in 0..shards.len() {
+                    if shards[k] == name { seen = true }
+                }
+                if !seen { shards.push(name.clone()) }
+            }
+        }
+        _ => fail ModelError { message: "weight_map is not an object" }
+    }
+    let out = Params.new()
+    for i in 0..shards.len() {
+        let part = load_weights("$dir/${shards[i]}")?
+        for k in 0..part.names.len() {
+            let _ = out.add(part.names[k].clone(), part.tensors[k].dup())
+        }
+    }
+    out
+}
+
+/// Loads a GPT-2, LLaMA, Mistral or Qwen2 model directory.
+pub fn load_model(dir: str) -> CausalLm needs { std.sys.Fs } fails { std.sys.IoError, FormatError, ModelError } {
+    let root = parse_config(std.sys.decode_utf8_lossy(std.sys.Fs.read("$dir/config.json")?))?
+    let kind = text_of(root, "model_type")
+    match kind {
+        "gpt2" => {
+            let model = Gpt.new(gpt_config(root)?, 0)
+            let weights = load_checkpoint(dir)?
+            let prefix = if weights.find("transformer.wte.weight") is .Some(_) { "transformer." } else { "" }
+            model.params.load_from(weights, prefix)?
+            .Gpt2(model)
+        }
+        "llama" | "mistral" | "qwen2" => {
+            let model = Llama.new(llama_config(root, kind)?, 0)
+            let weights = load_checkpoint(dir)?
+            model.params.load_from(weights, "")?
+            .Llama(model)
+        }
+        _ => fail ModelError { message: "unsupported model_type `$kind`" }
+    }
+}
+
+fn gpt_json(c: GptConfig) -> str {
+    "{\"model_type\":\"gpt2\",\"architectures\":[\"GPT2LMHeadModel\"],\"vocab_size\":${c.vocab},\"n_positions\":${c.context},\"n_embd\":${c.width},\"n_head\":${c.heads},\"n_layer\":${c.layers},\"activation_function\":\"gelu_new\",\"layer_norm_epsilon\":1e-05,\"tie_word_embeddings\":true,\"bos_token_id\":0,\"eos_token_id\":0}"
+}
+
+fn llama_json(c: LlamaConfig) -> str {
+    // Biases on q, k and v only are what Qwen2 has.
+    let kind = if c.qkv_bias { "qwen2" } else { "llama" }
+    let class = if c.qkv_bias { "Qwen2ForCausalLM" } else { "LlamaForCausalLM" }
+    "{\"model_type\":\"$kind\",\"architectures\":[\"$class\"],\"vocab_size\":${c.vocab},\"max_position_embeddings\":${c.context},\"hidden_size\":${c.width},\"intermediate_size\":${c.hidden},\"num_attention_heads\":${c.heads},\"num_key_value_heads\":${c.kv_heads},\"head_dim\":${c.head_width},\"num_hidden_layers\":${c.layers},\"rope_theta\":${c.rope_theta},\"rms_norm_eps\":${c.norm_eps},\"tie_word_embeddings\":${c.tied},\"hidden_act\":\"silu\",\"bos_token_id\":0,\"eos_token_id\":0}"
+}
+
+/// Writes config.json and model.safetensors, which `from_pretrained` loads.
+pub fn save_model(dir: str, model: CausalLm) needs { std.sys.Fs } fails { std.sys.IoError } {
+    std.sys.Fs.make_dir_all(dir)?
+    let out = Params.new()
+    let config = match model {
+        .Gpt2(gpt) => {
+            for i in 0..gpt.params.names.len() {
+                let _ = out.add("transformer.${gpt.params.names[i]}", gpt.params.tensors[i].dup())
+            }
+            gpt_json(gpt.config)
+        }
+        .Llama(llama) => {
+            for i in 0..llama.params.names.len() {
+                let _ = out.add(llama.params.names[i].clone(), llama.params.tensors[i].dup())
+            }
+            llama_json(llama.config)
+        }
+    }
+    std.sys.write_text("$dir/config.json", config)?
+    save_safetensors("$dir/model.safetensors", out)?
+}

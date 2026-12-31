@@ -1,0 +1,197 @@
+namespace heme
+
+/// The LLaMA family (LLaMA, Mistral without a sliding window, Qwen2), with
+/// Hugging Face's parameter names and weight layout.
+@derive(Copy)
+pub struct LlamaConfig {
+    pub vocab: u64
+    pub context: u64
+    pub width: u64
+    /// Width of the MLP's hidden layer.
+    pub hidden: u64
+    pub heads: u64
+    /// Heads that have their own keys and values (grouped-query attention).
+    pub kv_heads: u64
+    /// Width of one head.
+    pub head_width: u64
+    pub layers: u64
+    pub rope_theta: f32 = 10000.0
+    pub norm_eps: f32 = 0.00001
+    /// Bias terms on the query, key and value projections, as in Qwen2.
+    pub qkv_bias: bool = false
+    /// The output layer reuses the token embedding.
+    pub tied: bool = false
+}
+
+/// A projection stored as `[out, in]`, like `torch.nn.Linear`.
+@derive(Copy)
+pub struct Projection {
+    pub weight: u64
+    pub bias: Option<u64>
+}
+
+@derive(Copy)
+pub struct LlamaLayer {
+    pub input_norm: u64
+    pub q: Projection
+    pub k: Projection
+    pub v: Projection
+    pub o: Projection
+    pub post_norm: u64
+    pub gate: Projection
+    pub up: Projection
+    pub down: Projection
+}
+
+pub struct Llama {
+    pub config: LlamaConfig
+    pub params: Params
+    pub embed: u64
+    pub layers: Vec<LlamaLayer>
+    pub norm: u64
+    /// `None` when tied to the embedding.
+    pub head: Option<u64>
+}
+
+fn projection(mut p: Params, name: str, outputs: u64, inputs: u64, bias: bool, mut rng: Rng) -> Projection {
+    let weight = p.add("$name.weight", Tensor.randn([outputs, inputs], 0.02, mut rng))
+    let offset: Option<u64> = if bias { .Some(p.add("$name.bias", Tensor.zeros([outputs]))) } else { .None }
+    Projection { weight, bias: offset }
+}
+
+pub fn Llama.new(config: LlamaConfig, seed: u64) -> Llama {
+    assert config.heads > 0 && config.kv_heads > 0 && config.heads % config.kv_heads == 0
+    assert config.head_width % 2 == 0
+    let rng = Rng.new(seed)
+    let p = Params.new()
+    let embed = p.add("model.embed_tokens.weight", Tensor.randn([config.vocab, config.width], 0.02, mut rng))
+    let layers: Vec<LlamaLayer> = []
+    let queries = config.heads * config.head_width
+    let shared = config.kv_heads * config.head_width
+    for i in 0..config.layers {
+        let at = "model.layers.$i"
+        let input_norm = p.add("$at.input_layernorm.weight", Tensor.ones([config.width]))
+        let q = projection(mut p, "$at.self_attn.q_proj", queries, config.width, config.qkv_bias, mut rng)
+        let k = projection(mut p, "$at.self_attn.k_proj", shared, config.width, config.qkv_bias, mut rng)
+        let v = projection(mut p, "$at.self_attn.v_proj", shared, config.width, config.qkv_bias, mut rng)
+        let o = projection(mut p, "$at.self_attn.o_proj", config.width, queries, false, mut rng)
+        let post_norm = p.add("$at.post_attention_layernorm.weight", Tensor.ones([config.width]))
+        let gate = projection(mut p, "$at.mlp.gate_proj", config.hidden, config.width, false, mut rng)
+        let up = projection(mut p, "$at.mlp.up_proj", config.hidden, config.width, false, mut rng)
+        let down = projection(mut p, "$at.mlp.down_proj", config.width, config.hidden, false, mut rng)
+        layers.push(LlamaLayer { input_norm, q, k, v, o, post_norm, gate, up, down })
+    }
+    let norm = p.add("model.norm.weight", Tensor.ones([config.width]))
+    let head: Option<u64> = if config.tied {
+        .None
+    } else {
+        .Some(p.add("lm_head.weight", Tensor.randn([config.vocab, config.width], 0.02, mut rng)))
+    }
+    Llama { config, params: p, embed, layers, norm, head }
+}
+
+fn Projection.forward(p: Projection, mut g: Graph, vars: [Var], x: Var) -> Var needs { std.tasks.Tasks } {
+    let table = g.permute(vars[p.weight], [1, 0])
+    let y = g.matmul(x, table)
+    if p.bias is .Some(b) { return g.add(y, vars[b]) }
+    y
+}
+
+/// Rotary position embedding tables `[time, head]`, for positions from `first`.
+fn rotary(first: u64, time: u64, head: u64, theta: f32) -> (Tensor, Tensor) {
+    let cos = Tensor.zeros([time, head])
+    let sin = Tensor.zeros([time, head])
+    let half = head / 2
+    for i in 0..half {
+        let frequency = 1.0 / std.f64.pow(theta.to_f64(), (2 * i).to_f64() / head.to_f64())
+        for t in 0..time {
+            let angle = (first + t).to_f64() * frequency
+            let c = std.f64.cos(angle).to_f32()
+            let s = std.f64.sin(angle).to_f32()
+            cos.data[t * head + i] = c
+            cos.data[t * head + half + i] = c
+            sin.data[t * head + i] = s
+            sin.data[t * head + half + i] = s
+        }
+    }
+    (cos, sin)
+}
+
+/// `x * cos + rotate_half(x) * sin` over the last axis.
+fn rotate(mut g: Graph, x: Var, cos: Var, sin: Var, head: u64) -> Var {
+    let half = head / 2
+    let low = g.narrow(x, 3, 0, half)
+    let high = g.narrow(x, 3, half, head)
+    let negated = g.scale(high, -1.0)
+    let turned = g.concat([negated, low], 3)
+    let along = g.mul(x, cos)
+    let across = g.mul(turned, sin)
+    g.add(along, across)
+}
+
+/// `[batch, time, heads * head]` to `[batch, heads, time, head]`.
+fn split(mut g: Graph, x: Var, batch: u64, time: u64, heads: u64, head: u64) -> Var {
+    let shaped = g.reshape(x, [batch, time, heads, head])
+    g.permute(shaped, [0, 2, 1, 3])
+}
+
+/// Repeats each key/value head so there is one per query head.
+fn repeat_heads(mut g: Graph, x: Var, times: u64) -> Var {
+    if times == 1 { return x }
+    let shape = g.values[x.id].shape.clone()
+    let single = g.reshape(x, [shape[0], shape[1], 1, shape[2], shape[3]])
+    let copies: Vec<Var> = []
+    for _i in 0..times { copies.push(single) }
+    let joined = g.concat(copies.view_of(), 2)
+    g.reshape(joined, [shape[0], shape[1] * times, shape[2], shape[3]])
+}
+
+/// Logits `[batch * time, vocab]` for `tokens`, `batch` rows of `time` new ids
+/// that follow the positions already in `cache`.
+pub fn Llama.forward(m: Llama, mut g: Graph, vars: [Var], tokens: [u64], batch: u64, mut cache: KvCache) -> Var
+    needs { std.tasks.Tasks } {
+    let c = m.config
+    assert batch > 0 && tokens.len() % batch == 0
+    let time = tokens.len() / batch
+    let past = cache.length
+    assert time > 0 && past + time <= c.context
+
+    let (cos_table, sin_table) = rotary(past, time, c.head_width, c.rope_theta)
+    let cos = g.input(cos_table)
+    let sin = g.input(sin_table)
+
+    let words = g.gather(vars[m.embed], tokens)
+    let x = g.reshape(words, [batch, time, c.width])
+    for i in 0..m.layers.len() {
+        let layer = m.layers[i]
+        let normed = g.rms_norm(x, vars[layer.input_norm], c.norm_eps)
+        let q_flat = layer.q.forward(mut g, vars, normed)
+        let k_flat = layer.k.forward(mut g, vars, normed)
+        let v_flat = layer.v.forward(mut g, vars, normed)
+        let q = split(mut g, q_flat, batch, time, c.heads, c.head_width)
+        let k = split(mut g, k_flat, batch, time, c.kv_heads, c.head_width)
+        let v = split(mut g, v_flat, batch, time, c.kv_heads, c.head_width)
+        let turned_q = rotate(mut g, q, cos, sin, c.head_width)
+        let turned_k = rotate(mut g, k, cos, sin, c.head_width)
+        let (all_k, all_v) = cache.extend(mut g, i, turned_k, v)
+        let wide_k = repeat_heads(mut g, all_k, c.heads / c.kv_heads)
+        let wide_v = repeat_heads(mut g, all_v, c.heads / c.kv_heads)
+        let joined = attend(mut g, turned_q, wide_k, wide_v)
+        let attended = layer.o.forward(mut g, vars, joined)
+        let mid = g.add(x, attended)
+
+        let again = g.rms_norm(mid, vars[layer.post_norm], c.norm_eps)
+        let gate = layer.gate.forward(mut g, vars, again)
+        let active = g.silu(gate)
+        let up = layer.up.forward(mut g, vars, again)
+        let product = g.mul(active, up)
+        let down = layer.down.forward(mut g, vars, product)
+        x = g.add(mid, down)
+    }
+    if cache.keep { cache.length = past + time }
+    let normed = g.rms_norm(x, vars[m.norm], c.norm_eps)
+    let flat = g.reshape(normed, [batch * time, c.width])
+    let weight = m.head ?? m.embed
+    let table = g.permute(vars[weight], [1, 0])
+    g.matmul(flat, table)
+}

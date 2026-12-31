@@ -1,0 +1,34 @@
+namespace heme_examples.dataframe
+
+const SALES: str = """
+city,units,price
+Oslo,3,2.5
+Lima,10,1.25
+Oslo,4,3.0
+Pune,7,4.0
+"""
+
+fn run() needs { std.sys.Stdio } fails { std.sys.IoError, heme.frame.FrameError } {
+    let sales = heme.frame.parse_csv(SALES)?
+    let totals = sales.group_by("city", ["units", "price"], [.Sum, .Mean])?
+    let ranked = totals.sort_values("units", false)?
+    let table = ranked.to_csv()
+    std.sys.Stdio.write_out(table)?
+
+    // Numeric columns become a tensor, ready for a model.
+    let features = sales.to_tensor(["units", "price"])?
+    let rows = features.dim(0)
+    let columns = features.dim(1)
+    std.sys.Stdio.write_out("feature tensor: $rows x $columns\n")?
+}
+
+pub fn main() -> u8 needs { std.sys.Stdio } fails { std.sys.IoError } {
+    run() catch {
+        heme.frame.FrameError { message } => {
+            std.sys.Stdio.eprintln(message)
+            return 1
+        }
+        _ => ?
+    }
+    0
+}

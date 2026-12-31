@@ -1,0 +1,63 @@
+namespace heme_gpu_check
+
+fn worst_error(a: heme.Tensor, b: heme.Tensor) -> f32 {
+    let worst: f32 = 0.0
+    for i in 0..a.data.len() {
+        let d = a.data[i] - b.data[i]
+        worst = std.f32.max(worst, if d < 0.0 { 0.0 - d } else { d })
+    }
+    worst
+}
+
+/// Runs matrix multiply on every GPU runtime found and checks it against the CPU.
+fn run() needs { std.tasks.Tasks, heme_gpu.Sys, std.mem.Arena, std.Unsafe, std.sys.Stdio, std.sys.Clock } fails { std.sys.IoError } {
+    let rng = heme.Rng.new(3)
+    // An odd size, to exercise the kernels' edge handling.
+    let odd_a = heme.Tensor.randn([37, 53], 1.0, mut rng)
+    let odd_b = heme.Tensor.randn([53, 41], 1.0, mut rng)
+    let odd_cpu = odd_a.matmul(odd_b)
+    let a = heme.Tensor.randn([2048, 2048], 1.0, mut rng)
+    let b = heme.Tensor.randn([2048, 2048], 1.0, mut rng)
+    let timer = std.time.Timer.start()
+    let cpu = a.matmul(b)
+    std.sys.Stdio.write_out("CPU 2048x2048: ${timer.elapsed_ms()} ms\n")?
+
+    try {
+        let device = heme_gpu.OpenCl.open()?
+        std.sys.Stdio.write_out("OpenCL device: ${device.name}\n")?
+        let error = worst_error(device.matmul(odd_a, odd_b)?, odd_cpu)
+        std.sys.Stdio.write_out("OpenCL 37x53x41 max error against CPU: $error\n")?
+        let _warm = device.matmul(a, b)?
+        let gpu_timer = std.time.Timer.start()
+        let out = device.matmul(a, b)?
+        let ms = gpu_timer.elapsed_ms()
+        let big = worst_error(out, cpu)
+        std.sys.Stdio.write_out("OpenCL 2048x2048: $ms ms, max error $big\n")?
+    } catch {
+        heme_gpu.GpuError { message } => std.sys.Stdio.write_out("OpenCL unavailable: $message\n")?
+        _ => ?
+    }
+
+    try {
+        let device = heme_gpu.Cuda.open()?
+        std.sys.Stdio.write_out("CUDA device: ${device.name}\n")?
+        let error = worst_error(device.matmul(odd_a, odd_b)?, odd_cpu)
+        std.sys.Stdio.write_out("CUDA 37x53x41 max error against CPU: $error\n")?
+        let gpu_timer = std.time.Timer.start()
+        let out = device.matmul(a, b)?
+        let ms = gpu_timer.elapsed_ms()
+        let big = worst_error(out, cpu)
+        std.sys.Stdio.write_out("CUDA 2048x2048: $ms ms, max error $big\n")?
+    } catch {
+        heme_gpu.GpuError { message } => std.sys.Stdio.write_out("CUDA unavailable: $message\n")?
+        _ => ?
+    }
+}
+
+pub fn main() needs { std.sys.Stdio, std.sys.Clock } fails { std.sys.IoError } {
+    provide { std.tasks.PoolTasks } {
+        provide { std.Unsafe, heme_gpu.Sys } {
+            provide { std.mem.Arena } { run()? }
+        }
+    }
+}

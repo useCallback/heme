@@ -1,0 +1,150 @@
+namespace heme
+
+/// The geometry of a 2-D window.
+@derive(Copy)
+pub struct Window {
+    pub kernel_h: u64
+    pub kernel_w: u64
+    pub stride_h: u64 = 1
+    pub stride_w: u64 = 1
+    pub pad_h: u64 = 0
+    pub pad_w: u64 = 0
+}
+
+/// Output height and width over an `h x w` input.
+pub fn Window.output(w: Window, h: u64, width: u64) -> (u64, u64) {
+    assert w.stride_h > 0 && w.stride_w > 0
+    assert h + 2 * w.pad_h >= w.kernel_h && width + 2 * w.pad_w >= w.kernel_w
+    ((h + 2 * w.pad_h - w.kernel_h) / w.stride_h + 1, (width + 2 * w.pad_w - w.kernel_w) / w.stride_w + 1)
+}
+
+/// `[n, c, h, w]` to `[n, c * kh * kw, out_h * out_w]`, like `torch.nn.functional.unfold`.
+pub fn Tensor.unfold(t: Tensor, win: Window) -> Tensor {
+    assert t.rank() == 4
+    let n = t.shape[0]
+    let c = t.shape[1]
+    let h = t.shape[2]
+    let w = t.shape[3]
+    let (oh, ow) = win.output(h, w)
+    let patch = c * win.kernel_h * win.kernel_w
+    let out = Tensor.zeros([n, patch, oh * ow])
+    for b in 0..n {
+        for ch in 0..c {
+            for ky in 0..win.kernel_h {
+                for kx in 0..win.kernel_w {
+                    let row = (ch * win.kernel_h + ky) * win.kernel_w + kx
+                    for y in 0..oh {
+                        let sy = y * win.stride_h + ky
+                        if sy < win.pad_h || sy - win.pad_h >= h { continue }
+                        for x in 0..ow {
+                            let sx = x * win.stride_w + kx
+                            if sx < win.pad_w || sx - win.pad_w >= w { continue }
+                            out.data[(b * patch + row) * oh * ow + y * ow + x] =
+                                t.data[((b * c + ch) * h + sy - win.pad_h) * w + sx - win.pad_w]
+                        }
+                    }
+                }
+            }
+        }
+    }
+    out
+}
+
+/// The adjoint of [[Tensor.unfold]]: sums patches back into `[n, c, h, w]`.
+pub fn Tensor.fold(t: Tensor, shape: [u64], win: Window) -> Tensor {
+    let n = shape[0]
+    let c = shape[1]
+    let h = shape[2]
+    let w = shape[3]
+    let (oh, ow) = win.output(h, w)
+    let patch = c * win.kernel_h * win.kernel_w
+    assert t.len() == n * patch * oh * ow
+    let out = Tensor.zeros(shape)
+    for b in 0..n {
+        for ch in 0..c {
+            for ky in 0..win.kernel_h {
+                for kx in 0..win.kernel_w {
+                    let row = (ch * win.kernel_h + ky) * win.kernel_w + kx
+                    for y in 0..oh {
+                        let sy = y * win.stride_h + ky
+                        if sy < win.pad_h || sy - win.pad_h >= h { continue }
+                        for x in 0..ow {
+                            let sx = x * win.stride_w + kx
+                            if sx < win.pad_w || sx - win.pad_w >= w { continue }
+                            out.data[((b * c + ch) * h + sy - win.pad_h) * w + sx - win.pad_w] +=
+                                t.data[(b * patch + row) * oh * ow + y * ow + x]
+                        }
+                    }
+                }
+            }
+        }
+    }
+    out
+}
+
+/// `torch.nn.functional.conv2d` with `groups`; `weight` is `[out, in / groups, kh, kw]`.
+pub fn Tensor.conv2d(x: Tensor, weight: Tensor, win: Window, groups: u64) -> Tensor needs { std.tasks.Tasks } {
+    assert x.rank() == 4 && weight.rank() == 4 && groups > 0
+    let n = x.shape[0]
+    let c = x.shape[1]
+    let outputs = weight.shape[0]
+    assert c % groups == 0 && outputs % groups == 0 && weight.shape[1] == c / groups
+    let (oh, ow) = win.output(x.shape[2], x.shape[3])
+    let per_in = c / groups
+    let per_out = outputs / groups
+    let rows = per_in * win.kernel_h * win.kernel_w
+    let patches = x.unfold(win)
+    let flat = weight.reshape([outputs, rows])
+    let parts: Vec<Tensor> = []
+    for g in 0..groups {
+        let cols = patches.narrow(1, g * rows, (g + 1) * rows)
+        let w = flat.narrow(0, g * per_out, (g + 1) * per_out)
+        let y = w.matmul(cols)
+        parts.push(y.reshape([n, per_out, oh, ow]))
+    }
+    concat(parts.view_of(), 1)
+}
+
+@derive(Copy, Eq)
+pub enum Pooling {
+    Max,
+    /// Mean of the values inside the input.
+    Average,
+    /// Mean that counts padded positions as zeros.
+    AverageWithPadding,
+}
+
+/// Max or average over each window of `[n, c, h, w]`.
+pub fn Tensor.pool2d(x: Tensor, win: Window, how: Pooling) -> Tensor {
+    assert x.rank() == 4
+    let n = x.shape[0]
+    let c = x.shape[1]
+    let h = x.shape[2]
+    let w = x.shape[3]
+    let (oh, ow) = win.output(h, w)
+    let out = Tensor.zeros([n, c, oh, ow])
+    for plane in 0..(n * c) {
+        for y in 0..oh {
+            for xx in 0..ow {
+                let best: f32 = -3.0e38
+                let total: f32 = 0.0
+                let seen: u64 = 0
+                for ky in 0..win.kernel_h {
+                    let sy = y * win.stride_h + ky
+                    if sy < win.pad_h || sy - win.pad_h >= h { continue }
+                    for kx in 0..win.kernel_w {
+                        let sx = xx * win.stride_w + kx
+                        if sx < win.pad_w || sx - win.pad_w >= w { continue }
+                        let v = x.data[(plane * h + sy - win.pad_h) * w + sx - win.pad_w]
+                        best = std.f32.max(best, v)
+                        total += v
+                        seen += 1
+                    }
+                }
+                let area = if how == .AverageWithPadding { win.kernel_h * win.kernel_w } else { seen }
+                out.data[(plane * oh + y) * ow + xx] = if how == .Max { best } else { total / area.to_f32() }
+            }
+        }
+    }
+    out
+}

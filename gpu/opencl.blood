@@ -1,0 +1,175 @@
+namespace heme_gpu
+
+/// Each work item computes 4 rows x 16 columns of the product.
+const CL_SOURCE: str = """
+__kernel void matmul(__global const float *a, __global const float *b, __global float *c,
+                     const uint m, const uint k, const uint n) {
+    const uint col = get_global_id(0) * 16;
+    const uint row = get_global_id(1) * 4;
+    if (col + 16 <= n && row + 4 <= m) {
+        float16 r0 = 0, r1 = 0, r2 = 0, r3 = 0;
+        for (uint p = 0; p < k; p++) {
+            const float16 bv = vload16(0, b + p * n + col);
+            r0 = mad((float16)(a[row * k + p]), bv, r0);
+            r1 = mad((float16)(a[(row + 1) * k + p]), bv, r1);
+            r2 = mad((float16)(a[(row + 2) * k + p]), bv, r2);
+            r3 = mad((float16)(a[(row + 3) * k + p]), bv, r3);
+        }
+        vstore16(r0, 0, c + row * n + col);
+        vstore16(r1, 0, c + (row + 1) * n + col);
+        vstore16(r2, 0, c + (row + 2) * n + col);
+        vstore16(r3, 0, c + (row + 3) * n + col);
+    } else {
+        for (uint i = row; i < min(row + 4, m); i++) {
+            for (uint j = col; j < min(col + 16, n); j++) {
+                float s = 0;
+                for (uint p = 0; p < k; p++) s = mad(a[i * k + p], b[p * n + j], s);
+                c[i * n + j] = s;
+            }
+        }
+    }
+}
+"""
+
+const DEVICE_TYPE_GPU: u64 = 4
+const DEVICE_NAME: u32 = 0x102B
+const BUILD_LOG: u32 = 0x1183
+const READ_ONLY: u64 = 4
+const WRITE_ONLY: u64 = 2
+
+/// Entry points resolved from `OpenCL.dll`.
+@derive(Copy)
+pub struct ClApi {
+    pub create_buffer: u64
+    pub write: u64
+    pub read: u64
+    pub set_arg: u64
+    pub enqueue: u64
+    pub finish: u64
+    pub release_memory: u64
+}
+
+/// An OpenCL GPU with the Heme kernels compiled for it.
+pub struct OpenCl {
+    pub name: str
+    pub context: u64
+    pub queue: u64
+    pub kernel: u64
+    pub api: ClApi
+}
+
+fn check(code: i32, what: str) fails { GpuError } {
+    if code != 0 { fail GpuError { message: "OpenCL $what failed with code $code" } }
+}
+
+/// Opens the first GPU any OpenCL platform offers.
+pub fn OpenCl.open() -> OpenCl needs { Sys, std.mem.Arena } fails { GpuError } {
+    let dll = Sys.load_library(c"OpenCL.dll")
+    if dll == 0 { fail GpuError { message: "OpenCL.dll not found" } }
+
+    let get_platforms = symbol(dll, c"clGetPlatformIDs", "clGetPlatformIDs")?
+    let get_devices = symbol(dll, c"clGetDeviceIDs", "clGetDeviceIDs")?
+    let platforms: [u64; 8] = [0; 8]
+    let platform_count: u32 = 0
+    check(Sys.cl_get_platform_ids(get_platforms, 8, mut platforms, mut platform_count), "platform query")?
+
+    let device: u64 = 0
+    for i in 0..platform_count.to_u64() {
+        if i >= 8 || device != 0 { break }
+        let found: [u64; 1] = [0]
+        let count: u32 = 0
+        let code = Sys.cl_get_device_ids(get_devices, platforms[i], DEVICE_TYPE_GPU, 1, mut found, mut count)
+        if code == 0 && count > 0 { device = found[0] }
+    }
+    if device == 0 { fail GpuError { message: "no OpenCL GPU" } }
+
+    let info = symbol(dll, c"clGetDeviceInfo", "clGetDeviceInfo")?
+    let text: Vec<u8> = Vec.filled(256, 0u8)
+    let used: u64 = 0
+    check(Sys.cl_get_device_info(info, device, DEVICE_NAME, 255, mut text.items.slice_mut(0, 256), mut used), "device query")?
+    let name = driver_text(text.view_of())
+
+    let err: i32 = 0
+    let create_context = symbol(dll, c"clCreateContext", "clCreateContext")?
+    let context = Sys.cl_create_context(create_context, 0, 1, mut device, 0, 0, mut err)
+    check(err, "context creation")?
+    let create_queue = symbol(dll, c"clCreateCommandQueue", "clCreateCommandQueue")?
+    let queue = Sys.cl_create_queue(create_queue, context, device, 0, mut err)
+    check(err, "queue creation")?
+
+    let create_program = symbol(dll, c"clCreateProgramWithSource", "clCreateProgramWithSource")?
+    let source = std.ffi.CStr.from_str(CL_SOURCE) catch {
+        std.Malformed { .. } => { fail GpuError { message: "kernel source has a NUL byte" } }
+    }
+    let source_at = source.as_ptr()
+    let program = Sys.cl_create_program(create_program, context, 1, mut source_at, 0, mut err)
+    check(err, "program creation")?
+
+    let build = symbol(dll, c"clBuildProgram", "clBuildProgram")?
+    let built = Sys.cl_build_program(build, program, 1, mut device, 0, 0, 0)
+    if built != 0 {
+        let log_info = symbol(dll, c"clGetProgramBuildInfo", "clGetProgramBuildInfo")?
+        let log: Vec<u8> = Vec.filled(4096, 0u8)
+        let _ = Sys.cl_get_build_info(log_info, program, device, BUILD_LOG, 4095, mut log.items.slice_mut(0, 4096), mut used)
+        let message = driver_text(log.view_of())
+        fail GpuError { message: "kernel build failed: $message" }
+    }
+    let create_kernel = symbol(dll, c"clCreateKernel", "clCreateKernel")?
+    let kernel_name = c"matmul"
+    let kernel = Sys.cl_create_kernel(create_kernel, program, kernel_name.as_ptr(), mut err)
+    check(err, "kernel creation")?
+
+    let api = ClApi {
+        create_buffer: symbol(dll, c"clCreateBuffer", "clCreateBuffer")?
+        write: symbol(dll, c"clEnqueueWriteBuffer", "clEnqueueWriteBuffer")?
+        read: symbol(dll, c"clEnqueueReadBuffer", "clEnqueueReadBuffer")?
+        set_arg: symbol(dll, c"clSetKernelArg", "clSetKernelArg")?
+        enqueue: symbol(dll, c"clEnqueueNDRangeKernel", "clEnqueueNDRangeKernel")?
+        finish: symbol(dll, c"clFinish", "clFinish")?
+        release_memory: symbol(dll, c"clReleaseMemObject", "clReleaseMemObject")?
+    }
+    OpenCl { name, context, queue, kernel, api }
+}
+
+fn OpenCl.buffer(d: OpenCl, flags: u64, count: u64) -> u64 needs { Sys } fails { GpuError } {
+    let err: i32 = 0
+    let handle = Sys.cl_create_buffer(d.api.create_buffer, d.context, flags, count * 4, 0, mut err)
+    check(err, "buffer allocation")?
+    handle
+}
+
+fn OpenCl.upload(d: OpenCl, data: [f32]) -> u64 needs { Sys } fails { GpuError } {
+    let handle = d.buffer(READ_ONLY, data.len())?
+    check(Sys.cl_write(d.api.write, d.queue, handle, 1, 0, data.len() * 4, data, 0, 0, 0), "upload")?
+    handle
+}
+
+/// `a @ b` for 2-D tensors, computed on the GPU.
+pub fn OpenCl.matmul(d: OpenCl, a: heme.Tensor, b: heme.Tensor) -> heme.Tensor needs { Sys } fails { GpuError } {
+    assert a.shape.len() == 2 && b.shape.len() == 2 && a.shape[1] == b.shape[0]
+    let m = a.shape[0]
+    let k = a.shape[1]
+    let n = b.shape[1]
+    assert m > 0 && k > 0 && n > 0
+    let out = heme.Tensor.zeros([m, n])
+
+    let first = d.upload(a.data.view_of())?
+    let second = d.upload(b.data.view_of())?
+    let result = d.buffer(WRITE_ONLY, m * n)?
+    let handles: [u64; 3] = [first, second, result]
+    for i in 0..3u64 {
+        let value = handles[i]
+        check(Sys.cl_set_arg_mem(d.api.set_arg, d.kernel, i.to_u32(), 8, mut value), "kernel argument")?
+    }
+    let sizes: [u32; 3] = [m.to_u32(), k.to_u32(), n.to_u32()]
+    for i in 0..3u64 {
+        let value = sizes[i]
+        check(Sys.cl_set_arg_int(d.api.set_arg, d.kernel, (i + 3).to_u32(), 4, mut value), "kernel argument")?
+    }
+    let global: [u64; 2] = [(n + 15) / 16, (m + 3) / 4]
+    check(Sys.cl_enqueue_kernel(d.api.enqueue, d.queue, d.kernel, 2, 0, global, 0, 0, 0, 0), "launch")?
+    check(Sys.cl_read(d.api.read, d.queue, result, 1, 0, m * n * 4, mut out.data.items.slice_mut(0, m * n), 0, 0, 0), "download")?
+    check(Sys.cl_handle(d.api.finish, d.queue), "finish")?
+    for i in 0..3u64 { check(Sys.cl_handle(d.api.release_memory, handles[i]), "release")? }
+    out
+}

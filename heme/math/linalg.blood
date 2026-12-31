@@ -1,0 +1,283 @@
+namespace heme.linalg
+
+// Dense linear algebra, computed in f64 and returned as f32 tensors.
+
+pub struct LinalgError {
+    pub message: str
+}
+
+fn square(a: heme.Tensor) -> u64 fails { LinalgError } {
+    if a.rank() != 2 || a.shape[0] != a.shape[1] { fail LinalgError { message: "expected a square matrix" } }
+    a.shape[0]
+}
+
+fn widen(a: heme.Tensor) -> Vec<f64> {
+    let out: Vec<f64> = []
+    for i in 0..a.len() { out.push(a.data[i].to_f64()) }
+    out
+}
+
+fn narrow(shape: [u64], data: [f64]) -> heme.Tensor {
+    let out: Vec<f32> = []
+    for x in data { out.push(x.to_f32()) }
+    heme.Tensor.from_vec(shape, out)
+}
+
+fn magnitude(x: f64) -> f64 { if x < 0.0 { 0.0 - x } else { x } }
+
+/// LU with partial pivoting, in place. Returns the row order and its sign.
+fn lu(mut m: Vec<f64>, n: u64) -> (Vec<u64>, f64) {
+    let order: Vec<u64> = []
+    for i in 0..n { order.push(i) }
+    let sign: f64 = 1.0
+    for col in 0..n {
+        let pivot = col
+        for r in (col + 1)..n {
+            if magnitude(m[r * n + col]) > magnitude(m[pivot * n + col]) { pivot = r }
+        }
+        if pivot != col {
+            for k in 0..n {
+                let held = m[col * n + k]
+                m[col * n + k] = m[pivot * n + k]
+                m[pivot * n + k] = held
+            }
+            let held = order[col]
+            order[col] = order[pivot]
+            order[pivot] = held
+            sign = 0.0 - sign
+        }
+        let lead = m[col * n + col]
+        if lead == 0.0 { continue }
+        for r in (col + 1)..n {
+            let factor = m[r * n + col] / lead
+            m[r * n + col] = factor
+            for k in (col + 1)..n { m[r * n + k] -= factor * m[col * n + k] }
+        }
+    }
+    (order, sign)
+}
+
+pub fn det(a: heme.Tensor) -> f64 fails { LinalgError } {
+    let n = square(a)?
+    let m = widen(a)
+    let (_, sign) = lu(mut m, n)
+    let out = sign
+    for i in 0..n { out *= m[i * n + i] }
+    out
+}
+
+/// Solves `a x = b` for `b` of shape `[n]` or `[n, k]`.
+pub fn solve(a: heme.Tensor, b: heme.Tensor) -> heme.Tensor fails { LinalgError } {
+    let n = square(a)?
+    if b.rank() < 1 || b.shape[0] != n { fail LinalgError { message: "right hand side has the wrong length" } }
+    let columns = if n == 0 { 0 } else { b.len() / n }
+    let m = widen(a)
+    let (order, _) = lu(mut m, n)
+    for i in 0..n {
+        if magnitude(m[i * n + i]) < 1.0e-12 { fail LinalgError { message: "matrix is singular" } }
+    }
+    let x: Vec<f64> = Vec.filled(n * columns, 0.0)
+    for c in 0..columns {
+        for i in 0..n {
+            let v = b.data[order[i] * columns + c].to_f64()
+            for k in 0..i { v -= m[i * n + k] * x[k * columns + c] }
+            x[i * columns + c] = v
+        }
+        let i = n
+        while i > 0 {
+            i -= 1
+            let v = x[i * columns + c]
+            for k in (i + 1)..n { v -= m[i * n + k] * x[k * columns + c] }
+            x[i * columns + c] = v / m[i * n + i]
+        }
+    }
+    narrow(b.shape.view_of(), x.view_of())
+}
+
+pub fn inv(a: heme.Tensor) -> heme.Tensor fails { LinalgError } {
+    let n = square(a)?
+    let identity = heme.Tensor.zeros([n, n])
+    for i in 0..n { identity.data[i * n + i] = 1.0 }
+    solve(a, identity)?
+}
+
+/// Lower triangular `l` with `l l^T = a`.
+pub fn cholesky(a: heme.Tensor) -> heme.Tensor fails { LinalgError } {
+    let n = square(a)?
+    let l: Vec<f64> = Vec.filled(n * n, 0.0)
+    for i in 0..n {
+        for j in 0..(i + 1) {
+            let v = a.data[i * n + j].to_f64()
+            for k in 0..j { v -= l[i * n + k] * l[j * n + k] }
+            if i == j {
+                if v <= 0.0 { fail LinalgError { message: "matrix is not positive definite" } }
+                l[i * n + i] = v.sqrt()
+            } else {
+                l[i * n + j] = v / l[j * n + j]
+            }
+        }
+    }
+    narrow([n, n], l.view_of())
+}
+
+/// Eigenvalues (ascending) and eigenvectors (columns) of a symmetric matrix, by Jacobi rotations.
+pub fn eigh(a: heme.Tensor) -> (heme.Tensor, heme.Tensor) fails { LinalgError } {
+    let n = square(a)?
+    let m = widen(a)
+    let v: Vec<f64> = Vec.filled(n * n, 0.0)
+    for i in 0..n { v[i * n + i] = 1.0 }
+    for _sweep in 0..60u64 {
+        let off: f64 = 0.0
+        for p in 0..n {
+            for q in (p + 1)..n { off += m[p * n + q] * m[p * n + q] }
+        }
+        if off < 1.0e-22 { break }
+        for p in 0..n {
+            for q in (p + 1)..n {
+                let apq = m[p * n + q]
+                if magnitude(apq) < 1.0e-30 { continue }
+                let theta = (m[q * n + q] - m[p * n + p]) / (2.0 * apq)
+                let sign: f64 = if theta < 0.0 { -1.0 } else { 1.0 }
+                let t = sign / (magnitude(theta) + (theta * theta + 1.0).sqrt())
+                let c = 1.0 / (t * t + 1.0).sqrt()
+                let s = t * c
+                for k in 0..n {
+                    let kp = m[k * n + p]
+                    let kq = m[k * n + q]
+                    m[k * n + p] = c * kp - s * kq
+                    m[k * n + q] = s * kp + c * kq
+                }
+                for k in 0..n {
+                    let pk = m[p * n + k]
+                    let qk = m[q * n + k]
+                    m[p * n + k] = c * pk - s * qk
+                    m[q * n + k] = s * pk + c * qk
+                }
+                for k in 0..n {
+                    let kp = v[k * n + p]
+                    let kq = v[k * n + q]
+                    v[k * n + p] = c * kp - s * kq
+                    v[k * n + q] = s * kp + c * kq
+                }
+            }
+        }
+    }
+    let order: Vec<u64> = []
+    for i in 0..n { order.push(i) }
+    let diagonal: Vec<f64> = []
+    for i in 0..n { diagonal.push(m[i * n + i]) }
+    order.sort_by { (x: u64, y: u64) -> Ordering =>
+        if diagonal[x] < diagonal[y] { .Less } else if diagonal[x] > diagonal[y] { .Greater } else { .Equal }
+    }
+    let values: Vec<f64> = []
+    let vectors: Vec<f64> = Vec.filled(n * n, 0.0)
+    for c in 0..n {
+        values.push(diagonal[order[c]])
+        for r in 0..n { vectors[r * n + c] = v[r * n + order[c]] }
+    }
+    (narrow([n], values.view_of()), narrow([n, n], vectors.view_of()))
+}
+
+/// Discrete Fourier transform of a complex signal, in place. `inverse` scales by `1 / n`.
+pub fn fft(mut re: Vec<f64>, mut im: Vec<f64>, inverse: bool) {
+    let n = re.len()
+    assert im.len() == n
+    if n <= 1 { return }
+    let direction: f64 = if inverse { 1.0 } else { -1.0 }
+    if n & (n - 1) != 0 {
+        // Not a power of two: the direct transform.
+        let xr = re.clone()
+        let xi = im.clone()
+        for k in 0..n {
+            let sr: f64 = 0.0
+            let si: f64 = 0.0
+            for t in 0..n {
+                let angle = direction * 6.283185307179586 * ((k * t) % n).to_f64() / n.to_f64()
+                let c = std.f64.cos(angle)
+                let s = std.f64.sin(angle)
+                sr += xr[t] * c - xi[t] * s
+                si += xr[t] * s + xi[t] * c
+            }
+            re[k] = sr
+            im[k] = si
+        }
+    } else {
+        let j: u64 = 0
+        for i in 1..n {
+            let bit = n >> 1
+            while (j & bit) != 0 {
+                j ^= bit
+                bit = bit >> 1
+            }
+            j |= bit
+            if i < j {
+                let r = re[i]
+                re[i] = re[j]
+                re[j] = r
+                let s = im[i]
+                im[i] = im[j]
+                im[j] = s
+            }
+        }
+        let len: u64 = 2
+        while len <= n {
+            let half = len / 2
+            for k in 0..half {
+                let angle = direction * 6.283185307179586 * k.to_f64() / len.to_f64()
+                let c = std.f64.cos(angle)
+                let s = std.f64.sin(angle)
+                let start: u64 = k
+                while start < n {
+                    let other = start + half
+                    let tr = re[other] * c - im[other] * s
+                    let ti = re[other] * s + im[other] * c
+                    re[other] = re[start] - tr
+                    im[other] = im[start] - ti
+                    re[start] += tr
+                    im[start] += ti
+                    start += len
+                }
+            }
+            len *= 2
+        }
+    }
+    if inverse {
+        for i in 0..n {
+            re[i] /= n.to_f64()
+            im[i] /= n.to_f64()
+        }
+    }
+}
+
+/// The `q`-quantile with linear interpolation, like `numpy.quantile`.
+pub fn quantile(t: heme.Tensor, q: f32) -> f32 {
+    assert t.len() > 0 && q >= 0.0 && q <= 1.0
+    let sorted = sort(t)
+    let at = q.to_f64() * (t.len() - 1).to_f64()
+    let low = at.to_u64()
+    let high = if low + 1 < t.len() { low + 1 } else { low }
+    let part = (at - low.to_f64()).to_f32()
+    sorted.data[low] + (sorted.data[high] - sorted.data[low]) * part
+}
+
+/// All elements in ascending order.
+pub fn sort(t: heme.Tensor) -> heme.Tensor {
+    let data = t.data.clone()
+    data.sort_by { (a: f32, b: f32) -> Ordering => if a < b { .Less } else if a > b { .Greater } else { .Equal } }
+    let count = data.len()
+    heme.Tensor.from_vec([count], data)
+}
+
+/// Variance of all elements; `correction` is NumPy's `ddof`.
+pub fn variance(t: heme.Tensor, correction: u64) -> f32 {
+    assert t.len() > correction
+    let mean: f64 = 0.0
+    for i in 0..t.len() { mean += t.data[i].to_f64() }
+    mean /= t.len().to_f64()
+    let total: f64 = 0.0
+    for i in 0..t.len() {
+        let d = t.data[i].to_f64() - mean
+        total += d * d
+    }
+    (total / (t.len() - correction).to_f64()).to_f32()
+}

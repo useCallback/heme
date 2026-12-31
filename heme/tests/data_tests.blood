@@ -1,0 +1,71 @@
+namespace heme
+
+const SALES: str = """
+city,units,price,note
+Oslo,3,2.5,"a, quoted"
+Lima,10,,plain
+Oslo,4,3.0,
+"""
+
+test "a trained tokenizer survives a JSON round trip" {
+    let text = "the cat sat on the mat. the cat sat on the hat. naive café 中文"
+    let trained = Tokenizer.train(text, 300)
+    let saved = trained.to_json()
+    let loaded = Tokenizer.from_json(saved)?
+    let ids = trained.encode(text)
+    let again = loaded.encode(text)
+    assert ids.len() == again.len()
+    for i in 0..ids.len() { assert ids[i] == again[i] }
+    let decoded = loaded.decode(again.view_of())
+    assert decoded == text
+}
+
+test "special tokens are matched whole" {
+    let t = Tokenizer.train("abc abc abc", 260)
+    let saved = t.to_json()
+    let marked = saved.replace("\"added_tokens\":[]", "\"added_tokens\":[{\"id\":500,\"content\":\"<|end|>\"}]")
+    let loaded = Tokenizer.from_json(marked)?
+    let ids = loaded.encode("ab<|end|>c")
+    let special = loaded.vocab.lookup("<|end|>") ?? 0
+    let found = false
+    for id in ids {
+        if id == special { found = true }
+    }
+    assert found
+    let decoded = loaded.decode(ids.view_of())
+    assert decoded == "ab<|end|>c"
+}
+
+test "an unsupported tokenizer is refused, not misread" {
+    let words = "{\"model\":{\"type\":\"WordPiece\",\"vocab\":{},\"merges\":[]}}"
+    let outcome = try Tokenizer.from_json(words)
+    assert outcome is .Err(_)
+}
+
+test "CSV parsing infers types and keeps quoted and missing fields" {
+    let df = heme.frame.parse_csv(SALES)?
+    assert df.rows() == 3
+    let summary = df.describe("price")?
+    assert summary.count == 2
+    assert summary.mean == 2.75
+    let totals = df.group_by("city", ["units"], [.Sum])?
+    let units = totals.numbers("units")?
+    assert units[0] == 10.0 && units[1] == 7.0
+    let text = df.to_csv()
+    let again = heme.frame.parse_csv(text)?
+    let note = again.column("note")?
+    assert note.text(0) == "a, quoted"
+}
+
+test "solving a linear system" {
+    provide { std.tasks.PoolTasks } {
+        let a = Tensor.from_vec([2, 2], [2.0f32, 1.0, 1.0, 3.0].to_vec())
+        let b = Tensor.from_vec([2], [3.0f32, 5.0].to_vec())
+        let x = heme.linalg.solve(a, b)?
+        let residual = a.matmul(x.reshape([2, 1]))
+        for i in 0..2u64 {
+            let difference = residual.data[i] - b.data[i]
+            assert difference < 0.00001 && difference > -0.00001
+        }
+    }
+}

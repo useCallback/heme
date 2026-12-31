@@ -1,0 +1,191 @@
+namespace heme
+
+/// Builds `loss = sum(forward(inputs) * weights)` and returns the loss value.
+fn probe_loss(kind: u64, a: Tensor, b: Tensor, mut g: Graph, mut vars: Vec<Var>) -> Var needs { std.tasks.Tasks } {
+    let x = g.param(a.dup())
+    let y = g.param(b.dup())
+    vars.push(x)
+    vars.push(y)
+    let out = match kind {
+        0 => g.zip(x, y, .Add)
+        1 => g.sub(x, y)
+        2 => g.mul(x, y)
+        3 => g.div(x, y)
+        4 => g.zip(x, y, .Pow)
+        5 => g.zip(x, y, .Max)
+        6 => g.zip(x, y, .Min)
+        7 => g.tanh(x)
+        8 => g.sigmoid(x)
+        9 => g.silu(x)
+        10 => g.gelu(x)
+        11 => g.gelu_tanh(x)
+        12 => g.exp(x)
+        13 => g.ln(x)
+        14 => g.map(x, .Sqrt)
+        15 => g.softmax(x)
+        16 => g.log_softmax(x)
+        17 => g.sum(x)
+        18 => g.mean(x)
+        19 => g.scale(x, -2.5)
+        20 => g.narrow(x, 1, 1, 3)
+        21 => g.concat([x, y], 0)
+        22 => g.permute(x, [1, 0])
+        23 => g.reshape(x, [3, 4])
+        24 => g.gather(x, [3, 0, 3])
+        25 => {
+            // The mask adds -1e9, which would swamp a plain sum in f32.
+            let masked = g.causal_mask(x)
+            g.softmax(masked)
+        }
+        26 => g.matmul(x, y)
+        _ => g.map(x, .Neg)
+    }
+    // A fixed weighting, so every output element has a different gradient.
+    let n = g.values[out.id].len()
+    let weights: Vec<f32> = []
+    for i in 0..n { weights.push(0.1 + 0.05 * i.to_f32()) }
+    let shape = g.values[out.id].shape.clone()
+    let w = g.input(Tensor.from_vec(shape.view_of(), weights))
+    let weighted = g.mul(out, w)
+    g.sum(weighted)
+}
+
+fn loss_value(kind: u64, a: Tensor, b: Tensor) -> f32 needs { std.tasks.Tasks } {
+    let g = Graph.new()
+    let vars: Vec<Var> = []
+    let loss = probe_loss(kind, a, b, mut g, mut vars)
+    g.values[loss.id].item()
+}
+
+/// Compares the analytic gradient of one input with central differences.
+fn gradient_error(kind: u64, a: Tensor, b: Tensor, which: u64) -> f32 needs { std.tasks.Tasks } {
+    let g = Graph.new()
+    let vars: Vec<Var> = []
+    let loss = probe_loss(kind, a, b, mut g, mut vars)
+    g.backward(loss)
+    let analytic = g.grad(vars[which])
+    let worst: f32 = 0.0
+    let step: f32 = 0.005
+    for i in 0..analytic.len() {
+        let up_a = a.dup()
+        let up_b = b.dup()
+        let down_a = a.dup()
+        let down_b = b.dup()
+        if which == 0 {
+            up_a.data[i] += step
+            down_a.data[i] -= step
+        } else {
+            up_b.data[i] += step
+            down_b.data[i] -= step
+        }
+        let numeric = (loss_value(kind, up_a, up_b) - loss_value(kind, down_a, down_b)) / (2.0 * step)
+        let diff = numeric - analytic.data[i]
+        let size = if numeric < 0.0 { 0.0 - numeric } else { numeric }
+        let relative = (if diff < 0.0 { 0.0 - diff } else { diff }) / (1.0 + size)
+        worst = std.f32.max(worst, relative)
+    }
+    worst
+}
+
+test "every autograd op matches finite differences" {
+    provide { std.tasks.PoolTasks } {
+        let rng = Rng.new(11)
+        for kind in 0..28u64 {
+            // Positive inputs keep `ln`, `sqrt`, `pow` and `div` defined.
+            let shape: [u64; 2] = [4, 3]
+            let other: [u64; 2] = if kind == 26 { [3, 2] } else { [4, 3] }
+            let square: [u64; 2] = [3, 3]
+            let a = Tensor.zeros(if kind == 25 { square } else { shape })
+            let b = Tensor.zeros(other)
+            for i in 0..a.len() { a.data[i] = 0.5 + rng.uniform() }
+            for i in 0..b.len() { b.data[i] = 0.5 + rng.uniform() }
+            // `max` and `min` have a kink where the inputs meet; keep them further
+            // apart than the difference step.
+            if kind == 5 || kind == 6 {
+                for i in 0..b.len() {
+                    b.data[i] = if b.data[i] > 1.0 { a.data[i] + 0.1 } else { a.data[i] - 0.1 }
+                }
+            }
+            let first = gradient_error(kind, a, b, 0)
+            // A failure reports 1000.0 + the op number.
+                let first_bad: f32 = if first < 0.01 { 0.0 } else { 1000.0 + kind.to_f32() }
+                assert first_bad < 1.0
+            if kind <= 6 || kind == 21 || kind == 26 {
+                let second = gradient_error(kind, a, b, 1)
+                // A failure reports 2000.0 + the op number.
+                let second_bad: f32 = if second < 0.01 { 0.0 } else { 2000.0 + kind.to_f32() }
+                assert second_bad < 1.0
+            }
+        }
+    }
+}
+
+test "broadcasting matches NumPy" {
+    let a = Tensor.from_vec([2, 1], [1.0f32, 2.0].to_vec())
+    let b = Tensor.from_vec([3], [10.0f32, 20.0, 30.0].to_vec())
+    let c = a.add(b)
+    assert shape_eq(c.shape.view_of(), [2, 3])
+    assert c.at([1, 2]) == 32.0
+    assert c.sum_to([2, 1]).at([0, 0]) == 63.0
+}
+
+/// Three steps of minimising `sum(x^2)`.
+fn descend(adam: bool) -> Vec<f32> needs { std.tasks.Tasks } {
+    let params = Params.new()
+    let _ = params.add("x", Tensor.from_vec([3], [1.0f32, -2.0, 0.5].to_vec()))
+    let first = AdamW.new(params, 0.1)
+    let second = Sgd.new(params, 0.1, 0.9)
+    for _step in 0..3u64 {
+        let g = Graph.new()
+        let vars = params.bind(mut g)
+        let squared = g.mul(vars[0], vars[0])
+        let loss = g.sum(squared)
+        g.backward(loss)
+        let grads = g.grads_of(vars.view_of())
+        if adam { first.step(mut params, grads.view_of()) } else { second.step(mut params, grads.view_of()) }
+    }
+    params.tensors[0].data.clone()
+}
+
+fn near(got: [f32], want: [f32]) -> bool {
+    for i in 0..want.len() {
+        let d = got[i] - want[i]
+        if d > 0.000001 || d < -0.000001 { return false }
+    }
+    true
+}
+
+test "optimizers match PyTorch" {
+    provide { std.tasks.PoolTasks } {
+        let adam = descend(true)
+        let sgd = descend(false)
+        assert near(adam.view_of(), [0.69891125, -1.69494462, 0.20371240])
+        assert near(sgd.view_of(), [0.062000006, -0.124000013, 0.031000003])
+    }
+}
+
+test "malformed model files are errors, not crashes" {
+    let rng = Rng.new(5)
+    let params = Params.new()
+    let _ = params.add("w", Tensor.randn([3, 4], 1.0, mut rng))
+    let files: Vec<Vec<u8>> = []
+    files.push(encode_safetensors(params))
+    files.push(encode_torch(params))
+    files.push(encode_gguf(params, "test"))
+    files.push(encode_npz(params))
+    for f in 0..files.len() {
+        let intact = try parse_weights(files[f].view_of())
+        assert intact is .Ok(_)
+        // Every truncation and many single-byte corruptions.
+        for cut in 0..files[f].len() {
+            let short = files[f].slice(0, cut)
+            let _ = try parse_weights(short.view_of())
+        }
+        for _trial in 0..400u64 {
+            let bad = files[f].clone()
+            let at = rng.below(bad.len())
+            bad[at] = rng.below(256).to_u8()
+            let _ = try parse_weights(bad.view_of())
+        }
+    }
+}

@@ -1,0 +1,3 @@
+Workspace {
+    members: ["heme", "gpu", "cli", "checks", "gpu-check", "examples"]
+}

@@ -1,0 +1,200 @@
+namespace heme.onnx
+
+/// A tensor flowing through an ONNX graph. Integer tensors are held as f32,
+/// exact up to 2^24, which covers token ids and shapes.
+pub struct Value {
+    pub tensor: heme.Tensor
+    pub integer: bool
+}
+
+pub struct Attribute {
+    pub name: str
+    pub number: i64
+    pub real: f32
+    pub text: str
+    pub ints: Vec<i64>
+    pub floats: Vec<f32>
+    pub tensor: Option<Value>
+}
+
+pub struct Node {
+    pub kind: str
+    pub inputs: Vec<str>
+    pub outputs: Vec<str>
+    pub attributes: Vec<Attribute>
+}
+
+/// A loaded model: weights plus the graph that uses them.
+pub struct Model {
+    pub nodes: Vec<Node>
+    pub constants: Map<str, Value>
+    pub inputs: Vec<str>
+    pub outputs: Vec<str>
+    pub opset: u64
+}
+
+pub fn Value.dup(v: Value) -> Value { Value { tensor: v.tensor.dup(), integer: v.integer } }
+
+pub fn Value.from_floats(move t: heme.Tensor) -> Value { Value { tensor: t, integer: false } }
+
+pub fn Value.from_ids(shape: [u64], ids: [u64]) -> Value {
+    let data: Vec<f32> = []
+    for id in ids { data.push(id.to_f32()) }
+    Value { tensor: heme.Tensor.from_vec(shape, data), integer: true }
+}
+
+fn parse_tensor(b: [u8], start: u64, end: u64) -> (str, Value) fails { heme.FormatError } {
+    let dims: Vec<i64> = []
+    let kind: u64 = 0
+    let name = ""
+    let raw_start: u64 = 0
+    let raw_end: u64 = 0
+    let data: Vec<f32> = []
+    let typed: Vec<i64> = []
+    for f in heme.fields(b, start, end)? {
+        match f.id {
+            1 => heme.field_ints(b, f, mut dims)?
+            2 => kind = f.number
+            8 => name = heme.field_text(b, f)?
+            9 => {
+                raw_start = f.start
+                raw_end = f.end
+            }
+            4 => {
+                if f.wire == 5 {
+                    data.push(std.f32.from_bits(f.number.to_u32()))
+                } else {
+                    data = heme.decode_elements("F32", b[f.start..f.end], (f.end - f.start) / 4)?
+                }
+            }
+            5 | 7 => heme.field_ints(b, f, mut typed)?
+            14 => {
+                if f.number == 1 { fail heme.FormatError { message: "external ONNX data is not supported" } }
+            }
+            _ => {}
+        }
+    }
+    let shape: Vec<u64> = []
+    for d in dims {
+        if d < 0 { fail heme.FormatError { message: "negative tensor dimension" } }
+        shape.push(d.to_u64())
+    }
+    let dtype = match kind {
+        1 => "F32"
+        2 => "U8"
+        3 => "I8"
+        6 => "I32"
+        7 => "I64"
+        9 => "BOOL"
+        10 => "F16"
+        11 => "F64"
+        16 => "BF16"
+        _ => fail heme.FormatError { message: "unsupported ONNX data type $kind" }
+    }
+    let count = heme.numel(shape.view_of())
+    if raw_end > raw_start {
+        data = heme.decode_elements(dtype, b[raw_start..raw_end], count)?
+    } else if typed.len() > 0 {
+        data = []
+        for v in typed {
+            // Half floats travel as their bit patterns in `int32_data`.
+            data.push(if kind == 10 { half_bits(v) } else { v.to_f32() })
+        }
+    }
+    if data.len() != count { fail heme.FormatError { message: "tensor $name has the wrong element count" } }
+    let integer = kind == 2 || kind == 3 || kind == 6 || kind == 7 || kind == 9
+    (name, Value { tensor: heme.Tensor { shape, data }, integer })
+}
+
+fn half_bits(v: i64) -> f32 {
+    let pair: [u8; 2] = [(v & 0xff).to_u8(), ((v >> 8) & 0xff).to_u8()]
+    let decoded = heme.decode_elements("F16", pair, 1) catch { heme.FormatError { .. } => [0.0f32].to_vec() }
+    decoded[0]
+}
+
+fn parse_attribute(b: [u8], start: u64, end: u64) -> Attribute fails { heme.FormatError } {
+    let a = Attribute { name: "", number: 0, real: 0.0, text: "", ints: [], floats: [], tensor: Option.None }
+    for f in heme.fields(b, start, end)? {
+        match f.id {
+            1 => a.name = heme.field_text(b, f)?
+            2 => a.real = std.f32.from_bits(f.number.to_u32())
+            3 => a.number = f.number.to_i64()
+            4 => a.text = heme.field_text(b, f)?
+            5 => {
+                let (_, v) = parse_tensor(b, f.start, f.end)?
+                a.tensor = Option.Some(v)
+            }
+            7 => {
+                if f.wire == 5 {
+                    a.floats.push(std.f32.from_bits(f.number.to_u32()))
+                } else {
+                    a.floats = heme.decode_elements("F32", b[f.start..f.end], (f.end - f.start) / 4)?
+                }
+            }
+            8 => heme.field_ints(b, f, mut a.ints)?
+            _ => {}
+        }
+    }
+    a
+}
+
+fn parse_node(b: [u8], start: u64, end: u64) -> Node fails { heme.FormatError } {
+    let node = Node { kind: "", inputs: [], outputs: [], attributes: [] }
+    for f in heme.fields(b, start, end)? {
+        match f.id {
+            1 => node.inputs.push(heme.field_text(b, f)?)
+            2 => node.outputs.push(heme.field_text(b, f)?)
+            4 => node.kind = heme.field_text(b, f)?
+            5 => node.attributes.push(parse_attribute(b, f.start, f.end)?)
+            _ => {}
+        }
+    }
+    node
+}
+
+/// The `name` of a `ValueInfoProto`.
+fn value_name(b: [u8], start: u64, end: u64) -> str fails { heme.FormatError } {
+    for f in heme.fields(b, start, end)? {
+        if f.id == 1 { return heme.field_text(b, f)? }
+    }
+    ""
+}
+
+pub fn parse(b: [u8]) -> Model fails { heme.FormatError } {
+    let model = Model { nodes: [], constants: Map.new<str, Value>(), inputs: [], outputs: [], opset: 0 }
+    let found = false
+    for top in heme.fields(b, 0, b.len())? {
+        if top.id == 8 {
+            for f in heme.fields(b, top.start, top.end)? {
+                if f.id == 2 && f.number > model.opset { model.opset = f.number }
+            }
+        }
+        if top.id != 7 { continue }
+        found = true
+        for f in heme.fields(b, top.start, top.end)? {
+            match f.id {
+                1 => model.nodes.push(parse_node(b, f.start, f.end)?)
+                5 => {
+                    let (name, v) = parse_tensor(b, f.start, f.end)?
+                    model.constants.insert(name, v)
+                }
+                11 => model.inputs.push(value_name(b, f.start, f.end)?)
+                12 => model.outputs.push(value_name(b, f.start, f.end)?)
+                _ => {}
+            }
+        }
+    }
+    if !found { fail heme.FormatError { message: "not an ONNX model" } }
+    // Older exporters list the weights as graph inputs too.
+    let real: Vec<str> = []
+    for i in 0..model.inputs.len() {
+        if !model.constants.contains(model.inputs[i]) { real.push(model.inputs[i].clone()) }
+    }
+    model.inputs = real
+    model
+}
+
+pub fn load(path: str) -> Model needs { std.sys.Fs } fails { std.sys.IoError, heme.FormatError } {
+    let bytes = std.sys.Fs.read(path)?
+    parse(bytes.view_of())?
+}

@@ -1,0 +1,213 @@
+namespace heme
+
+// GGUF (llama.cpp) tensors, including the Q4_0, Q4_1 and Q8_0 block formats.
+
+struct Reader {
+    at: u64
+}
+
+fn Reader.take(mut r: Reader, b: [u8], len: u64) -> u64 fails { FormatError } {
+    if r.at > b.len() || len > b.len() - r.at { fail FormatError { message: "gguf is truncated" } }
+    let start = r.at
+    r.at += len
+    start
+}
+
+fn Reader.u32(mut r: Reader, b: [u8]) -> u64 fails { FormatError } {
+    let at = r.take(b, 4)?
+    std.bytes.load_u32_le(b, at).to_u64()
+}
+
+fn Reader.u64(mut r: Reader, b: [u8]) -> u64 fails { FormatError } {
+    let at = r.take(b, 8)?
+    std.bytes.load_u64_le(b, at)
+}
+
+fn Reader.text(mut r: Reader, b: [u8]) -> str fails { FormatError } {
+    let len = r.u64(b)?
+    let at = r.take(b, len)?
+    let out = std.text.from_utf8_slice(b[at..(at + len)]) catch {
+        std.Malformed { .. } => { fail FormatError { message: "gguf string is not UTF-8" } }
+    }
+    out
+}
+
+/// Skips one metadata value of type `kind`.
+fn Reader.skip_value(mut r: Reader, b: [u8], kind: u64, depth: u64) fails { FormatError } {
+    match kind {
+        0 | 1 | 7 => { let _ = r.take(b, 1)? }
+        2 | 3 => { let _ = r.take(b, 2)? }
+        4 | 5 | 6 => { let _ = r.take(b, 4)? }
+        10 | 11 | 12 => { let _ = r.take(b, 8)? }
+        8 => { let _ = r.text(b)? }
+        9 => {
+            if depth > 4 { fail FormatError { message: "gguf arrays nest too deeply" } }
+            let item = r.u32(b)?
+            let count = r.u64(b)?
+            for _i in 0..count { r.skip_value(b, item, depth + 1)? }
+        }
+        _ => fail FormatError { message: "unknown gguf value type" }
+    }
+}
+
+/// Elements and bytes of one block of a gguf tensor type.
+fn block_of(kind: u64) -> (u64, u64) fails { FormatError } {
+    match kind {
+        0 => (1, 4)
+        1 | 30 => (1, 2)
+        2 => (32, 18)
+        3 => (32, 20)
+        8 => (32, 34)
+        24 => (1, 1)
+        26 => (1, 4)
+        _ => fail FormatError { message: "unsupported gguf tensor type $kind" }
+    }
+}
+
+fn dequantize(kind: u64, b: [u8], count: u64) -> Vec<f32> fails { FormatError } {
+    match kind {
+        0 => return decode_elements("F32", b, count)?
+        1 => return decode_elements("F16", b, count)?
+        30 => return decode_elements("BF16", b, count)?
+        24 => return decode_elements("I8", b, count)?
+        26 => return decode_elements("I32", b, count)?
+        _ => {}
+    }
+    let (_, block_bytes) = block_of(kind)?
+    let out: Vec<f32> = Vec.filled(count, 0.0)
+    for block in 0..(count / 32) {
+        let at = block * block_bytes
+        let scale = half_to_f32(std.bytes.load_u16_le(b, at).to_u32())
+        let first = block * 32
+        if kind == 8 {
+            for i in 0..32u64 { out[first + i] = b[at + 2 + i].to_i8().to_f32() * scale }
+        } else {
+            let base: f32 = if kind == 3 { half_to_f32(std.bytes.load_u16_le(b, at + 2).to_u32()) } else { -8.0 * scale }
+            let nibbles = if kind == 3 { at + 4 } else { at + 2 }
+            for i in 0..16u64 {
+                let byte = b[nibbles + i]
+                out[first + i] = (byte & 0x0f).to_f32() * scale + base
+                out[first + 16 + i] = (byte >> 4).to_f32() * scale + base
+            }
+        }
+    }
+    out
+}
+
+/// Every tensor in a GGUF file, dequantized to f32. Shapes are in PyTorch order.
+pub fn parse_gguf(b: [u8]) -> Params fails { FormatError } {
+    let r = Reader { at: 0 }
+    if r.u32(b)? != 0x46554747 { fail FormatError { message: "not a gguf file" } }
+    let version = r.u32(b)?
+    if version < 2 || version > 3 { fail FormatError { message: "unsupported gguf version $version" } }
+    let tensors = r.u64(b)?
+    let entries = r.u64(b)?
+    let alignment: u64 = 32
+    for _i in 0..entries {
+        let key = r.text(b)?
+        let kind = r.u32(b)?
+        if key == "general.alignment" && kind == 4 {
+            alignment = r.u32(b)?
+        } else {
+            r.skip_value(b, kind, 0)?
+        }
+    }
+    if alignment == 0 || alignment > 65536 { fail FormatError { message: "gguf alignment is zero" } }
+
+    let names: Vec<str> = []
+    let shapes: Vec<Vec<u64>> = []
+    let kinds: Vec<u64> = []
+    let offsets: Vec<u64> = []
+    for _i in 0..tensors {
+        names.push(r.text(b)?)
+        let rank = r.u32(b)?
+        if rank > 4 { fail FormatError { message: "gguf tensor has too many dimensions" } }
+        let reversed: Vec<u64> = []
+        for _d in 0..rank { reversed.push(r.u64(b)?) }
+        let shape: Vec<u64> = []
+        let d = reversed.len()
+        while d > 0 {
+            d -= 1
+            shape.push(reversed[d])
+        }
+        shapes.push(move shape)
+        kinds.push(r.u32(b)?)
+        offsets.push(r.u64(b)?)
+    }
+    let data_start = (r.at + alignment - 1) / alignment * alignment
+
+    let out = Params.new()
+    for i in 0..names.len() {
+        let count = checked_numel(shapes[i].view_of())?
+        let (per_block, block_bytes) = block_of(kinds[i])?
+        if count % per_block != 0 || count > b.len() * 8 { fail FormatError { message: "bad gguf tensor size" } }
+        let size = count / per_block * block_bytes
+        if data_start > b.len() || offsets[i] > b.len() - data_start || size > b.len() - data_start - offsets[i] {
+            fail FormatError { message: "gguf tensor data is truncated" }
+        }
+        let start = data_start + offsets[i]
+        let data = dequantize(kinds[i], b[start..(start + size)], count)?
+        let name = names[i].clone()
+        let shape = shapes[i].clone()
+        let _ = out.add(move name, Tensor { shape, data })
+    }
+    out
+}
+
+fn put_name(mut out: std.bytes.Bytes, s: str) {
+    let b: [u8] = s
+    out.push_u64_le(b.len())
+    out.push_bytes(b)
+}
+
+/// An F32 GGUF file. `architecture` fills the `general.architecture` key.
+pub fn encode_gguf(params: Params, architecture: str) -> Vec<u8> {
+    let out = std.bytes.Bytes.new()
+    out.push_u32_le(0x46554747)
+    out.push_u32_le(3)
+    out.push_u64_le(params.names.len())
+    out.push_u64_le(1)
+    put_name(mut out, "general.architecture")
+    out.push_u32_le(8)
+    put_name(mut out, architecture)
+
+    let offset: u64 = 0
+    for i in 0..params.names.len() {
+        let name = params.names[i].clone()
+        put_name(mut out, name)
+        let rank = params.tensors[i].rank()
+        out.push_u32_le(rank.to_u32())
+        let d = rank
+        while d > 0 {
+            d -= 1
+            out.push_u64_le(params.tensors[i].shape[d])
+        }
+        out.push_u32_le(0)
+        out.push_u64_le(offset)
+        offset += (params.tensors[i].len() * 4 + 31) / 32 * 32
+    }
+    while out.len() % 32 != 0 { out.push_byte(0) }
+    for i in 0..params.tensors.len() {
+        for k in 0..params.tensors[i].len() { out.push_u32_le(std.f32.to_bits(params.tensors[i].data[k])) }
+        while out.len() % 32 != 0 { out.push_byte(0) }
+    }
+    std.bytes.Bytes.into_vec(move out)
+}
+
+/// Loads any supported weight file, choosing the parser by its contents.
+pub fn parse_weights(b: [u8]) -> Params fails { FormatError } {
+    if b.len() >= 4 && std.bytes.load_u32_le(b, 0) == 0x46554747 { return parse_gguf(b)? }
+    if b.len() >= 4 && std.bytes.load_u32_le(b, 0) == 0x04034b50 {
+        let entries = zip_entries(b)?
+        for i in 0..entries.len() {
+            if entries[i].name.ends_with("data.pkl") { return parse_torch(b)? }
+        }
+        return parse_npz(b)?
+    }
+    parse_safetensors(b)?
+}
+
+pub fn load_weights(path: str) -> Params needs { std.sys.Fs } fails { std.sys.IoError, FormatError } {
+    let bytes = std.sys.Fs.read(path)?
+    parse_weights(bytes.view_of())?
+}

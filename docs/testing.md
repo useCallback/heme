@@ -1,0 +1,46 @@
+# Testing
+
+## Without Python
+
+```sh
+blood check     # types and ownership
+blood lint
+blood test      # gradients, optimizers, KV cache, formats, corrupt files, data
+```
+
+CI runs these on Linux and Windows.
+
+## Against the reference libraries
+
+Install `tools/requirements.txt`, build the check program, then for each row run
+the `make` step, the check, and `verify`, from the repository root.
+
+```sh
+pip install -r tools/requirements.txt
+blood build heme_checks.main -o build/heme-checks     # .exe on Windows
+```
+
+| Make | Check | Verify |
+|---|---|---|
+| `python tools/parity.py make` | `heme-checks parity` | `python tools/parity.py verify` |
+| `python tools/compat.py make` | `heme-checks compat` | `python tools/compat.py verify` |
+| `python tools/onnx_check.py make` (after parity) | `heme-checks onnx` | `python tools/onnx_check.py verify` |
+| `python tools/data_check.py make` | `heme-checks data` | `python tools/data_check.py verify` |
+| `python tools/real_model.py` (downloads 270 MB) | `heme-checks logits build/real` | |
+
+On Windows set `PYTHONUTF8=1`.
+
+## Benchmarks
+
+```sh
+heme-checks bench
+python tools/bench.py
+```
+
+## GPU
+
+```sh
+blood build heme_gpu_check.main -o build/heme-gpu-check.exe
+```
+
+CUDA has never run on real hardware. A report from an NVIDIA machine is welcome.

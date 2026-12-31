@@ -1,0 +1,108 @@
+namespace heme
+
+/// `y = x @ weight + bias`. The weight is `[in, out]`, the transpose of
+/// `torch.nn.Linear` and the same as Hugging Face's GPT-2 `Conv1D`.
+@derive(Copy)
+pub struct Linear {
+    pub weight: u64
+    pub bias: u64
+}
+
+pub fn Linear.new(mut p: Params, name: str, inputs: u64, outputs: u64, std_dev: f32, mut rng: Rng) -> Linear {
+    let weight = p.add("$name.weight", Tensor.randn([inputs, outputs], std_dev, mut rng))
+    let bias = p.add("$name.bias", Tensor.zeros([outputs]))
+    Linear { weight, bias }
+}
+
+pub fn Linear.forward(l: Linear, mut g: Graph, vars: [Var], x: Var) -> Var needs { std.tasks.Tasks } {
+    let y = g.matmul(x, vars[l.weight])
+    g.add(y, vars[l.bias])
+}
+
+@derive(Copy)
+pub struct LayerNorm {
+    pub weight: u64
+    pub bias: u64
+}
+
+pub fn LayerNorm.new(mut p: Params, name: str, width: u64) -> LayerNorm {
+    let weight = p.add("$name.weight", Tensor.ones([width]))
+    let bias = p.add("$name.bias", Tensor.zeros([width]))
+    LayerNorm { weight, bias }
+}
+
+pub fn LayerNorm.forward(l: LayerNorm, mut g: Graph, vars: [Var], x: Var) -> Var {
+    g.layer_norm(x, vars[l.weight], vars[l.bias], 0.00001)
+}
+
+/// Causal multi-head self-attention.
+@derive(Copy)
+pub struct Attention {
+    pub qkv: Linear
+    pub proj: Linear
+    pub heads: u64
+}
+
+pub fn Attention.new(mut p: Params, name: str, width: u64, heads: u64, mut rng: Rng) -> Attention {
+    assert width % heads == 0
+    let qkv = Linear.new(mut p, "$name.c_attn", width, 3 * width, 0.02, mut rng)
+    let proj = Linear.new(mut p, "$name.c_proj", width, width, 0.02, mut rng)
+    Attention { qkv, proj, heads }
+}
+
+/// `x` is `[batch, time, width]`, holding the positions after those in `cache`.
+pub fn Attention.forward(a: Attention, mut g: Graph, vars: [Var], x: Var, layer: u64, mut cache: KvCache) -> Var
+    needs { std.tasks.Tasks } {
+    let batch = g.values[x.id].shape[0]
+    let time = g.values[x.id].shape[1]
+    let width = g.values[x.id].shape[2]
+    let head = width / a.heads
+
+    let joined = a.qkv.forward(mut g, vars, x)
+    let q = split_heads(mut g, joined, 0, batch, time, a.heads, head)
+    let k = split_heads(mut g, joined, 1, batch, time, a.heads, head)
+    let v = split_heads(mut g, joined, 2, batch, time, a.heads, head)
+
+    let (all_k, all_v) = cache.extend(mut g, layer, k, v)
+    let merged = attend(mut g, q, all_k, all_v)
+    a.proj.forward(mut g, vars, merged)
+}
+
+/// Third `which` of the joined projection as `[batch, heads, time, head]`.
+fn split_heads(mut g: Graph, joined: Var, which: u64, batch: u64, time: u64, heads: u64, head: u64) -> Var {
+    let width = heads * head
+    let part = g.narrow(joined, 2, which * width, (which + 1) * width)
+    let split = g.reshape(part, [batch, time, heads, head])
+    g.permute(split, [0, 2, 1, 3])
+}
+
+/// A pre-norm transformer block.
+@derive(Copy)
+pub struct Block {
+    pub ln_1: LayerNorm
+    pub attn: Attention
+    pub ln_2: LayerNorm
+    pub fc: Linear
+    pub out: Linear
+}
+
+pub fn Block.new(mut p: Params, name: str, width: u64, heads: u64, mut rng: Rng) -> Block {
+    let ln_1 = LayerNorm.new(mut p, "$name.ln_1", width)
+    let attn = Attention.new(mut p, "$name.attn", width, heads, mut rng)
+    let ln_2 = LayerNorm.new(mut p, "$name.ln_2", width)
+    let fc = Linear.new(mut p, "$name.mlp.c_fc", width, 4 * width, 0.02, mut rng)
+    let out = Linear.new(mut p, "$name.mlp.c_proj", 4 * width, width, 0.02, mut rng)
+    Block { ln_1, attn, ln_2, fc, out }
+}
+
+pub fn Block.forward(b: Block, mut g: Graph, vars: [Var], x: Var, layer: u64, mut cache: KvCache) -> Var
+    needs { std.tasks.Tasks } {
+    let n1 = b.ln_1.forward(mut g, vars, x)
+    let attended = b.attn.forward(mut g, vars, n1, layer, mut cache)
+    let mid = g.add(x, attended)
+    let n2 = b.ln_2.forward(mut g, vars, mid)
+    let wide = b.fc.forward(mut g, vars, n2)
+    let active = g.gelu_tanh(wide)
+    let narrowed = b.out.forward(mut g, vars, active)
+    g.add(mid, narrowed)
+}

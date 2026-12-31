@@ -1,0 +1,6 @@
+Package {
+    name: "heme_cli"
+    version: "0.1.0"
+    entry: "heme_cli.main"
+    deps: [Dep { name: "heme" }]
+}

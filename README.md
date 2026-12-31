@@ -1,0 +1,128 @@
+# Heme
+
+[![CI](https://github.com/useCallback/heme/actions/workflows/ci.yml/badge.svg)](https://github.com/useCallback/heme/actions/workflows/ci.yml)
+[![License: MIT](https://img.shields.io/badge/license-MIT-blue.svg)](LICENSE)
+
+A machine learning library written in [Blood](https://github.com/anomalyco/blood):
+tensors and autograd, language models and training, model file formats, ONNX,
+tokenizers, a DataFrame and linear algebra. No Python needed at run time.
+
+> **Status: early (0.1.0).** Heme is checked against PyTorch, Transformers,
+> NumPy and pandas, but it covers a small part of them and is slower than PyTorch
+> on the CPU. See [what is not there](docs/roadmap.md) before relying on it.
+
+## Install
+
+You need [Blood 0.0.28](https://github.com/anomalyco/blood) and Clang
+([details](docs/getting-started.md)).
+
+```sh
+git clone https://github.com/useCallback/heme
+cd heme
+./scripts/install.sh          # Windows PowerShell: .\scripts\install.ps1
+heme help
+```
+
+To use the library in your own Blood package:
+
+```sh
+blood pkg add github:useCallback/heme@v0.1.0 --path heme
+```
+
+## Use
+
+Train a small model on any text file, then continue a prompt:
+
+```sh
+heme train notes.txt my-model 500     # run it again to train further
+heme generate my-model "Once upon" 100
+```
+
+`generate` also runs GPT-2, LLaMA, Mistral and Qwen2 model directories from
+Hugging Face whose tokenizer is GPT-2 style byte-level BPE.
+
+```sh
+heme info model.safetensors
+heme convert pytorch_model.bin model.safetensors
+heme export my-model model.onnx
+```
+
+From Blood ([full example](examples/autograd.blood)):
+
+```blood
+let g = heme.Graph.new()
+let vars = params.bind(mut g)
+let inputs = g.input(x.dup())
+let targets = g.input(y.dup())
+let scaled = g.matmul(inputs, vars[w])
+let predicted = g.add(scaled, vars[b])
+let difference = g.sub(predicted, targets)
+let squared = g.mul(difference, difference)
+let loss = g.mean(squared)
+g.backward(loss)
+optimizer.step(mut params, g.grads_of(vars.view_of()).view_of())
+```
+
+## What is there
+
+| Area | Contents |
+|---|---|
+| Tensors | f32; broadcasting, reductions, matmul (AVX2/FMA, threaded), 2-D conv and pooling |
+| Autograd | arithmetic, activations, matmul, shape ops, softmax, layer and RMS norm, cross entropy |
+| Models | GPT-2 and LLaMA / Mistral / Qwen2, KV cache, temperature and top-k sampling |
+| Training | AdamW, SGD with momentum, gradient clipping, cosine schedule, resume |
+| Files | safetensors (sharded too), npy/npz, PyTorch `.pt`, GGUF, ONNX |
+| Tokenizer | byte-level BPE: train, encode, decode, `tokenizer.json`, special tokens |
+| Data | CSV DataFrame: filter, sort, group-by, merge, describe, to tensor |
+| Maths | solve, inverse, determinant, Cholesky, symmetric eigen, FFT, quantile, variance |
+| GPU | matrix multiply only: OpenCL (tested) and CUDA (**never run**), Windows |
+
+Model files are treated as untrusted input: `.pt` pickles are never executed, and
+corrupt files are reported as errors.
+
+## Verified against
+
+| Check | Compares |
+|---|---|
+| parity | GPT-2, LLaMA, Qwen2 logits, loss, every gradient, cached generation with Transformers |
+| real model | SmolLM2-135M logits and greedy generation with Transformers |
+| compat | weight files read and written both ways by the official libraries |
+| onnx | PyTorch exports run by Heme; Heme's export run by ONNX Runtime |
+| data | tokenizer, DataFrame and maths with `tokenizers`, pandas, NumPy |
+
+How to run them: [docs/testing.md](docs/testing.md).
+
+## Speed
+
+Heme is slower than PyTorch. On an AMD Ryzen 5 PRO 5650U, CPU only:
+
+| Workload | Heme | PyTorch |
+|---|---|---|
+| matmul 256 | 35 GFLOP/s | 117 GFLOP/s |
+| matmul 1024 | 92 GFLOP/s | 141 GFLOP/s |
+| matmul 2048 | 118 GFLOP/s | 145 GFLOP/s |
+| training step, 3.3M parameters, batch 8x128 | 1009 ms | 381 ms |
+
+[Why, and what would help](docs/roadmap.md#speed).
+
+## Documentation
+
+- [Getting started](docs/getting-started.md)
+- [Command line](docs/cli.md)
+- [Library guide](docs/library.md)
+- [Model and file formats](docs/formats.md)
+- [Architecture](docs/architecture.md)
+- [Testing](docs/testing.md)
+- [Roadmap and limitations](docs/roadmap.md)
+- [Contributing](CONTRIBUTING.md)
+
+## For coding agents
+
+[`AGENTS.md`](AGENTS.md) covers working in this repository. Two skills ship in
+[`skills/`](skills): `heme` (using the library) and `heme-dev` (changing it).
+Copy them where your agent looks, for example `cp -r skills/* .claude/skills/`.
+[`llms.txt`](llms.txt) indexes the docs.
+
+## License
+
+[MIT](LICENSE)

@@ -1,0 +1,7 @@
+Package {
+    name: "heme_gpu"
+    version: "0.1.0"
+    deps: [Dep { name: "heme" }]
+    // The GPU drivers are loaded at run time and called through function pointers.
+    ffi: Ffi { symbols: ["LoadLibraryA", "GetProcAddress", "@indirect"] }
+}

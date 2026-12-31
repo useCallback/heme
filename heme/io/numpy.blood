@@ -1,0 +1,113 @@
+namespace heme
+
+// NumPy `.npy` and `.npz`.
+
+/// The text following `'key':` in an `.npy` header.
+fn header_value(header: str, key: str) -> str fails { FormatError } {
+    let at = header.find("'$key':") catch { NotFound { .. } => { fail FormatError { message: "npy header lacks $key" } } }
+    let start = at + key.len() + 3
+    header[start..header.len()].trim().clone()
+}
+
+pub fn parse_npy(b: [u8]) -> Tensor fails { FormatError } {
+    if b.len() < 12 || b[0] != 0x93 || b[1] != 'N' || b[5] != 'Y' { fail FormatError { message: "not an npy file" } }
+    let version = b[6]
+    let header_len = if version == 1 { std.bytes.load_u16_le(b, 8).to_u64() } else { std.bytes.load_u32_le(b, 8).to_u64() }
+    let start: u64 = if version == 1 { 10 } else { 12 }
+    if header_len > b.len() - start { fail FormatError { message: "npy header is truncated" } }
+    let header = std.text.from_utf8_slice(b[start..(start + header_len)]) catch {
+        std.Malformed { .. } => { fail FormatError { message: "npy header is not text" } }
+    }
+
+    let descr = header_value(header, "descr")?
+    let dtype = if descr.starts_with("'<f4'") {
+        "F32"
+    } else if descr.starts_with("'<f8'") {
+        "F64"
+    } else if descr.starts_with("'<f2'") {
+        "F16"
+    } else if descr.starts_with("'<i8'") {
+        "I64"
+    } else if descr.starts_with("'<i4'") {
+        "I32"
+    } else if descr.starts_with("'|u1'") {
+        "U8"
+    } else if descr.starts_with("'|i1'") {
+        "I8"
+    } else if descr.starts_with("'|b1'") {
+        "BOOL"
+    } else {
+        fail FormatError { message: "unsupported npy dtype" }
+    }
+    let fortran = header_value(header, "fortran_order")?.starts_with("True")
+
+    let text = header_value(header, "shape")?
+    let close = text.find(")") catch { NotFound { .. } => { fail FormatError { message: "bad npy shape" } } }
+    let shape: Vec<u64> = []
+    let inside = text[1..close].clone()
+    let parts = inside.split(",")
+    for i in 0..parts.len() {
+        let part = parts[i].trim()
+        if part.is_empty() { continue }
+        let n = std.num.parse_u64(part) catch { _ => { fail FormatError { message: "bad npy dimension" } } }
+        shape.push(n)
+    }
+
+    let data = decode_elements(dtype, b[(start + header_len)..b.len()], checked_numel(shape.view_of())?)?
+    if !fortran || shape.len() < 2 { return Tensor { shape, data } }
+    // Column-major: read with reversed dimensions, then reverse them back.
+    let reversed: Vec<u64> = []
+    let order: Vec<u64> = []
+    let i = shape.len()
+    while i > 0 {
+        i -= 1
+        reversed.push(shape[i])
+        order.push(i)
+    }
+    let flipped = Tensor { shape: reversed, data }
+    flipped.permute(order.view_of())
+}
+
+/// An F32 `.npy` file.
+pub fn encode_npy(t: Tensor) -> Vec<u8> {
+    let header = std.bytes.Bytes.new()
+    header.push_str("{'descr': '<f4', 'fortran_order': False, 'shape': (")
+    for i in 0..t.shape.len() {
+        header.push_u64(t.shape[i])
+        if t.shape.len() == 1 || i + 1 < t.shape.len() { header.push_str(",") }
+    }
+    header.push_str("), }")
+    while (10 + header.len() + 1) % 64 != 0 { header.push_str(" ") }
+    header.push_str("\n")
+
+    let out = std.bytes.Bytes.with_capacity(10 + header.len() + 4 * t.len())
+    out.push_byte(0x93)
+    out.push_str("NUMPY")
+    out.push_byte(1)
+    out.push_byte(0)
+    out.push_u16_le(header.len().to_u16())
+    out.push_bytes(header.view_of())
+    for i in 0..t.len() { out.push_u32_le(std.f32.to_bits(t.data[i])) }
+    std.bytes.Bytes.into_vec(move out)
+}
+
+pub fn parse_npz(b: [u8]) -> Params fails { FormatError } {
+    let entries = zip_entries(b)?
+    let out = Params.new()
+    for i in 0..entries.len() {
+        let data = zip_read(b, entries[i])?
+        let name = entries[i].name.replace(".npy", "")
+        let _ = out.add(move name, parse_npy(data.view_of())?)
+    }
+    out
+}
+
+pub fn encode_npz(params: Params) -> Vec<u8> {
+    let z = ZipWriter.new()
+    for i in 0..params.names.len() {
+        let data = encode_npy(params.tensors[i])
+        let name = "${params.names[i]}.npy"
+        z.add(name, data.view_of())
+    }
+    ZipWriter.finish(move z)
+}

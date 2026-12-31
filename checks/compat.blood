@@ -1,0 +1,52 @@
+namespace heme_checks.compat
+
+/// Compares every tensor of `got` with `prefix + name` in `want`.
+fn check(label: str, got: heme.Params, want: heme.Params, prefix: str, expected: u64) -> u64
+    needs { std.sys.Stdio } fails { std.sys.IoError } {
+    let bad: u64 = 0
+    for i in 0..got.names.len() {
+        let name = got.names[i].clone()
+        let .Some(at) = want.find("$prefix$name") else {
+            std.sys.Stdio.write_out("FAIL $label: unexpected tensor $name\n")?
+            return 1
+        }
+        if !got.tensors[i].same_shape(want.tensors[at]) {
+            std.sys.Stdio.write_out("FAIL $label: shape of $name\n")?
+            return 1
+        }
+        for k in 0..got.tensors[i].len() {
+            if got.tensors[i].data[k] != want.tensors[at].data[k] { bad += 1 }
+        }
+    }
+    let count = got.names.len()
+    if bad == 0 && count == expected {
+        std.sys.Stdio.write_out("ok $label ($count tensors, exact)\n")?
+        0
+    } else {
+        std.sys.Stdio.write_out("FAIL $label: $count of $expected tensors, $bad wrong values\n")?
+        1
+    }
+}
+
+/// Reads what `tools/compat.py make` wrote, then writes every format back.
+pub fn run() -> u8 needs { std.sys.Stdio, std.sys.Fs } fails { std.sys.IoError, heme.FormatError } {
+    let want = heme.load_weights("build/compat/reference.safetensors")?
+    let source = heme.load_weights("build/compat/in.safetensors")?
+    let failures: u64 = 0
+    failures += check("safetensors", source, want, "", 3)?
+    failures += check("npz", heme.load_weights("build/compat/stored.npz")?, want, "", 3)?
+    failures += check("npz (deflate)", heme.load_weights("build/compat/deflated.npz")?, want, "", 3)?
+    failures += check("torch.save", heme.load_weights("build/compat/in.pt")?, want, "", 5)?
+    failures += check("gguf F32/F16/Q8_0/Q4_0/Q4_1", heme.load_weights("build/compat/in.gguf")?, want, "gguf.", 5)?
+
+    let fortran = heme.parse_npy(std.sys.Fs.read("build/compat/fortran.npy")?.view_of())?
+    let one = heme.Params.new()
+    let _ = one.add("a.weight", fortran)
+    failures += check("npy (Fortran order)", one, want, "", 1)?
+
+    heme.save_safetensors("build/compat/out.safetensors", source)?
+    std.sys.Fs.write("build/compat/out.npz", heme.encode_npz(source))?
+    std.sys.Fs.write("build/compat/out.pt", heme.encode_torch(source))?
+    std.sys.Fs.write("build/compat/out.gguf", heme.encode_gguf(source, "test"))?
+    if failures == 0 { 0 } else { 1 }
+}

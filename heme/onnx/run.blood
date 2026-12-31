@@ -1,0 +1,592 @@
+namespace heme.onnx
+
+fn bad(message: str) -> heme.FormatError { heme.FormatError { message: message.clone() } }
+
+fn attr_int(n: Node, name: str, fallback: i64) -> i64 {
+    for i in 0..n.attributes.len() {
+        if n.attributes[i].name == name { return n.attributes[i].number }
+    }
+    fallback
+}
+
+fn attr_float(n: Node, name: str, fallback: f32) -> f32 {
+    for i in 0..n.attributes.len() {
+        if n.attributes[i].name == name { return n.attributes[i].real }
+    }
+    fallback
+}
+
+fn attr_text(n: Node, name: str) -> str {
+    for i in 0..n.attributes.len() {
+        if n.attributes[i].name == name { return n.attributes[i].text.clone() }
+    }
+    ""
+}
+
+fn attr_ints(n: Node, name: str) -> Vec<i64> {
+    for i in 0..n.attributes.len() {
+        if n.attributes[i].name == name { return n.attributes[i].ints.clone() }
+    }
+    []
+}
+
+/// A possibly negative axis, counted from the end.
+fn axis_of(axis: i64, rank: u64) -> u64 fails { heme.FormatError } {
+    let a = if axis < 0 { axis + rank.to_i64() } else { axis }
+    if a < 0 || a >= rank.to_i64() { fail bad("axis $axis is out of range for rank $rank") }
+    a.to_u64()
+}
+
+/// The elements of a shape or index tensor. Huge sentinels are clamped.
+fn integers(t: heme.Tensor) -> Vec<i64> {
+    let out: Vec<i64> = []
+    for i in 0..t.len() {
+        let v = std.f32.max(std.f32.min(t.data[i], 1000000000.0), -1000000000.0)
+        out.push(v.to_i64())
+    }
+    out
+}
+
+fn has(n: Node, i: u64) -> bool { i < n.inputs.len() && !n.inputs[i].is_empty() }
+
+fn input(env: Map<str, Value>, n: Node, i: u64) -> Value fails { heme.FormatError } {
+    if !has(n, i) { fail bad("${n.kind} is missing input $i") }
+    let .Some(v) = env.lookup(n.inputs[i]) else { fail bad("no value named ${n.inputs[i]}") }
+    v.dup()
+}
+
+fn reshape(t: heme.Tensor, target: [i64], allow_zero: bool) -> heme.Tensor fails { heme.FormatError } {
+    let shape: Vec<u64> = []
+    let free = Option<u64>.None
+    let known: u64 = 1
+    for i in 0..target.len() {
+        if target[i] == -1 {
+            free = .Some(i)
+            shape.push(1)
+            continue
+        }
+        let d = if target[i] == 0 && !allow_zero {
+            if i >= t.rank() { fail bad("reshape copies a missing dimension") }
+            t.shape[i]
+        } else {
+            target[i].to_u64()
+        }
+        shape.push(d)
+        known *= d
+    }
+    if free is .Some(at) {
+        if known == 0 { fail bad("cannot infer a dimension") }
+        shape[at] = t.len() / known
+    }
+    if heme.numel(shape.view_of()) != t.len() { fail bad("reshape changes the element count") }
+    t.reshape(shape.view_of())
+}
+
+/// Elementwise with broadcasting; integer division truncates.
+fn arithmetic(op: heme.Binary, a: Value, b: Value) -> Value {
+    let out = a.tensor.zip(b.tensor, op)
+    let integer = a.integer && b.integer
+    if integer && op == .Div {
+        for i in 0..out.len() { out.data[i] = out.data[i].to_i64().to_f32() }
+    }
+    Value { tensor: out, integer }
+}
+
+fn compare(a: Value, b: Value, less: bool) -> Value {
+    let shape = heme.broadcast_shape(a.tensor.shape.view_of(), b.tensor.shape.view_of())
+    let x = a.tensor.zip(heme.Tensor.zeros(shape.view_of()), .Add)
+    let y = b.tensor.zip(heme.Tensor.zeros(shape.view_of()), .Add)
+    for i in 0..x.len() {
+        let hit = if less { x.data[i] < y.data[i] } else { x.data[i] == y.data[i] }
+        x.data[i] = if hit { 1.0 } else { 0.0 }
+    }
+    Value { tensor: x, integer: true }
+}
+
+fn gather(data: heme.Tensor, indices: heme.Tensor, axis: u64) -> heme.Tensor fails { heme.FormatError } {
+    let (outer, size, inner) = heme.split_at(data.shape.view_of(), axis)
+    let shape: Vec<u64> = []
+    for i in 0..axis { shape.push(data.shape[i]) }
+    for d in indices.shape { shape.push(d) }
+    for i in (axis + 1)..data.rank() { shape.push(data.shape[i]) }
+    let ids = integers(indices)
+    let out: Vec<f32> = Vec.with_capacity<f32>(heme.numel(shape.view_of()))
+    for o in 0..outer {
+        for k in 0..ids.len() {
+            let id = if ids[k] < 0 { ids[k] + size.to_i64() } else { ids[k] }
+            if id < 0 || id >= size.to_i64() { fail bad("Gather index out of range") }
+            let base = (o * size + id.to_u64()) * inner
+            for j in 0..inner { out.push(data.data[base + j]) }
+        }
+    }
+    heme.Tensor { shape, data: out }
+}
+
+fn clamp_index(value: i64, size: i64, low: i64, high: i64) -> i64 {
+    let v = if value < 0 { value + size } else { value }
+    if v < low { low } else if v > high { high } else { v }
+}
+
+/// Keeps `start, start + step, ...` up to `end` along `axis`.
+fn slice(data: heme.Tensor, axis: u64, start: i64, end: i64, step: i64) -> heme.Tensor fails { heme.FormatError } {
+    if step == 0 { fail bad("Slice step is zero") }
+    let (outer, size, inner) = heme.split_at(data.shape.view_of(), axis)
+    let n = size.to_i64()
+    let ids: Vec<u64> = []
+    if step > 0 {
+        let at = clamp_index(start, n, 0, n)
+        let stop = clamp_index(end, n, 0, n)
+        while at < stop {
+            ids.push(at.to_u64())
+            at += step
+        }
+    } else {
+        let at = clamp_index(start, n, 0, n - 1)
+        let stop = clamp_index(end, n, -1, n - 1)
+        while at > stop {
+            ids.push(at.to_u64())
+            at += step
+        }
+    }
+    let shape = data.shape.clone()
+    shape[axis] = ids.len()
+    let out: Vec<f32> = Vec.with_capacity<f32>(outer * ids.len() * inner)
+    for o in 0..outer {
+        for id in ids {
+            let base = (o * size + id) * inner
+            for j in 0..inner { out.push(data.data[base + j]) }
+        }
+    }
+    heme.Tensor { shape, data: out }
+}
+
+fn softmax_axis(t: heme.Tensor, axis: u64, log: bool) -> heme.Tensor {
+    let r = t.rank()
+    if axis + 1 == r { return if log { t.log_softmax() } else { t.softmax() } }
+    let order: Vec<u64> = []
+    for i in 0..r { order.push(i) }
+    order[axis] = r - 1
+    order[r - 1] = axis
+    let moved = t.permute(order.view_of())
+    let done = if log { moved.log_softmax() } else { moved.softmax() }
+    done.permute(order.view_of())
+}
+
+fn reduce(n: Node, env: Map<str, Value>, mean: bool) -> Value fails { heme.FormatError } {
+    let x = input(env, n, 0)?
+    let axes = attr_ints(n, "axes")
+    if has(n, 1) { axes = integers(input(env, n, 1)?.tensor) }
+    let keep = attr_int(n, "keepdims", 1) != 0
+    let rank = x.tensor.rank()
+    let chosen: Vec<bool> = Vec.filled(rank, axes.len() == 0)
+    for a in axes { chosen[axis_of(a, rank)?] = true }
+    let t = x.tensor.dup()
+    let d = rank
+    while d > 0 {
+        d -= 1
+        if !chosen[d] { continue }
+        t = if mean { t.mean_axis(d) } else { t.sum_axis(d) }
+    }
+    if keep {
+        let shape: Vec<u64> = []
+        for i in 0..rank { shape.push(if chosen[i] { 1 } else { x.tensor.shape[i] }) }
+        t = t.reshape(shape.view_of())
+    }
+    Value { tensor: t, integer: x.integer }
+}
+
+fn window(n: Node, kernel_h: u64, kernel_w: u64) -> heme.Window fails { heme.FormatError } {
+    let strides = attr_ints(n, "strides")
+    let pads = attr_ints(n, "pads")
+    let dilations = attr_ints(n, "dilations")
+    for d in dilations {
+        if d != 1 { fail bad("dilated windows are not supported") }
+    }
+    if attr_text(n, "auto_pad").starts_with("SAME") { fail bad("auto_pad SAME is not supported") }
+    if pads.len() == 4 && (pads[0] != pads[2] || pads[1] != pads[3]) { fail bad("uneven padding is not supported") }
+    heme.Window {
+        kernel_h
+        kernel_w
+        stride_h: if strides.len() == 2 { strides[0].to_u64() } else { 1 }
+        stride_w: if strides.len() == 2 { strides[1].to_u64() } else { 1 }
+        pad_h: if pads.len() == 4 { pads[0].to_u64() } else { 0 }
+        pad_w: if pads.len() == 4 { pads[1].to_u64() } else { 0 }
+    }
+}
+
+fn pool(n: Node, env: Map<str, Value>, max: bool) -> Value fails { heme.FormatError } {
+    let x = input(env, n, 0)?
+    let kernel = attr_ints(n, "kernel_shape")
+    if kernel.len() != 2 || x.tensor.rank() != 4 { fail bad("only 2-D pooling is supported") }
+    if attr_int(n, "ceil_mode", 0) != 0 { fail bad("ceil_mode pooling is not supported") }
+    let win = window(n, kernel[0].to_u64(), kernel[1].to_u64())?
+    let padded = attr_int(n, "count_include_pad", 0) != 0
+    let how: heme.Pooling = if max { .Max } else if padded { .AverageWithPadding } else { .Average }
+    Value.from_floats(x.tensor.pool2d(win, how))
+}
+
+fn convolution(n: Node, env: Map<str, Value>) -> Value needs { std.tasks.Tasks } fails { heme.FormatError } {
+    let x = input(env, n, 0)?
+    let w = input(env, n, 1)?
+    if x.tensor.rank() != 4 || w.tensor.rank() != 4 { fail bad("only 2-D convolution is supported") }
+    let win = window(n, w.tensor.shape[2], w.tensor.shape[3])?
+    let out = x.tensor.conv2d(w.tensor, win, attr_int(n, "group", 1).to_u64())
+    if has(n, 2) {
+        let bias = input(env, n, 2)?
+        out = out.add(bias.tensor.reshape([1, bias.tensor.len(), 1, 1]))
+    }
+    Value.from_floats(out)
+}
+
+fn batch_norm(n: Node, env: Map<str, Value>) -> Value fails { heme.FormatError } {
+    let x = input(env, n, 0)?
+    let scale = input(env, n, 1)?
+    let bias = input(env, n, 2)?
+    let mean = input(env, n, 3)?
+    let variance = input(env, n, 4)?
+    let shape: Vec<u64> = Vec.filled(x.tensor.rank(), 1)
+    shape[1] = x.tensor.shape[1]
+    let dims: [u64] = shape.view_of()
+    let deviation = variance.tensor.add(heme.Tensor.scalar(attr_float(n, "epsilon", 0.00001))).map(.Sqrt)
+    let unit = x.tensor.sub(mean.tensor.reshape(dims)).div(deviation.reshape(dims))
+    Value.from_floats(unit.mul(scale.tensor.reshape(dims)).add(bias.tensor.reshape(dims)))
+}
+
+/// Computes the outputs of one node.
+fn evaluate(n: Node, env: Map<str, Value>) -> Vec<Value> needs { std.tasks.Tasks } fails { heme.FormatError } {
+    let one: Value = match n.kind {
+        "Add" => arithmetic(.Add, input(env, n, 0)?, input(env, n, 1)?)
+        "Sub" => arithmetic(.Sub, input(env, n, 0)?, input(env, n, 1)?)
+        "Mul" => arithmetic(.Mul, input(env, n, 0)?, input(env, n, 1)?)
+        "Div" => arithmetic(.Div, input(env, n, 0)?, input(env, n, 1)?)
+        "Pow" => arithmetic(.Pow, input(env, n, 0)?, input(env, n, 1)?)
+        "Max" => arithmetic(.Max, input(env, n, 0)?, input(env, n, 1)?)
+        "Min" => arithmetic(.Min, input(env, n, 0)?, input(env, n, 1)?)
+        "Equal" => compare(input(env, n, 0)?, input(env, n, 1)?, false)
+        "Less" => compare(input(env, n, 0)?, input(env, n, 1)?, true)
+        "Neg" => Value.from_floats(input(env, n, 0)?.tensor.map(.Neg))
+        "Abs" => Value.from_floats(input(env, n, 0)?.tensor.map(.Abs))
+        "Exp" => Value.from_floats(input(env, n, 0)?.tensor.map(.Exp))
+        "Log" => Value.from_floats(input(env, n, 0)?.tensor.map(.Ln))
+        "Sqrt" => Value.from_floats(input(env, n, 0)?.tensor.map(.Sqrt))
+        "Relu" => Value.from_floats(input(env, n, 0)?.tensor.map(.Relu))
+        "Tanh" => Value.from_floats(input(env, n, 0)?.tensor.map(.Tanh))
+        "Sigmoid" => Value.from_floats(input(env, n, 0)?.tensor.map(.Sigmoid))
+        "Erf" => {
+            let t = input(env, n, 0)?.tensor.dup()
+            for i in 0..t.len() { t.data[i] = std.f32.erf(t.data[i]) }
+            Value.from_floats(t)
+        }
+        "Gelu" => {
+            let t = input(env, n, 0)?.tensor.dup()
+            let approximate = attr_text(n, "approximate") == "tanh"
+            for i in 0..t.len() {
+                t.data[i] = if approximate { heme.gelu_tanh_f32(t.data[i]) } else { heme.gelu_f32(t.data[i]) }
+            }
+            Value.from_floats(t)
+        }
+        "Clip" => {
+            let t = input(env, n, 0)?.tensor.dup()
+            if has(n, 1) { t = t.zip(input(env, n, 1)?.tensor, .Max) }
+            if has(n, 2) { t = t.zip(input(env, n, 2)?.tensor, .Min) }
+            Value.from_floats(t)
+        }
+        "Identity" | "Dropout" => input(env, n, 0)?
+        "Cast" => {
+            let v = input(env, n, 0)?
+            let to = attr_int(n, "to", 1)
+            let integer = to == 2 || to == 3 || to == 6 || to == 7 || to == 9
+            let t = v.tensor.dup()
+            if integer {
+                for i in 0..t.len() {
+                    let x = t.data[i]
+                    t.data[i] = if to == 9 {
+                        if x == 0.0 { 0.0 } else { 1.0 }
+                    } else {
+                        std.f32.max(std.f32.min(x, 1.0e18), -1.0e18).to_i64().to_f32()
+                    }
+                }
+            }
+            Value { tensor: t, integer }
+        }
+        "MatMul" => {
+            let a = input(env, n, 0)?.tensor.dup()
+            let b = input(env, n, 1)?.tensor.dup()
+            let ra = a.rank()
+            let rb = b.rank()
+            if ra == 1 { a = a.reshape([1, a.len()]) }
+            if rb == 1 { b = b.reshape([b.len(), 1]) }
+            if a.shape[a.rank() - 1] != b.shape[b.rank() - 2] { fail bad("MatMul shapes do not align") }
+            let out = a.matmul(b)
+            if ra == 1 || rb == 1 {
+                let shape: Vec<u64> = []
+                for i in 0..out.rank() {
+                    if (ra == 1 && i + 2 == out.rank()) || (rb == 1 && i + 1 == out.rank()) { continue }
+                    shape.push(out.shape[i])
+                }
+                out = out.reshape(shape.view_of())
+            }
+            Value.from_floats(out)
+        }
+        "Gemm" => {
+            let a = input(env, n, 0)?.tensor.dup()
+            let b = input(env, n, 1)?.tensor.dup()
+            if attr_int(n, "transA", 0) != 0 { a = a.t() }
+            if attr_int(n, "transB", 0) != 0 { b = b.t() }
+            let out = a.matmul(b).scale(attr_float(n, "alpha", 1.0))
+            if has(n, 2) { out = out.add(input(env, n, 2)?.tensor.scale(attr_float(n, "beta", 1.0))) }
+            Value.from_floats(out)
+        }
+        "Softmax" | "LogSoftmax" => {
+            let x = input(env, n, 0)?
+            let axis = axis_of(attr_int(n, "axis", -1), x.tensor.rank())?
+            Value.from_floats(softmax_axis(x.tensor, axis, n.kind == "LogSoftmax"))
+        }
+        "Reshape" => {
+            let x = input(env, n, 0)?
+            let target = integers(input(env, n, 1)?.tensor)
+            let out = reshape(x.tensor, target.view_of(), attr_int(n, "allowzero", 0) != 0)?
+            Value { tensor: out, integer: x.integer }
+        }
+        "Flatten" => {
+            let x = input(env, n, 0)?
+            let axis = attr_int(n, "axis", 1)
+            let a = if axis < 0 { axis + x.tensor.rank().to_i64() } else { axis }
+            let front: u64 = 1
+            for i in 0..a.to_u64() { front *= x.tensor.shape[i] }
+            let back = if front == 0 { 0 } else { x.tensor.len() / front }
+            Value { tensor: x.tensor.reshape([front, back]), integer: x.integer }
+        }
+        "Transpose" => {
+            let x = input(env, n, 0)?
+            let order: Vec<u64> = []
+            for p in attr_ints(n, "perm") { order.push(p.to_u64()) }
+            if order.len() == 0 {
+                for i in 0..x.tensor.rank() { order.push(x.tensor.rank() - 1 - i) }
+            }
+            Value { tensor: x.tensor.permute(order.view_of()), integer: x.integer }
+        }
+        "Unsqueeze" | "Squeeze" => {
+            let x = input(env, n, 0)?
+            let axes = attr_ints(n, "axes")
+            if has(n, 1) { axes = integers(input(env, n, 1)?.tensor) }
+            let shape: Vec<u64> = []
+            if n.kind == "Squeeze" {
+                let drop: Vec<bool> = Vec.filled(x.tensor.rank(), false)
+                for a in axes { drop[axis_of(a, x.tensor.rank())?] = true }
+                for i in 0..x.tensor.rank() {
+                    if !(drop[i] || (axes.len() == 0 && x.tensor.shape[i] == 1)) { shape.push(x.tensor.shape[i]) }
+                }
+            } else {
+                let rank = x.tensor.rank() + axes.len()
+                let added: Vec<bool> = Vec.filled(rank, false)
+                for a in axes { added[axis_of(a, rank)?] = true }
+                let from: u64 = 0
+                for i in 0..rank {
+                    if added[i] {
+                        shape.push(1)
+                    } else {
+                        shape.push(x.tensor.shape[from])
+                        from += 1
+                    }
+                }
+            }
+            Value { tensor: x.tensor.reshape(shape.view_of()), integer: x.integer }
+        }
+        "Concat" => {
+            let parts: Vec<heme.Tensor> = []
+            let integer = true
+            for i in 0..n.inputs.len() {
+                let v = input(env, n, i)?
+                integer = integer && v.integer
+                parts.push(v.tensor.dup())
+            }
+            let axis = axis_of(attr_int(n, "axis", 0), parts[0].rank())?
+            Value { tensor: heme.concat(parts.view_of(), axis), integer }
+        }
+        "Gather" => {
+            let x = input(env, n, 0)?
+            let ids = input(env, n, 1)?
+            let axis = axis_of(attr_int(n, "axis", 0), x.tensor.rank())?
+            Value { tensor: gather(x.tensor, ids.tensor, axis)?, integer: x.integer }
+        }
+        "Slice" => {
+            let x = input(env, n, 0)?
+            let starts = if has(n, 1) { integers(input(env, n, 1)?.tensor) } else { attr_ints(n, "starts") }
+            let ends = if has(n, 2) { integers(input(env, n, 2)?.tensor) } else { attr_ints(n, "ends") }
+            let axes = if has(n, 3) { integers(input(env, n, 3)?.tensor) } else { attr_ints(n, "axes") }
+            let steps = if has(n, 4) { integers(input(env, n, 4)?.tensor) } else { [] }
+            let t = x.tensor.dup()
+            for i in 0..starts.len() {
+                let axis = axis_of(if axes.len() > 0 { axes[i] } else { i.to_i64() }, t.rank())?
+                t = slice(t, axis, starts[i], ends[i], if steps.len() > 0 { steps[i] } else { 1 })?
+            }
+            Value { tensor: t, integer: x.integer }
+        }
+        "Split" => {
+            let x = input(env, n, 0)?
+            let axis = axis_of(attr_int(n, "axis", 0), x.tensor.rank())?
+            let sizes = attr_ints(n, "split")
+            if has(n, 1) { sizes = integers(input(env, n, 1)?.tensor) }
+            if sizes.len() == 0 {
+                let count = n.outputs.len()
+                let chunk = (x.tensor.shape[axis] + count - 1) / count
+                let left = x.tensor.shape[axis]
+                for _i in 0..count {
+                    let size = if left < chunk { left } else { chunk }
+                    sizes.push(size.to_i64())
+                    left -= size
+                }
+            }
+            let out: Vec<Value> = []
+            let at: u64 = 0
+            for s in sizes {
+                out.push(Value { tensor: x.tensor.narrow(axis, at, at + s.to_u64()), integer: x.integer })
+                at += s.to_u64()
+            }
+            return out
+        }
+        "Shape" => {
+            let x = input(env, n, 0)?
+            let rank = x.tensor.rank().to_i64()
+            let start = clamp_index(attr_int(n, "start", 0), rank, 0, rank)
+            let end = clamp_index(attr_int(n, "end", rank), rank, 0, rank)
+            let dims: Vec<u64> = []
+            for i in start.to_u64()..end.to_u64() { dims.push(x.tensor.shape[i]) }
+            Value.from_ids([dims.len()], dims.view_of())
+        }
+        "Constant" => constant(n)?
+        "ConstantOfShape" => {
+            let dims = integers(input(env, n, 0)?.tensor)
+            let shape: Vec<u64> = []
+            for d in dims { shape.push(d.to_u64()) }
+            let fill: f32 = 0.0
+            let integer = false
+            for i in 0..n.attributes.len() {
+                if n.attributes[i].tensor is .Some(v) {
+                    fill = v.tensor.data[0]
+                    integer = v.integer
+                }
+            }
+            Value { tensor: heme.Tensor.full(shape.view_of(), fill), integer }
+        }
+        "Range" => {
+            let start = input(env, n, 0)?
+            let limit = input(env, n, 1)?.tensor.item()
+            let delta = input(env, n, 2)?.tensor.item()
+            if delta == 0.0 { fail bad("Range delta is zero") }
+            let data: Vec<f32> = []
+            let x = start.tensor.item()
+            while (delta > 0.0 && x < limit) || (delta < 0.0 && x > limit) {
+                data.push(x)
+                x += delta
+            }
+            let count = data.len()
+            Value { tensor: heme.Tensor.from_vec([count], data), integer: start.integer }
+        }
+        "Expand" => {
+            let x = input(env, n, 0)?
+            let shape: Vec<u64> = []
+            for d in integers(input(env, n, 1)?.tensor) { shape.push(d.to_u64()) }
+            Value { tensor: x.tensor.zip(heme.Tensor.ones(shape.view_of()), .Mul), integer: x.integer }
+        }
+        "Where" => {
+            let c = input(env, n, 0)?
+            let a = input(env, n, 1)?
+            let b = input(env, n, 2)?
+            let shape = heme.broadcast_shape(a.tensor.shape.view_of(), b.tensor.shape.view_of())
+            shape = heme.broadcast_shape(shape.view_of(), c.tensor.shape.view_of())
+            let zero = heme.Tensor.zeros(shape.view_of())
+            let cond = c.tensor.zip(zero, .Add)
+            let x = a.tensor.zip(zero, .Add)
+            let y = b.tensor.zip(zero, .Add)
+            for i in 0..x.len() {
+                if cond.data[i] == 0.0 { x.data[i] = y.data[i] }
+            }
+            Value { tensor: x, integer: a.integer && b.integer }
+        }
+        "ReduceMean" => reduce(n, env, true)?
+        "ReduceSum" => reduce(n, env, false)?
+        "LayerNormalization" => {
+            let x = input(env, n, 0)?
+            let scale = input(env, n, 1)?
+            let axis = axis_of(attr_int(n, "axis", -1), x.tensor.rank())?
+            if axis + 1 != x.tensor.rank() { fail bad("LayerNormalization over several axes is not supported") }
+            let width = x.tensor.shape[axis]
+            let bias = if has(n, 2) { input(env, n, 2)?.tensor.dup() } else { heme.Tensor.zeros([width]) }
+            let eps = attr_float(n, "epsilon", 0.00001)
+            let out = x.tensor.dup()
+            for row in 0..(out.len() / width) {
+                let (mean, inverse) = heme.row_stats(x.tensor.data.view_of(), row * width, width, eps)
+                for j in 0..width {
+                    let unit = (x.tensor.data[row * width + j] - mean) * inverse
+                    out.data[row * width + j] = unit * scale.tensor.data[j] + bias.data[j]
+                }
+            }
+            Value.from_floats(out)
+        }
+        "Conv" => convolution(n, env)?
+        "MaxPool" => pool(n, env, true)?
+        "AveragePool" => pool(n, env, false)?
+        "GlobalAveragePool" => {
+            let x = input(env, n, 0)?
+            if x.tensor.rank() != 4 { fail bad("only 2-D pooling is supported") }
+            let win = heme.Window { kernel_h: x.tensor.shape[2], kernel_w: x.tensor.shape[3] }
+            Value.from_floats(x.tensor.pool2d(win, .Average))
+        }
+        "BatchNormalization" => batch_norm(n, env)?
+        _ => fail bad("unsupported ONNX operator ${n.kind}")
+    }
+    let out: Vec<Value> = []
+    out.push(one)
+    out
+}
+
+fn constant(n: Node) -> Value fails { heme.FormatError } {
+    for i in 0..n.attributes.len() {
+        let name = n.attributes[i].name.clone()
+        if n.attributes[i].tensor is .Some(v) { return v.dup() }
+        if name == "value_float" { return Value.from_floats(heme.Tensor.scalar(n.attributes[i].real)) }
+        if name == "value_int" {
+            return Value { tensor: heme.Tensor.scalar(n.attributes[i].number.to_f32()), integer: true }
+        }
+        if name == "value_floats" {
+            let data = n.attributes[i].floats.clone()
+            let count = data.len()
+            return Value.from_floats(heme.Tensor.from_vec([count], data))
+        }
+        if name == "value_ints" {
+            let data: Vec<f32> = []
+            for x in n.attributes[i].ints { data.push(x.to_f32()) }
+            let count = data.len()
+            return Value { tensor: heme.Tensor.from_vec([count], data), integer: true }
+        }
+    }
+    fail bad("Constant without a value")
+}
+
+/// Runs the graph. `feeds[i]` is the value of input `model.inputs[i]`.
+pub fn Model.run(model: Model, feeds: [Value]) -> Vec<Value> needs { std.tasks.Tasks } fails { heme.FormatError } {
+    if feeds.len() != model.inputs.len() { fail bad("the model takes ${model.inputs.len()} inputs") }
+    let env = Map.new<str, Value>()
+    let names = model.constants.keys_view()
+    for i in 0..names.len() {
+        let .Some(v) = model.constants.lookup(names[i]) else { continue }
+        env.insert(names[i].clone(), v.dup())
+    }
+    for i in 0..feeds.len() { env.insert(model.inputs[i].clone(), feeds[i].dup()) }
+    for i in 0..model.nodes.len() {
+        let results = evaluate(model.nodes[i], env)?
+        let k: u64 = 0
+        for r in move results {
+            if k < model.nodes[i].outputs.len() { env.insert(model.nodes[i].outputs[k].clone(), r) }
+            k += 1
+        }
+    }
+    let out: Vec<Value> = []
+    for i in 0..model.outputs.len() {
+        let .Some(v) = env.lookup(model.outputs[i]) else { fail bad("no output named ${model.outputs[i]}") }
+        out.push(v.dup())
+    }
+    out
+}

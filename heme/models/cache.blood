@@ -1,0 +1,43 @@
+namespace heme
+
+/// The keys and values attention has already computed, one pair per layer, so
+/// each new token costs one position instead of the whole prefix.
+pub struct KvCache {
+    pub keys: Vec<Tensor>
+    pub values: Vec<Tensor>
+    /// Positions held.
+    pub length: u64
+    /// Training passes turn this off, so nothing is copied.
+    pub keep: bool
+}
+
+pub fn KvCache.new() -> KvCache { KvCache { keys: [], values: [], length: 0, keep: true } }
+
+/// A cache that stays empty, for a forward pass over whole sequences.
+pub fn KvCache.disabled() -> KvCache { KvCache { keys: [], values: [], length: 0, keep: false } }
+
+/// Forgets every cached position.
+pub fn KvCache.clear(mut c: KvCache) {
+    c.keys.clear()
+    c.values.clear()
+    c.length = 0
+}
+
+/// Returns layer `layer`'s keys and values with the new ones appended along
+/// the time axis of `[batch, heads, time, head]`, and remembers the result.
+pub fn KvCache.extend(mut c: KvCache, mut g: Graph, layer: u64, k: Var, v: Var) -> (Var, Var) {
+    if !c.keep { return (k, v) }
+    if c.length == 0 {
+        assert c.keys.len() == layer
+        c.keys.push(g.values[k.id].dup())
+        c.values.push(g.values[v.id].dup())
+        return (k, v)
+    }
+    let old_keys = g.input(c.keys[layer].dup())
+    let old_values = g.input(c.values[layer].dup())
+    let all_keys = g.concat([old_keys, k], 2)
+    let all_values = g.concat([old_values, v], 2)
+    c.keys[layer] = g.values[all_keys.id].dup()
+    c.values[layer] = g.values[all_values.id].dup()
+    (all_keys, all_values)
+}

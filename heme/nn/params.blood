@@ -1,0 +1,44 @@
+namespace heme
+
+/// The trainable tensors of a model, by name (a `state_dict`).
+pub struct Params {
+    pub names: Vec<str>
+    pub tensors: Vec<Tensor>
+}
+
+pub fn Params.new() -> Params { Params { names: [], tensors: [] } }
+
+/// Adds a tensor and returns its index.
+pub fn Params.add(mut p: Params, move name: str, move t: Tensor) -> u64 {
+    p.names.push(name)
+    p.tensors.push(t)
+    p.tensors.len() - 1
+}
+
+pub fn Params.find(p: Params, name: str) -> Option<u64> {
+    for i in 0..p.names.len() {
+        if p.names[i] == name { return Option.Some(i) }
+    }
+    Option.None
+}
+
+/// Total number of scalar weights.
+pub fn Params.count(p: Params) -> u64 {
+    let n: u64 = 0
+    for i in 0..p.tensors.len() { n += p.tensors[i].len() }
+    n
+}
+
+/// Records every parameter in `g`. Element `i` of the result is parameter `i`.
+pub fn Params.bind(p: Params, mut g: Graph) -> Vec<Var> {
+    let vars: Vec<Var> = []
+    for i in 0..p.tensors.len() { vars.push(g.param(p.tensors[i].dup())) }
+    vars
+}
+
+/// Like [[Params.bind]] for inference: no gradients are tracked.
+pub fn Params.freeze(p: Params, mut g: Graph) -> Vec<Var> {
+    let vars: Vec<Var> = []
+    for i in 0..p.tensors.len() { vars.push(g.input(p.tensors[i].dup())) }
+    vars
+}

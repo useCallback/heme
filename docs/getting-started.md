@@ -1,0 +1,71 @@
+# Getting started
+
+## Requirements
+
+| Platform | Needs |
+|---|---|
+| Linux x86-64 | Blood 0.0.28, Clang 16+, a CPU with AVX2 (Haswell, Zen or newer) |
+| Windows 10/11 x86-64 | Blood 0.0.28, LLVM (`clang`, `lld-link`), MSVC Build Tools and Windows SDK |
+
+macOS and ARM have not been tried. The GPU package is Windows only.
+
+## Install Blood
+
+Linux:
+
+```sh
+curl -fsSL https://blood-lang.org/install.sh | sh
+export PATH="$HOME/.blood/bin:$PATH"
+```
+
+Windows: follow Blood's
+[Windows guide](https://github.com/anomalyco/blood/blob/main/docs/windows-bootstrap.md).
+If `clang` is not on `PATH`, set `BLOOD_CC` to the full path of `clang.exe`.
+
+Check with `blood --version`.
+
+## Build Heme
+
+```sh
+git clone https://github.com/useCallback/heme
+cd heme
+blood test                              # library tests, no Python needed
+blood build heme_cli.main -o build/heme # add .exe on Windows
+```
+
+`scripts/install.sh` and `scripts/install.ps1` build the command and copy it to
+`~/.local/bin` (`%LOCALAPPDATA%\heme\bin` on Windows). Set `PREFIX` to change it.
+
+## First model
+
+```sh
+heme train some-text.txt my-model 300
+heme generate my-model "The " 60
+```
+
+`train` needs at least 66 tokens of text; a few hundred kilobytes gives more
+interesting results. The model is small (4 layers, width 128, context 64), so
+expect text with the flavour of your input rather than sense.
+
+`my-model` is a Hugging Face directory:
+
+```python
+from transformers import AutoModelForCausalLM, PreTrainedTokenizerFast
+model = AutoModelForCausalLM.from_pretrained("my-model")
+tokenizer = PreTrainedTokenizerFast(tokenizer_file="my-model/tokenizer.json")
+```
+
+## Examples
+
+```sh
+blood run heme_examples.autograd.main    # fit a line with autograd and SGD
+blood run heme_examples.dataframe.main   # CSV, group-by, sort, to tensor
+blood run heme_examples.char_gpt.main    # train a character-level GPT
+```
+
+## Troubleshooting
+
+- **A build fails but the old program still runs.** Look for `ok: built` before
+  trusting a binary.
+- **`cannot find clang`**: set `BLOOD_CC`.
+- **Illegal instruction**: the CPU lacks AVX2.

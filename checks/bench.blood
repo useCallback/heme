@@ -1,0 +1,48 @@
+namespace heme_checks.bench
+
+fn time_matmul(n: u64, reps: u64) needs { std.tasks.Tasks, std.sys.Stdio, std.sys.Clock } fails { std.sys.IoError } {
+    let rng = heme.Rng.new(1)
+    let a = heme.Tensor.randn([n, n], 1.0, mut rng)
+    let b = heme.Tensor.randn([n, n], 1.0, mut rng)
+    let timer = std.time.Timer.start()
+    let check: f32 = 0.0
+    for _r in 0..reps { check += a.matmul(b).data[0] }
+    let ms = timer.elapsed_ms().to_f64() / reps.to_f64()
+    let gflops = 2.0 * n.to_f64() * n.to_f64() * n.to_f64() / (ms * 1000000.0)
+    std.sys.Stdio.write_out("matmul $n: $ms ms, $gflops GFLOP/s ($check)\n")?
+}
+
+/// Matrix multiply and one GPT training step, timed.
+pub fn run() needs { std.tasks.Tasks, std.sys.Stdio, std.sys.Clock } fails { std.sys.IoError } {
+    time_matmul(256, 20)?
+    time_matmul(1024, 5)?
+    time_matmul(2048, 2)?
+
+    let model = heme.Gpt.new(.{ vocab: 512, context: 128, width: 256, heads: 8, layers: 4 }, 1)
+    let opt = heme.AdamW.new(model.params, 0.001)
+    let rng = heme.Rng.new(2)
+    let tokens: Vec<u64> = []
+    let targets: Vec<u64> = []
+    for _i in 0..(8 * 128u64) {
+        tokens.push(rng.below(512))
+        targets.push(rng.below(512))
+    }
+    let timer = std.time.Timer.start()
+    let forward: u64 = 0
+    let backward: u64 = 0
+    for _step in 0..10u64 {
+        let phase = std.time.Timer.start()
+        let g = heme.Graph.new()
+        let vars = model.params.bind(mut g)
+        let logits = model.forward(mut g, vars.view_of(), tokens.view_of(), 8)
+        let loss = g.cross_entropy(logits, targets.view_of())
+        forward += phase.elapsed_ms()
+        let back = std.time.Timer.start()
+        g.backward(loss)
+        backward += back.elapsed_ms()
+        let grads = g.grads_of(vars.view_of())
+        opt.step(mut model.params, grads.view_of())
+    }
+    let ms = timer.elapsed_ms() / 10
+    std.sys.Stdio.write_out("train step (${model.params.count()} params, batch 8x128): $ms ms (forward ${forward / 10}, backward ${backward / 10})\n")?
+}

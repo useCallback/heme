@@ -1,0 +1,320 @@
+namespace heme.onnx
+
+const OPSET: u64 = 20
+
+/// Writes the part of an autograd graph that leads to `output` as an ONNX model.
+struct Exporter {
+    nodes: std.bytes.Bytes
+    initializers: std.bytes.Bytes
+    constants: u64
+}
+
+/// A `TensorProto`. `integer` writes INT64, otherwise FLOAT.
+fn tensor_proto(name: str, t: heme.Tensor, integer: bool) -> std.bytes.Bytes {
+    let p = std.bytes.Bytes.new()
+    for d in t.shape { heme.put_number(mut p, 1, d) }
+    heme.put_number(mut p, 2, if integer { 7 } else { 1 })
+    heme.put_string(mut p, 8, name)
+    let raw = std.bytes.Bytes.with_capacity(t.len() * (if integer { 8 } else { 4 }))
+    for i in 0..t.len() {
+        if integer {
+            raw.push_u64_le(t.data[i].to_i64().to_u64())
+        } else {
+            raw.push_u32_le(std.f32.to_bits(t.data[i]))
+        }
+    }
+    heme.put_bytes(mut p, 9, raw.view_of())
+    p
+}
+
+fn Exporter.initializer(mut e: Exporter, name: str, t: heme.Tensor, integer: bool) {
+    let proto = tensor_proto(name, t, integer)
+    heme.put_bytes(mut e.initializers, 5, proto.view_of())
+}
+
+/// Adds an unnamed constant and returns its name.
+fn Exporter.constant(mut e: Exporter, t: heme.Tensor, integer: bool) -> str {
+    let name = "const_${e.constants}"
+    e.constants += 1
+    e.initializer(name, t, integer)
+    name
+}
+
+fn Exporter.ints(mut e: Exporter, values: [u64]) -> str {
+    let data: Vec<f32> = []
+    for v in values { data.push(v.to_f32()) }
+    let count = data.len()
+    e.constant(heme.Tensor.from_vec([count], data), true)
+}
+
+fn int_attribute(name: str, value: i64) -> std.bytes.Bytes {
+    let a = std.bytes.Bytes.new()
+    heme.put_string(mut a, 1, name)
+    heme.put_number(mut a, 3, value.to_u64())
+    heme.put_number(mut a, 20, 2)
+    a
+}
+
+fn ints_attribute(name: str, values: [u64]) -> std.bytes.Bytes {
+    let a = std.bytes.Bytes.new()
+    heme.put_string(mut a, 1, name)
+    for v in values { heme.put_number(mut a, 8, v) }
+    heme.put_number(mut a, 20, 7)
+    a
+}
+
+fn float_attribute(name: str, value: f32) -> std.bytes.Bytes {
+    let a = std.bytes.Bytes.new()
+    heme.put_string(mut a, 1, name)
+    heme.put_varint(mut a, (2 << 3) | 5)
+    a.push_u32_le(std.f32.to_bits(value))
+    heme.put_number(mut a, 20, 1)
+    a
+}
+
+fn text_attribute(name: str, value: str) -> std.bytes.Bytes {
+    let a = std.bytes.Bytes.new()
+    heme.put_string(mut a, 1, name)
+    heme.put_string(mut a, 4, value)
+    heme.put_number(mut a, 20, 3)
+    a
+}
+
+fn Exporter.node(mut e: Exporter, kind: str, inputs: [str], output: str, attributes: [std.bytes.Bytes]) {
+    let n = std.bytes.Bytes.new()
+    for i in 0..inputs.len() { heme.put_string(mut n, 1, inputs[i]) }
+    heme.put_string(mut n, 2, output)
+    heme.put_string(mut n, 3, output)
+    heme.put_string(mut n, 4, kind)
+    for i in 0..attributes.len() { heme.put_bytes(mut n, 5, attributes[i].view_of()) }
+    heme.put_bytes(mut e.nodes, 1, n.view_of())
+}
+
+fn value_info(name: str, shape: [u64], integer: bool) -> std.bytes.Bytes {
+    let dims = std.bytes.Bytes.new()
+    for d in shape {
+        let dim = std.bytes.Bytes.new()
+        heme.put_number(mut dim, 1, d)
+        heme.put_bytes(mut dims, 1, dim.view_of())
+    }
+    let tensor = std.bytes.Bytes.new()
+    heme.put_number(mut tensor, 1, if integer { 7 } else { 1 })
+    heme.put_bytes(mut tensor, 2, dims.view_of())
+    let kind = std.bytes.Bytes.new()
+    heme.put_bytes(mut kind, 1, tensor.view_of())
+    let info = std.bytes.Bytes.new()
+    heme.put_string(mut info, 1, name)
+    heme.put_bytes(mut info, 2, kind.view_of())
+    info
+}
+
+fn parents(op: heme.Op) -> Vec<u64> {
+    let out: Vec<u64> = []
+    match op {
+        .Leaf => {}
+        .Zip(_, a, b) | .MatMul(a, b) => {
+            out.push(a)
+            out.push(b)
+        }
+        .Map(_, a) | .Scale(_, a) | .Permute(_, a) | .Gather(_, a) | .Nll(_, a) => out.push(a)
+        .GeluTanh(a) | .Reshape(a) | .Sum(a) | .Mean(a) | .Softmax(a) | .LogSoftmax(a) | .CausalMask(a) => out.push(a)
+        .Narrow(_, _, a) => out.push(a)
+        .Concat(ids, _) => {
+            for id in ids { out.push(id) }
+        }
+        .RmsNorm(_, x, w) => {
+            out.push(x)
+            out.push(w)
+        }
+        .LayerNorm(_, x, w, b) => {
+            out.push(x)
+            out.push(w)
+            out.push(b)
+        }
+    }
+    out
+}
+
+/// How to present an autograd graph as a model.
+pub struct ExportSpec {
+    /// Parameter leaves, in the order of `names`.
+    pub params: Vec<heme.Var>
+    pub names: Vec<str>
+    /// Embedding lookups whose ids become integer model inputs, with their shapes.
+    pub id_inputs: Vec<heme.Var>
+    pub id_names: Vec<str>
+    pub id_shapes: Vec<Vec<u64>>
+}
+
+/// Encodes the model computing `output`.
+pub fn export(g: heme.Graph, output: heme.Var, spec: ExportSpec) -> Vec<u8> fails { heme.FormatError } {
+    let needed: Vec<bool> = Vec.filled(output.id + 1, false)
+    needed[output.id] = true
+    let i = output.id + 1
+    while i > 0 {
+        i -= 1
+        if !needed[i] { continue }
+        for p in parents(g.ops[i]) { needed[p] = true }
+    }
+
+    let e = Exporter { nodes: std.bytes.Bytes.new(), initializers: std.bytes.Bytes.new(), constants: 0 }
+    let names: Vec<str> = []
+    for id in 0..(output.id + 1) { names.push("v$id") }
+    for k in 0..spec.params.len() {
+        let id = spec.params[k].id
+        if id <= output.id { names[id] = spec.names[k].clone() }
+    }
+    names[output.id] = "output"
+
+    let inputs = std.bytes.Bytes.new()
+    for k in 0..spec.id_inputs.len() {
+        let info = value_info(spec.id_names[k], spec.id_shapes[k].view_of(), true)
+        heme.put_bytes(mut inputs, 11, info.view_of())
+    }
+
+    for id in 0..(output.id + 1) {
+        if !needed[id] { continue }
+        let out = names[id].clone()
+        let from: Vec<str> = []
+        for p in parents(g.ops[id]) { from.push(names[p].clone()) }
+        match g.ops[id] {
+            .Leaf => e.initializer(out, g.values[id], false)
+            .Zip(kind, _, _) => {
+                let op = match kind {
+                    .Add => "Add"
+                    .Sub => "Sub"
+                    .Mul => "Mul"
+                    .Div => "Div"
+                    .Pow => "Pow"
+                    .Max => "Max"
+                    .Min => "Min"
+                }
+                e.node(op, from.view_of(), out, [])
+            }
+            .Map(kind, _) => {
+                if kind == .Silu {
+                    let gate = "${out}_gate"
+                    e.node("Sigmoid", from.view_of(), gate, [])
+                    e.node("Mul", [from[0].clone(), gate], out, [])
+                } else {
+                    let op = match kind {
+                        .Neg => "Neg"
+                        .Exp => "Exp"
+                        .Ln => "Log"
+                        .Sqrt => "Sqrt"
+                        .Abs => "Abs"
+                        .Relu => "Relu"
+                        .Gelu => "Gelu"
+                        .Tanh => "Tanh"
+                        .Sigmoid => "Sigmoid"
+                        .Silu => "Identity"
+                    }
+                    e.node(op, from.view_of(), out, [])
+                }
+            }
+            .GeluTanh(_) => e.node("Gelu", from.view_of(), out, [text_attribute("approximate", "tanh")])
+            .Scale(factor, _) => {
+                let k = e.constant(heme.Tensor.scalar(factor), false)
+                e.node("Mul", [from[0].clone(), k], out, [])
+            }
+            .MatMul(_, _) => e.node("MatMul", from.view_of(), out, [])
+            .Permute(order, _) => e.node("Transpose", from.view_of(), out, [ints_attribute("perm", order.view_of())])
+            .Reshape(_) => {
+                let shape = e.ints(g.values[id].shape.view_of())
+                e.node("Reshape", [from[0].clone(), shape], out, [])
+            }
+            .Narrow(axis, start, _) => {
+                let starts = e.ints([start])
+                let ends = e.ints([start + g.values[id].shape[axis]])
+                let axes = e.ints([axis])
+                e.node("Slice", [from[0].clone(), starts, ends, axes], out, [])
+            }
+            .Concat(_, axis) => e.node("Concat", from.view_of(), out, [int_attribute("axis", axis.to_i64())])
+            .Gather(ids, table) => {
+                let source = Option<u64>.None
+                for k in 0..spec.id_inputs.len() {
+                    if spec.id_inputs[k].id == id { source = .Some(k) }
+                }
+                if source is .Some(k) {
+                    // Ids arrive shaped; look them up flattened.
+                    let flat = "${out}_ids"
+                    let shape = e.ints([ids.len()])
+                    e.node("Reshape", [spec.id_names[k].clone(), shape], flat, [])
+                    e.node("Gather", [from[0].clone(), flat], out, [int_attribute("axis", 0)])
+                } else {
+                    let constant = e.ints(ids.view_of())
+                    e.node("Gather", [from[0].clone(), constant], out, [int_attribute("axis", 0)])
+                }
+            }
+            .Sum(_) => e.node("ReduceSum", from.view_of(), out, [int_attribute("keepdims", 0)])
+            .Mean(_) => e.node("ReduceMean", from.view_of(), out, [int_attribute("keepdims", 0)])
+            .Softmax(_) => e.node("Softmax", from.view_of(), out, [int_attribute("axis", -1)])
+            .LogSoftmax(_) => e.node("LogSoftmax", from.view_of(), out, [int_attribute("axis", -1)])
+            .CausalMask(_) => {
+                let rank = g.values[id].rank()
+                let mask = heme.Tensor.zeros([g.values[id].shape[rank - 2], g.values[id].shape[rank - 1]])
+                heme.mask_future(mut mask, -1000000000.0)
+                let constant = e.constant(mask, false)
+                e.node("Add", [from[0].clone(), constant], out, [])
+            }
+            .RmsNorm(eps, _, _) => {
+                let square = "${out}_square"
+                let mean = "${out}_mean"
+                let shifted = "${out}_shifted"
+                let root = "${out}_root"
+                let unit = "${out}_unit"
+                let axis = e.constant(heme.Tensor.full([1], -1.0), true)
+                let epsilon = e.constant(heme.Tensor.scalar(eps), false)
+                e.node("Mul", [from[0].clone(), from[0].clone()], square, [])
+                e.node("ReduceMean", [square, axis], mean, [int_attribute("keepdims", 1)])
+                e.node("Add", [mean, epsilon], shifted, [])
+                e.node("Sqrt", [shifted], root, [])
+                e.node("Div", [from[0].clone(), root], unit, [])
+                e.node("Mul", [unit, from[1].clone()], out, [])
+            }
+            .LayerNorm(eps, _, _, _) =>
+                e.node("LayerNormalization", from.view_of(), out,
+                    [int_attribute("axis", -1), float_attribute("epsilon", eps)])
+            .Nll(_, _) => fail heme.FormatError { message: "a loss cannot be exported; pass the logits" }
+        }
+    }
+
+    let graph = std.bytes.Bytes.new()
+    graph.push_bytes(e.nodes.view_of())
+    heme.put_string(mut graph, 2, "heme")
+    graph.push_bytes(e.initializers.view_of())
+    graph.push_bytes(inputs.view_of())
+    let result = value_info("output", g.values[output.id].shape.view_of(), false)
+    heme.put_bytes(mut graph, 12, result.view_of())
+
+    let opset = std.bytes.Bytes.new()
+    heme.put_string(mut opset, 1, "")
+    heme.put_number(mut opset, 2, OPSET)
+
+    let model = std.bytes.Bytes.new()
+    heme.put_number(mut model, 1, 9)
+    heme.put_string(mut model, 2, "heme")
+    heme.put_bytes(mut model, 7, graph.view_of())
+    heme.put_bytes(mut model, 8, opset.view_of())
+    std.bytes.Bytes.into_vec(move model)
+}
+
+/// A GPT as ONNX with input `input_ids` `[batch, time]` and output logits `[batch * time, vocab]`.
+pub fn export_gpt(m: heme.Gpt, batch: u64, time: u64) -> Vec<u8> needs { std.tasks.Tasks } fails { heme.FormatError } {
+    let g = heme.Graph.new()
+    let vars = m.params.freeze(mut g)
+    let tokens: Vec<u64> = Vec.filled(batch * time, 0)
+    // The first node the forward pass adds is the token lookup.
+    let lookup = heme.Var { id: g.values.len() }
+    let logits = m.forward(mut g, vars.view_of(), tokens.view_of(), batch)
+    let names: Vec<str> = []
+    for i in 0..m.params.names.len() { names.push(m.params.names[i].clone()) }
+    let shape: Vec<u64> = [batch, time].to_vec()
+    export(g, logits, ExportSpec {
+        params: vars
+        names
+        id_inputs: [lookup].to_vec()
+        id_names: ["input_ids"].to_vec()
+        id_shapes: [shape].to_vec()
+    })?
+}

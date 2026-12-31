@@ -1,0 +1,191 @@
+namespace heme
+
+// The subset of ZIP used by `.npz` and PyTorch `.pt` files, including ZIP64.
+
+pub struct ZipEntry {
+    pub name: str
+    pub method: u16
+    pub compressed: u64
+    pub size: u64
+    /// Offset of the local file header.
+    pub at: u64
+}
+
+fn u16_at(b: [u8], at: u64) -> u64 fails { FormatError } {
+    if at + 2 > b.len() { fail FormatError { message: "zip is truncated" } }
+    std.bytes.load_u16_le(b, at).to_u64()
+}
+
+fn u32_at(b: [u8], at: u64) -> u64 fails { FormatError } {
+    if at + 4 > b.len() { fail FormatError { message: "zip is truncated" } }
+    std.bytes.load_u32_le(b, at).to_u64()
+}
+
+fn u64_at(b: [u8], at: u64) -> u64 fails { FormatError } {
+    if b.len() < 8 || at > b.len() - 8 { fail FormatError { message: "zip is truncated" } }
+    std.bytes.load_u64_le(b, at)
+}
+
+fn text_at(b: [u8], at: u64, len: u64) -> str fails { FormatError } {
+    if at > b.len() || len > b.len() - at { fail FormatError { message: "zip is truncated" } }
+    let out = std.text.from_utf8_slice(b[at..(at + len)]) catch {
+        std.Malformed { .. } => { fail FormatError { message: "name is not UTF-8" } }
+    }
+    out
+}
+
+/// The central directory.
+pub fn zip_entries(b: [u8]) -> Vec<ZipEntry> fails { FormatError } {
+    if b.len() < 22 { fail FormatError { message: "not a zip file" } }
+    let end = b.len() - 22
+    loop {
+        if u32_at(b, end)? == 0x06054b50 { break }
+        if end == 0 || b.len() - end > 65558 { fail FormatError { message: "not a zip file" } }
+        end -= 1
+    }
+    let count = u16_at(b, end + 10)?
+    let start = u32_at(b, end + 16)?
+    if (count == 0xffff || start == 0xffffffff) && end >= 20 && u32_at(b, end - 20)? == 0x07064b50 {
+        let big = u64_at(b, end - 12)?
+        if big > b.len() { fail FormatError { message: "bad zip64 directory" } }
+        count = u64_at(b, big + 32)?
+        start = u64_at(b, big + 48)?
+    }
+    let out: Vec<ZipEntry> = []
+    if start > b.len() { fail FormatError { message: "bad zip directory offset" } }
+    let at = start
+    for _i in 0..count {
+        if u32_at(b, at)? != 0x02014b50 { fail FormatError { message: "bad zip directory" } }
+        let method = u16_at(b, at + 10)?.to_u16()
+        let compressed = u32_at(b, at + 20)?
+        let size = u32_at(b, at + 24)?
+        let name_len = u16_at(b, at + 28)?
+        let extra_len = u16_at(b, at + 30)?
+        let comment_len = u16_at(b, at + 32)?
+        let local = u32_at(b, at + 42)?
+        let name = text_at(b, at + 46, name_len)?
+        // ZIP64 extra field: the values that overflowed, in this order.
+        let extra = at + 46 + name_len
+        while extra + 4 <= at + 46 + name_len + extra_len {
+            let id = u16_at(b, extra)?
+            let len = u16_at(b, extra + 2)?
+            if id == 1 {
+                let field = extra + 4
+                if size == 0xffffffff {
+                    size = u64_at(b, field)?
+                    field += 8
+                }
+                if compressed == 0xffffffff {
+                    compressed = u64_at(b, field)?
+                    field += 8
+                }
+                if local == 0xffffffff { local = u64_at(b, field)? }
+            }
+            extra += 4 + len
+        }
+        out.push(ZipEntry { name, method, compressed, size, at: local })
+        at += 46 + name_len + extra_len + comment_len
+    }
+    out
+}
+
+/// The uncompressed bytes of one entry.
+pub fn zip_read(b: [u8], entry: ZipEntry) -> Vec<u8> fails { FormatError } {
+    if entry.at > b.len() || u32_at(b, entry.at)? != 0x04034b50 { fail FormatError { message: "bad zip entry" } }
+    let start = entry.at + 30 + u16_at(b, entry.at + 26)? + u16_at(b, entry.at + 28)?
+    if start > b.len() || entry.compressed > b.len() - start { fail FormatError { message: "zip entry is truncated" } }
+    let raw = b[start..(start + entry.compressed)]
+    match entry.method.to_u64() {
+        0 => raw.to_vec()
+        8 => {
+            if entry.size > b.len() * 1100 { fail FormatError { message: "zip entry expands implausibly" } }
+            let out = std.compress.deflate.inflate_raw(raw, entry.size) catch {
+                _ => { fail FormatError { message: "cannot inflate zip entry" } }
+            }
+            out
+        }
+        _ => fail FormatError { message: "unsupported zip compression" }
+    }
+}
+
+fn crc32(data: [u8]) -> u32 {
+    let table: Vec<u32> = Vec.filled(256, 0u32)
+    for i in 0..256u64 {
+        let c = i.to_u32()
+        for _k in 0..8 { c = if (c & 1) != 0 { 0xedb88320 ^ (c >> 1) } else { c >> 1 } }
+        table[i] = c
+    }
+    let crc: u32 = 0xffffffff
+    for byte in data { crc = table[((crc ^ byte.to_u32()) & 0xff).to_u64()] ^ (crc >> 8) }
+    crc ^ 0xffffffff
+}
+
+/// Builds an uncompressed zip. Files must stay under 4 GiB in total.
+pub struct ZipWriter {
+    pub body: std.bytes.Bytes
+    pub directory: std.bytes.Bytes
+    pub count: u64
+}
+
+pub fn ZipWriter.new() -> ZipWriter {
+    ZipWriter { body: std.bytes.Bytes.new(), directory: std.bytes.Bytes.new(), count: 0 }
+}
+
+pub fn ZipWriter.add(mut z: ZipWriter, name: str, data: [u8]) {
+    let at = z.body.len()
+    assert at + data.len() < 0xffffffff
+    let sum = crc32(data)
+    let size = data.len().to_u32()
+    let name_bytes: [u8] = name
+    // Pad the header so the data starts on a 64-byte boundary, as PyTorch does.
+    let pad = (64 - (at + 30 + name_bytes.len() + 4) % 64) % 64
+
+    z.body.push_u32_le(0x04034b50)
+    z.body.push_u16_le(20)
+    z.body.push_u16_le(0)
+    z.body.push_u16_le(0)
+    z.body.push_u32_le(0x00210000)
+    z.body.push_u32_le(sum)
+    z.body.push_u32_le(size)
+    z.body.push_u32_le(size)
+    z.body.push_u16_le(name_bytes.len().to_u16())
+    z.body.push_u16_le((pad + 4).to_u16())
+    z.body.push_bytes(name_bytes)
+    z.body.push_u16_le(0x4246)
+    z.body.push_u16_le(pad.to_u16())
+    for _i in 0..pad { z.body.push_byte(0x5a) }
+    z.body.push_bytes(data)
+
+    z.directory.push_u32_le(0x02014b50)
+    z.directory.push_u16_le(20)
+    z.directory.push_u16_le(20)
+    z.directory.push_u16_le(0)
+    z.directory.push_u16_le(0)
+    z.directory.push_u32_le(0x00210000)
+    z.directory.push_u32_le(sum)
+    z.directory.push_u32_le(size)
+    z.directory.push_u32_le(size)
+    z.directory.push_u16_le(name_bytes.len().to_u16())
+    z.directory.push_u16_le(0)
+    z.directory.push_u16_le(0)
+    z.directory.push_u16_le(0)
+    z.directory.push_u16_le(0)
+    z.directory.push_u32_le(0)
+    z.directory.push_u32_le(at.to_u32())
+    z.directory.push_bytes(name_bytes)
+    z.count += 1
+}
+
+pub fn ZipWriter.finish(move z: ZipWriter) -> Vec<u8> {
+    let out = std.bytes.Bytes.with_capacity(z.body.len() + z.directory.len() + 22)
+    out.push_bytes(z.body.view_of())
+    out.push_bytes(z.directory.view_of())
+    out.push_u32_le(0x06054b50)
+    out.push_u32_le(0)
+    out.push_u16_le(z.count.to_u16())
+    out.push_u16_le(z.count.to_u16())
+    out.push_u32_le(z.directory.len().to_u32())
+    out.push_u32_le(z.body.len().to_u32())
+    out.push_u16_le(0)
+    std.bytes.Bytes.into_vec(move out)
+}

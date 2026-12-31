@@ -1,0 +1,11 @@
+torch
+transformers
+tokenizers
+safetensors
+numpy
+pandas
+onnx
+onnxruntime
+onnxscript
+gguf
+huggingface_hub

@@ -1,0 +1,6 @@
+Package {
+    name: "heme_checks"
+    version: "0.1.0"
+    entry: "heme_checks.main"
+    deps: [Dep { name: "heme" }]
+}

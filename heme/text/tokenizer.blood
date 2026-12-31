@@ -1,0 +1,412 @@
+namespace heme
+
+// Byte-level BPE, compatible with GPT-2 style Hugging Face `tokenizer.json`.
+
+pub struct Tokenizer {
+    pub vocab: Map<str, u64>
+    pub tokens: Vec<str>
+    /// "left right" to merge priority.
+    pub merges: Map<str, u64>
+    /// Printable stand-in for each byte, and the reverse.
+    pub symbols: Vec<str>
+    pub bytes_of: Map<str, u64>
+    /// Tokens such as `<|endoftext|>` that are matched in the text as a whole.
+    pub special: Vec<str>
+}
+
+fn utf8_of(code: u64) -> str {
+    let b: Vec<u8> = []
+    if code < 128 {
+        b.push(code.to_u8())
+    } else {
+        b.push((192 | (code >> 6)).to_u8())
+        b.push((128 | (code & 63)).to_u8())
+    }
+    std.text.from_utf8_slice(b.view_of()) catch { std.Malformed { .. } => "?" }
+}
+
+/// GPT-2's byte to unicode table.
+fn byte_symbols() -> Vec<str> {
+    let out: Vec<str> = []
+    let spare: u64 = 0
+    for b in 0..256u64 {
+        let printable = (b >= 33 && b <= 126) || (b >= 161 && b <= 172) || (b >= 174 && b <= 255)
+        if printable {
+            out.push(utf8_of(b))
+        } else {
+            out.push(utf8_of(256 + spare))
+            spare += 1
+        }
+    }
+    out
+}
+
+pub fn Tokenizer.empty() -> Tokenizer {
+    let symbols = byte_symbols()
+    let bytes_of = Map.new<str, u64>()
+    for i in 0..symbols.len() { bytes_of.insert(symbols[i].clone(), i) }
+    Tokenizer { vocab: Map.new<str, u64>(), tokens: [], merges: Map.new<str, u64>(), symbols, bytes_of, special: [] }
+}
+
+fn Tokenizer.add_token(mut t: Tokenizer, move token: str) -> u64 {
+    if t.vocab.lookup(token) is .Some(id) { return id }
+    let id = t.tokens.len()
+    t.vocab.insert(token.clone(), id)
+    t.tokens.push(token)
+    id
+}
+
+/// Reads a Hugging Face `tokenizer.json` holding a BPE model.
+pub fn Tokenizer.from_json(text: str) -> Tokenizer fails { FormatError } {
+    let root = std.json.Value.parse(text) catch {
+        std.json.Bad { .. } => { fail FormatError { message: "tokenizer is not valid JSON" } }
+    }
+    let model = root.get("model") catch { NotFound { .. } => { fail FormatError { message: "no model section" } } }
+    let vocab = model.get("vocab") catch { NotFound { .. } => { fail FormatError { message: "no vocab" } } }
+    let merges = model.get("merges") catch { NotFound { .. } => { fail FormatError { message: "no merges" } } }
+    require_byte_level(root, model)?
+    let out = Tokenizer.empty()
+    match vocab {
+        .Object { keys, values } => {
+            let ordered: Vec<str> = Vec.filled(keys.len(), "")
+            for i in 0..keys.len() {
+                let id = values[i].as_u64() ?? keys.len()
+                if id >= keys.len() { fail FormatError { message: "token ids are not contiguous" } }
+                ordered[id] = keys[i].clone()
+            }
+            for token in move ordered { let _ = out.add_token(token) }
+        }
+        _ => fail FormatError { message: "vocab is not an object" }
+    }
+    for i in 0..merges.len() {
+        let entry = merges.at(i) catch { NotFound { .. } => { fail FormatError { message: "bad merges" } } }
+        let pair = match entry.as_str() {
+            .Some(s) => s
+            .None => {
+                let left = entry.at(0) catch { NotFound { .. } => { fail FormatError { message: "bad merge" } } }
+                let right = entry.at(1) catch { NotFound { .. } => { fail FormatError { message: "bad merge" } } }
+                let a = left.as_str() ?? ""
+                let b = right.as_str() ?? ""
+                "$a $b"
+            }
+        }
+        out.merges.insert(pair, i)
+    }
+    let added = root.get("added_tokens") catch { NotFound { .. } => { return out } }
+    for i in 0..added.len() {
+        let entry = added.at(i) catch { NotFound { .. } => { break } }
+        let content = entry.get("content") catch { NotFound { .. } => { fail FormatError { message: "bad added token" } } }
+        let token = content.as_str() ?? ""
+        if token.is_empty() { fail FormatError { message: "bad added token" } }
+        let _ = out.add_token(token.clone())
+        out.special.push(token.clone())
+    }
+    out
+}
+
+/// Refuses the tokenizer kinds whose ids this code would silently get wrong.
+fn require_byte_level(root: std.json.Value, model: std.json.Value) fails { FormatError } {
+    let kind = model.get("type") catch { NotFound { .. } => { fail FormatError { message: "no model type" } } }
+    if (kind.as_str() ?? "") != "BPE" { fail FormatError { message: "only BPE tokenizers are supported" } }
+    let splitter = root.get("pre_tokenizer") catch {
+        NotFound { .. } => { fail FormatError { message: "no pre_tokenizer" } }
+    }
+    let name = splitter.get("type") catch {
+        NotFound { .. } => { fail FormatError { message: "only the ByteLevel pre_tokenizer is supported" } }
+    }
+    if (name.as_str() ?? "") != "ByteLevel" {
+        fail FormatError { message: "only the ByteLevel pre_tokenizer is supported" }
+    }
+}
+
+pub fn Tokenizer.load(path: str) -> Tokenizer needs { std.sys.Fs } fails { std.sys.IoError, FormatError } {
+    let bytes = std.sys.Fs.read(path)?
+    let text = std.text.from_utf8_slice(bytes.view_of()) catch {
+        std.Malformed { .. } => { fail FormatError { message: "tokenizer is not UTF-8" } }
+    }
+    Tokenizer.from_json(text)?
+}
+
+/// The `tokenizer.json` text for this tokenizer.
+pub fn Tokenizer.to_json(t: Tokenizer) -> str {
+    let out = std.bytes.Bytes.new()
+    out.push_str("{\"version\":\"1.0\",\"truncation\":null,\"padding\":null,\"added_tokens\":[],\"normalizer\":null,")
+    out.push_str("\"pre_tokenizer\":{\"type\":\"ByteLevel\",\"add_prefix_space\":false,\"trim_offsets\":true,\"use_regex\":true},")
+    out.push_str("\"post_processor\":null,\"decoder\":{\"type\":\"ByteLevel\",\"add_prefix_space\":false,\"trim_offsets\":true,\"use_regex\":true},")
+    out.push_str("\"model\":{\"type\":\"BPE\",\"dropout\":null,\"unk_token\":null,\"continuing_subword_prefix\":\"\",")
+    out.push_str("\"end_of_word_suffix\":\"\",\"fuse_unk\":false,\"byte_fallback\":false,\"vocab\":{")
+    for i in 0..t.tokens.len() {
+        if i > 0 { out.push_str(",") }
+        let token = std.json.encode(t.tokens[i].clone())
+        out.push_str(token)
+        out.push_str(":")
+        out.push_u64(i)
+    }
+    out.push_str("},\"merges\":[")
+    let pairs = t.merges.keys_view()
+    for i in 0..pairs.len() {
+        if i > 0 { out.push_str(",") }
+        let pair = std.json.encode(pairs[i].clone())
+        out.push_str(pair)
+    }
+    out.push_str("]}}")
+    std.sys.decode_utf8_lossy(std.bytes.Bytes.into_vec(move out))
+}
+
+// GPT-2 splits with: 's|'t|'re|'ve|'m|'ll|'d| ?\p{L}+| ?\p{N}+| ?[^\s\p{L}\p{N}]+|\s+(?!\S)|\s+
+
+/// 0 space, 1 letter, 2 number, 3 other.
+fn char_class(c: std.text.Char) -> u64 {
+    if std.text.is_whitespace(c) { return 0 }
+    if std.text.is_alphabetic(c) { return 1 }
+    if std.text.is_alphanumeric(c) { return 2 }
+    3
+}
+
+/// Length in characters of the contraction starting at `at`, or 0.
+fn contraction(chars: [std.text.Char], at: u64) -> u64 {
+    // Code points: ' = 39, d = 100, e = 101, l = 108, m = 109, r = 114, s = 115, t = 116, v = 118.
+    let first: u32 = chars[at]
+    if first != 39 || at + 1 >= chars.len() { return 0 }
+    let a: u32 = chars[at + 1]
+    if a == 115 || a == 116 || a == 109 || a == 100 { return 2 }
+    if at + 2 >= chars.len() { return 0 }
+    let b: u32 = chars[at + 2]
+    if ((a == 114 || a == 118) && b == 101) || (a == 108 && b == 108) { return 3 }
+    0
+}
+
+/// Splits text into the words BPE is applied to, as GPT-2 does.
+pub fn pre_tokenize(text: str) -> Vec<str> {
+    let chars: Vec<std.text.Char> = []
+    let widths: Vec<u64> = []
+    for c in text.chars() {
+        let code: u32 = c
+        chars.push(c)
+        widths.push(if code < 0x80 { 1 } else if code < 0x800 { 2 } else if code < 0x10000 { 3 } else { 4 })
+    }
+    let starts: Vec<u64> = []
+    let at: u64 = 0
+    for w in widths {
+        starts.push(at)
+        at += w
+    }
+    starts.push(at)
+
+    let out: Vec<str> = []
+    let n = chars.len()
+    let i: u64 = 0
+    while i < n {
+        let end = i + contraction(chars.view_of(), i)
+        if end == i {
+            let from = i
+            let space: u32 = chars[i]
+            if space == 32 && from + 1 < n && char_class(chars[from + 1]) != 0 { from += 1 }
+            let class = char_class(chars[from])
+            end = from + 1
+            while end < n && char_class(chars[end]) == class { end += 1 }
+            // A run of spaces leaves its last one to lead the next word.
+            if class == 0 && end < n && end - i > 1 { end -= 1 }
+        }
+        out.push(text[starts[i]..starts[end]].clone())
+        i = end
+    }
+    out
+}
+
+/// Applies the merges to one word's symbols, best priority first.
+fn Tokenizer.bpe(t: Tokenizer, move parts: Vec<str>) -> Vec<str> {
+    loop {
+        if parts.len() < 2 { break }
+        let best = std.u64.MAX
+        let at: u64 = 0
+        for i in 0..(parts.len() - 1) {
+            let pair = "${parts[i]} ${parts[i + 1]}"
+            if t.merges.lookup(pair) is .Some(rank) {
+                if rank < best {
+                    best = rank
+                    at = i
+                }
+            }
+        }
+        if best == std.u64.MAX { break }
+        let left = parts[at].clone()
+        let right = parts[at + 1].clone()
+        let next: Vec<str> = []
+        let i: u64 = 0
+        while i < parts.len() {
+            if i + 1 < parts.len() && parts[i] == left && parts[i + 1] == right {
+                next.push("$left$right")
+                i += 2
+            } else {
+                next.push(parts[i].clone())
+                i += 1
+            }
+        }
+        parts = next
+    }
+    parts
+}
+
+fn Tokenizer.symbolize(t: Tokenizer, word: str) -> Vec<str> {
+    let bytes: [u8] = word
+    let out: Vec<str> = []
+    for b in bytes { out.push(t.symbols[b.to_u64()].clone()) }
+    out
+}
+
+/// BPE over text that holds no special token.
+fn Tokenizer.encode_plain(t: Tokenizer, text: str) -> Vec<u64> {
+    let out: Vec<u64> = []
+    let cache = Map.new<str, Vec<u64>>()
+    let words = pre_tokenize(text)
+    for i in 0..words.len() {
+        let word = words[i].clone()
+        if cache.lookup(word) is .Some(ids) {
+            for id in ids { out.push(id) }
+            continue
+        }
+        let parts = t.bpe(t.symbolize(word))
+        let ids: Vec<u64> = []
+        for k in 0..parts.len() {
+            // A symbol outside the vocabulary is dropped, as the model has no id for it.
+            if t.vocab.lookup(parts[k]) is .Some(id) { ids.push(id) }
+        }
+        for id in ids { out.push(id) }
+        cache.insert(word, move ids)
+    }
+    out
+}
+
+/// The earliest special token in `text` at or after byte `from`, longest first
+/// on a tie, as `(start, index)`.
+fn Tokenizer.next_special(t: Tokenizer, text: str, from: u64) -> Option<(u64, u64)> {
+    let found: Option<(u64, u64)> = .None
+    let bytes: [u8] = text
+    let at = from
+    while at < bytes.len() && found is .None {
+        let length: u64 = 0
+        for i in 0..t.special.len() {
+            let token: [u8] = t.special[i]
+            if token.len() > length && at + token.len() <= bytes.len() {
+                let matches = for k in 0..token.len() {
+                    if bytes[at + k] != token[k] { break false }
+                } else {
+                    true
+                }
+                if matches {
+                    length = token.len()
+                    found = .Some((at, i))
+                }
+            }
+        }
+        at += 1
+    }
+    found
+}
+
+pub fn Tokenizer.encode(t: Tokenizer, text: str) -> Vec<u64> {
+    if t.special.len() == 0 { return t.encode_plain(text) }
+    let out: Vec<u64> = []
+    let from: u64 = 0
+    while t.next_special(text, from) is .Some(hit) {
+        let (start, which) = hit
+        let before = text[from..start].clone()
+        for id in t.encode_plain(before) { out.push(id) }
+        if t.vocab.lookup(t.special[which]) is .Some(id) { out.push(id) }
+        from = start + t.special[which].len()
+    }
+    let rest = text[from..text.len()].clone()
+    for id in t.encode_plain(rest) { out.push(id) }
+    out
+}
+
+fn Tokenizer.is_special(t: Tokenizer, id: u64) -> bool {
+    for i in 0..t.special.len() {
+        if t.special[i] == t.tokens[id] { return true }
+    }
+    false
+}
+
+pub fn Tokenizer.decode(t: Tokenizer, ids: [u64]) -> str {
+    let out: Vec<u8> = []
+    for id in ids {
+        if id >= t.tokens.len() { continue }
+        if t.is_special(id) {
+            let literal: [u8] = t.tokens[id]
+            for b in literal { out.push(b) }
+            continue
+        }
+        for c in t.tokens[id].chars() {
+            let code: u32 = c
+            let symbol = utf8_of(code.to_u64())
+            if t.bytes_of.lookup(symbol) is .Some(b) { out.push(b.to_u8()) }
+        }
+    }
+    std.sys.decode_utf8_lossy(out)
+}
+
+/// Learns a tokenizer of `size` tokens (at least 256) from `text`.
+pub fn Tokenizer.train(text: str, size: u64) -> Tokenizer {
+    let t = Tokenizer.empty()
+    for i in 0..256u64 { let _ = t.add_token(t.symbols[i].clone()) }
+
+    // Each distinct word once, with its frequency.
+    let counts = Map.new<str, u64>()
+    let found = pre_tokenize(text)
+    for i in 0..found.len() {
+        let word = found[i].clone()
+        let n = counts.lookup(word) ?? 0
+        counts.insert(word, n + 1)
+    }
+    let words: Vec<Vec<str>> = []
+    let weights: Vec<u64> = []
+    let keys = counts.keys_view()
+    for i in 0..keys.len() {
+        words.push(t.symbolize(keys[i]))
+        weights.push(counts.lookup(keys[i]) ?? 0)
+    }
+
+    while t.tokens.len() < size {
+        let pairs = Map.new<str, u64>()
+        for w in 0..words.len() {
+            for i in 1..words[w].len() {
+                let pair = "${words[w][i - 1]} ${words[w][i]}"
+                let n = pairs.lookup(pair) ?? 0
+                pairs.insert(pair, n + weights[w])
+            }
+        }
+        let best = ""
+        let top: u64 = 1
+        let names = pairs.keys_view()
+        for i in 0..names.len() {
+            let n = pairs.lookup(names[i]) ?? 0
+            if n > top {
+                top = n
+                best = names[i].clone()
+            }
+        }
+        if best.is_empty() { break }
+        let halves = best.split(" ")
+        let left = halves[0].clone()
+        let right = halves[1].clone()
+        let rank = t.merges.len()
+        t.merges.insert(best.clone(), rank)
+        let _ = t.add_token("$left$right")
+        for w in 0..words.len() {
+            let next: Vec<str> = []
+            let i: u64 = 0
+            while i < words[w].len() {
+                if i + 1 < words[w].len() && words[w][i] == left && words[w][i + 1] == right {
+                    next.push("$left$right")
+                    i += 2
+                } else {
+                    next.push(words[w][i].clone())
+                    i += 1
+                }
+            }
+            words[w] = next
+        }
+    }
+    t
+}

@@ -1,0 +1,101 @@
+namespace heme
+
+/// AdamW with PyTorch's update rule (`torch.optim.AdamW`).
+pub struct AdamW {
+    pub lr: f32
+    pub beta1: f32
+    pub beta2: f32
+    pub eps: f32
+    pub weight_decay: f32
+    pub steps: u64
+    pub m: Vec<Tensor>
+    pub v: Vec<Tensor>
+}
+
+pub fn AdamW.new(params: Params, lr: f32) -> AdamW {
+    let m: Vec<Tensor> = []
+    let v: Vec<Tensor> = []
+    for i in 0..params.tensors.len() {
+        m.push(Tensor.zeros(params.tensors[i].shape))
+        v.push(Tensor.zeros(params.tensors[i].shape))
+    }
+    AdamW { lr, beta1: 0.9, beta2: 0.999, eps: 0.00000001, weight_decay: 0.01, steps: 0, m, v }
+}
+
+pub fn AdamW.step(mut o: AdamW, mut params: Params, grads: [Tensor]) {
+    assert grads.len() == params.tensors.len()
+    o.steps += 1
+    let t = o.steps.to_f64()
+    let correct1 = (1.0 - std.f64.pow(o.beta1.to_f64(), t)).to_f32()
+    let correct2 = (1.0 - std.f64.pow(o.beta2.to_f64(), t)).to_f32()
+    let decay = 1.0 - o.lr * o.weight_decay
+    for i in 0..params.tensors.len() {
+        for k in 0..params.tensors[i].data.len() {
+            let grad = grads[i].data[k]
+            let m = o.beta1 * o.m[i].data[k] + (1.0 - o.beta1) * grad
+            let v = o.beta2 * o.v[i].data[k] + (1.0 - o.beta2) * grad * grad
+            o.m[i].data[k] = m
+            o.v[i].data[k] = v
+            let update = (m / correct1) / ((v / correct2).sqrt() + o.eps)
+            params.tensors[i].data[k] = params.tensors[i].data[k] * decay - o.lr * update
+        }
+    }
+}
+
+/// Stochastic gradient descent with momentum (`torch.optim.SGD`).
+pub struct Sgd {
+    pub lr: f32
+    pub momentum: f32
+    pub velocity: Vec<Tensor>
+}
+
+pub fn Sgd.new(params: Params, lr: f32, momentum: f32) -> Sgd {
+    let velocity: Vec<Tensor> = []
+    for i in 0..params.tensors.len() { velocity.push(Tensor.zeros(params.tensors[i].shape)) }
+    Sgd { lr, momentum, velocity }
+}
+
+pub fn Sgd.step(mut o: Sgd, mut params: Params, grads: [Tensor]) {
+    assert grads.len() == params.tensors.len()
+    for i in 0..params.tensors.len() {
+        for k in 0..params.tensors[i].data.len() {
+            let v = o.momentum * o.velocity[i].data[k] + grads[i].data[k]
+            o.velocity[i].data[k] = v
+            params.tensors[i].data[k] -= o.lr * v
+        }
+    }
+}
+
+/// The gradients of the bound parameters, in parameter order.
+pub fn Graph.grads_of(g: Graph, vars: [Var]) -> Vec<Tensor> {
+    let out: Vec<Tensor> = []
+    for v in vars { out.push(g.grad(v)) }
+    out
+}
+
+/// Scales gradients so their joint L2 norm is at most `max_norm`. Returns the norm.
+pub fn clip_grad_norm(mut grads: Vec<Tensor>, max_norm: f32) -> f32 {
+    let total: f64 = 0.0
+    for i in 0..grads.len() {
+        for k in 0..grads[i].data.len() {
+            let x = grads[i].data[k].to_f64()
+            total += x * x
+        }
+    }
+    let norm = total.sqrt().to_f32()
+    if norm > max_norm {
+        let k = max_norm / (norm + 0.000001)
+        for i in 0..grads.len() {
+            for j in 0..grads[i].data.len() { grads[i].data[j] *= k }
+        }
+    }
+    norm
+}
+
+/// Cosine decay with linear warmup, from `base` down to `floor`.
+pub fn cosine_lr(step: u64, warmup: u64, total: u64, base: f32, floor: f32) -> f32 {
+    if step < warmup { return base * (step + 1).to_f32() / warmup.to_f32() }
+    if step >= total || total <= warmup { return floor }
+    let done = (step - warmup).to_f32() / (total - warmup).to_f32()
+    floor + 0.5 * (base - floor) * (1.0 + std.f32.cos(3.1415927 * done))
+}

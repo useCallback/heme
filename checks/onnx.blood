@@ -1,0 +1,56 @@
+namespace heme_checks.onnx
+
+fn tensor(p: heme.Params, name: str) -> heme.Tensor fails { heme.FormatError } {
+    let .Some(i) = p.find(name) else { fail heme.FormatError { message: "no tensor $name" } }
+    p.tensors[i].dup()
+}
+
+fn compare(label: str, got: heme.Tensor, want: heme.Tensor, tolerance: f32) -> u64
+    needs { std.sys.Stdio } fails { std.sys.IoError } {
+    if !got.same_shape(want) {
+        std.sys.Stdio.write_out("FAIL $label: output shape differs\n")?
+        return 1
+    }
+    let worst: f32 = 0.0
+    for i in 0..got.len() {
+        let d = got.data[i] - want.data[i]
+        worst = std.f32.max(worst, if d < 0.0 { 0.0 - d } else { d })
+    }
+    let verdict = if worst <= tolerance { "ok" } else { "FAIL" }
+    std.sys.Stdio.write_out("$verdict $label: max error $worst\n")?
+    if worst <= tolerance { 0 } else { 1 }
+}
+
+/// Runs PyTorch's ONNX exports, then writes Heme's own.
+pub fn run() -> u8 needs { std.tasks.Tasks, std.sys.Stdio, std.sys.Fs } fails { std.sys.IoError, heme.FormatError } {
+    let want = heme.load_weights("build/onnx/expected.safetensors")?
+    let failures: u64 = 0
+
+    let cnn = heme.onnx.load("build/onnx/cnn.onnx")?
+    let image = heme.onnx.Value.from_floats(tensor(want, "image")?)
+    let out = cnn.run([image])?
+    failures += compare("PyTorch CNN export (${cnn.nodes.len()} nodes)", out[0].tensor, tensor(want, "cnn")?, 0.00001)?
+
+    let modern = heme.onnx.load("build/onnx/cnn_dynamo.onnx")?
+    let again_image = heme.onnx.Value.from_floats(tensor(want, "image")?)
+    let modern_out = modern.run([again_image])?
+    failures += compare("PyTorch CNN dynamo export (${modern.nodes.len()} nodes)", modern_out[0].tensor, tensor(want, "cnn")?, 0.00001)?
+
+    let gpt = heme.onnx.load("build/onnx/gpt2.onnx")?
+    let ids = tensor(want, "input_ids")?
+    let feed = heme.onnx.Value { tensor: ids, integer: true }
+    let logits = gpt.run([feed])?
+    failures += compare("PyTorch GPT-2 export (${gpt.nodes.len()} nodes)", logits[0].tensor, tensor(want, "gpt2")?, 0.0001)?
+
+    let model = heme.Gpt.new(.{ vocab: 97, context: 24, width: 48, heads: 4, layers: 3 }, 0)
+    model.params.load_from(heme.load_weights("build/parity/gpt2/model.safetensors")?, "transformer.")?
+    let bytes = heme.onnx.export_gpt(model, 2, 16)?
+    std.sys.Fs.write("build/onnx/heme_gpt.onnx", bytes)?
+    // Heme must also read back what it wrote.
+    let again = heme.onnx.load("build/onnx/heme_gpt.onnx")?
+    let reference = heme.load_weights("build/parity/gpt2/reference.safetensors")?
+    let tokens = heme.onnx.Value { tensor: tensor(reference, "tokens")?, integer: true }
+    let round = again.run([tokens])?
+    failures += compare("Heme export, run by Heme", round[0].tensor, tensor(reference, "logits")?, 0.0001)?
+    if failures == 0 { 0 } else { 1 }
+}

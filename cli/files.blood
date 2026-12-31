@@ -1,0 +1,85 @@
+namespace heme_cli
+
+/// A command that cannot be carried out as asked.
+pub struct UsageError {
+    pub message: str
+}
+
+/// The weights in a file, or in a model directory.
+fn weights_at(path: str) -> heme.Params
+    needs { std.sys.Fs } fails { std.sys.IoError, heme.FormatError, heme.ModelError } {
+    if std.sys.Fs.exists("$path/config.json")? { return heme.load_checkpoint(path)? }
+    heme.load_weights(path)?
+}
+
+pub fn info(path: str)
+    needs { std.sys.Fs, std.sys.Stdio } fails { std.sys.IoError, heme.FormatError, heme.ModelError } {
+    let weights = weights_at(path)?
+    for i in 0..weights.names.len() {
+        let name = weights.names[i].clone()
+        let shape = shape_text(weights.tensors[i])
+        std.sys.Stdio.write_out("$name $shape\n")?
+    }
+    let tensors = weights.names.len()
+    let parameters = weights.count()
+    std.sys.Stdio.write_out("$tensors tensors, $parameters parameters\n")?
+}
+
+fn shape_text(t: heme.Tensor) -> str {
+    let out = "["
+    for i in 0..t.rank() {
+        let separator = if i == 0 { "" } else { ", " }
+        out = "$out$separator${t.shape[i]}"
+    }
+    "$out]"
+}
+
+pub fn convert(input: str, output: str)
+    needs { std.sys.Fs, std.sys.Stdio }
+    fails { std.sys.IoError, heme.FormatError, heme.ModelError, UsageError } {
+    let weights = weights_at(input)?
+    let bytes = if output.ends_with(".safetensors") {
+        heme.encode_safetensors(weights)
+    } else if output.ends_with(".pt") || output.ends_with(".pth") || output.ends_with(".bin") {
+        heme.encode_torch(weights)
+    } else if output.ends_with(".gguf") {
+        // Tensor names are kept, so llama.cpp will not recognise the file.
+        heme.encode_gguf(weights, "heme")
+    } else if output.ends_with(".npz") {
+        heme.encode_npz(weights)
+    } else {
+        fail UsageError { message: "unknown output extension: $output" }
+    }
+    std.sys.Fs.write(output, bytes)?
+    let tensors = weights.names.len()
+    std.sys.Stdio.write_out("wrote $tensors tensors to $output (F32)\n")?
+}
+
+pub fn export(dir: str, output: str)
+    needs { std.tasks.Tasks, std.sys.Fs, std.sys.Stdio }
+    fails { std.sys.IoError, heme.FormatError, heme.ModelError, UsageError } {
+    let model = match heme.load_model(dir)? {
+        .Gpt2(gpt) => gpt
+        .Llama(_) => fail UsageError { message: "ONNX export supports GPT-2 models only" }
+    }
+    let time = model.config.context
+    let bytes = heme.onnx.export_gpt(model, 1, time)?
+    std.sys.Fs.write(output, bytes)?
+    std.sys.Stdio.write_out("wrote $output: input_ids [1, $time], output logits [$time, vocab]\n")?
+}
+
+pub fn generate(dir: str, prompt: str, count: u64)
+    needs { std.tasks.Tasks, std.sys.Fs, std.sys.Stdio }
+    fails { std.sys.IoError, heme.FormatError, heme.ModelError, UsageError } {
+    let model = heme.load_model(dir)?
+    let tokenizer = heme.Tokenizer.load("$dir/tokenizer.json")?
+    let ids = tokenizer.encode(prompt)
+    if ids.len() == 0 { fail UsageError { message: "the prompt has no known tokens" } }
+    for id in ids {
+        if id >= model.vocab() { fail UsageError { message: "the tokenizer does not match the model" } }
+    }
+    let rng = heme.Rng.new(11)
+    let out = model.generate(ids.view_of(), count, .{ temperature: 0.8, top_k: 40 }, mut rng)
+    let text = tokenizer.decode(out.view_of())
+    std.sys.Stdio.write_out("$text\n")?
+}

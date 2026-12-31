@@ -1,0 +1,19 @@
+namespace heme
+
+/// Causal scaled dot-product attention. `q` is `[batch, heads, time, head]`;
+/// `k` and `v` hold `total >= time` positions, the last `time` of which are the
+/// queries' own. Returns `[batch, time, heads * head]`.
+pub fn attend(mut g: Graph, q: Var, k: Var, v: Var) -> Var needs { std.tasks.Tasks } {
+    let batch = g.values[q.id].shape[0]
+    let heads = g.values[q.id].shape[1]
+    let time = g.values[q.id].shape[2]
+    let head = g.values[q.id].shape[3]
+    let keys = g.permute(k, [0, 1, 3, 2])
+    let scores = g.matmul(q, keys)
+    let scaled = g.scale(scores, 1.0 / head.to_f32().sqrt())
+    let masked = g.causal_mask(scaled)
+    let weights = g.softmax(masked)
+    let mixed = g.matmul(weights, v)
+    let ordered = g.permute(mixed, [0, 2, 1, 3])
+    g.reshape(ordered, [batch, time, heads * head])
+}

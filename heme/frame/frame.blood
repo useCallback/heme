@@ -1,0 +1,493 @@
+namespace heme.frame
+
+// A column-oriented DataFrame in the manner of pandas. Missing numbers are NaN.
+
+pub enum Column {
+    Float(Vec<f64>),
+    Int(Vec<i64>),
+    Text(Vec<str>),
+}
+
+pub struct DataFrame {
+    pub names: Vec<str>
+    pub columns: Vec<Column>
+}
+
+pub struct FrameError {
+    pub message: str
+}
+
+@derive(Copy, Eq)
+pub enum Agg { Sum, Mean, Min, Max, Count }
+
+@derive(Copy, Eq)
+pub enum Join { Inner, Left }
+
+pub fn Column.len(c: Column) -> u64 {
+    match c {
+        .Float(v) => v.len()
+        .Int(v) => v.len()
+        .Text(v) => v.len()
+    }
+}
+
+pub fn Column.dup(c: Column) -> Column {
+    match c {
+        .Float(v) => .Float(v.clone())
+        .Int(v) => .Int(v.clone())
+        .Text(v) => .Text(v.clone())
+    }
+}
+
+fn nan() -> f64 { std.f64.from_bits(0x7ff8000000000000) }
+
+/// The value at `row` as a number; text is NaN.
+pub fn Column.number(c: Column, row: u64) -> f64 {
+    match c {
+        .Float(v) => v[row]
+        .Int(v) => v[row].to_f64()
+        .Text(_) => nan()
+    }
+}
+
+/// The value at `row` as CSV text. A missing number is empty.
+pub fn Column.text(c: Column, row: u64) -> str {
+    match c {
+        .Float(v) => {
+            let x = v[row]
+            if std.f64.is_nan(x) { "" } else { "$x" }
+        }
+        .Int(v) => "${v[row]}"
+        .Text(v) => v[row].clone()
+    }
+}
+
+/// Rows `ids` of the column; `std.u64.MAX` yields a missing value.
+pub fn Column.take(c: Column, ids: [u64]) -> Column {
+    let gaps = false
+    for id in ids {
+        if id == std.u64.MAX { gaps = true }
+    }
+    match c {
+        .Float(v) => {
+            let out: Vec<f64> = []
+            for id in ids { out.push(if id == std.u64.MAX { nan() } else { v[id] }) }
+            .Float(out)
+        }
+        .Int(v) => {
+            // As in pandas, integers with gaps become floats.
+            if gaps {
+                let out: Vec<f64> = []
+                for id in ids { out.push(if id == std.u64.MAX { nan() } else { v[id].to_f64() }) }
+                .Float(out)
+            } else {
+                let out: Vec<i64> = []
+                for id in ids { out.push(v[id]) }
+                .Int(out)
+            }
+        }
+        .Text(v) => {
+            let out: Vec<str> = []
+            for id in ids { out.push(if id == std.u64.MAX { "" } else { v[id].clone() }) }
+            .Text(out)
+        }
+    }
+}
+
+pub fn DataFrame.new() -> DataFrame { DataFrame { names: [], columns: [] } }
+
+pub fn DataFrame.rows(df: DataFrame) -> u64 {
+    if df.columns.len() == 0 { 0 } else { df.columns[0].len() }
+}
+
+/// Adds or replaces a column.
+pub fn DataFrame.set(mut df: DataFrame, move name: str, move column: Column) fails { FrameError } {
+    if df.columns.len() > 0 && column.len() != df.rows() {
+        fail FrameError { message: "column $name has ${column.len()} rows, frame has ${df.rows()}" }
+    }
+    for i in 0..df.names.len() {
+        if df.names[i] == name {
+            df.columns[i] = column
+            return
+        }
+    }
+    df.names.push(name)
+    df.columns.push(column)
+}
+
+pub fn DataFrame.position(df: DataFrame, name: str) -> u64 fails { FrameError } {
+    for i in 0..df.names.len() {
+        if df.names[i] == name { return i }
+    }
+    fail FrameError { message: "no column named $name" }
+}
+
+pub fn DataFrame.column(df: DataFrame, name: str) -> Column fails { FrameError } {
+    df.columns[df.position(name)?].dup()
+}
+
+/// A numeric column as f64.
+pub fn DataFrame.numbers(df: DataFrame, name: str) -> Vec<f64> fails { FrameError } {
+    let at = df.position(name)?
+    if df.columns[at] is .Text(_) { fail FrameError { message: "column $name is text" } }
+    let out: Vec<f64> = []
+    for r in 0..df.rows() { out.push(df.columns[at].number(r)) }
+    out
+}
+
+pub fn DataFrame.select(df: DataFrame, names: [str]) -> DataFrame fails { FrameError } {
+    let out = DataFrame.new()
+    for i in 0..names.len() {
+        let at = df.position(names[i])?
+        out.names.push(names[i].clone())
+        out.columns.push(df.columns[at].dup())
+    }
+    out
+}
+
+pub fn DataFrame.take(df: DataFrame, ids: [u64]) -> DataFrame {
+    let out = DataFrame.new()
+    for i in 0..df.names.len() {
+        out.names.push(df.names[i].clone())
+        out.columns.push(df.columns[i].take(ids))
+    }
+    out
+}
+
+/// The rows where `mask` is true.
+pub fn DataFrame.filter(df: DataFrame, mask: [bool]) -> DataFrame {
+    assert mask.len() == df.rows()
+    let ids: Vec<u64> = []
+    for r in 0..mask.len() {
+        if mask[r] { ids.push(r) }
+    }
+    df.take(ids.view_of())
+}
+
+pub fn DataFrame.head(df: DataFrame, n: u64) -> DataFrame {
+    let ids: Vec<u64> = []
+    for r in 0..(if n < df.rows() { n } else { df.rows() }) { ids.push(r) }
+    df.take(ids.view_of())
+}
+
+/// Orders two rows of a column. Missing numbers sort last.
+fn compare_rows(c: Column, a: u64, b: u64) -> Ordering {
+    match c {
+        .Int(v) => if v[a] < v[b] { .Less } else if v[a] > v[b] { .Greater } else { .Equal }
+        .Float(v) => {
+            let x = v[a]
+            let y = v[b]
+            if std.f64.is_nan(x) {
+                if std.f64.is_nan(y) { .Equal } else { .Greater }
+            } else if std.f64.is_nan(y) || x < y {
+                .Less
+            } else if x > y {
+                .Greater
+            } else {
+                .Equal
+            }
+        }
+        .Text(v) => v[a].cmp(v[b])
+    }
+}
+
+/// Stable sort by one column.
+pub fn DataFrame.sort_values(df: DataFrame, by: str, ascending: bool) -> DataFrame fails { FrameError } {
+    let at = df.position(by)?
+    let key = df.columns[at].dup()
+    let ids: Vec<u64> = []
+    for r in 0..df.rows() { ids.push(r) }
+    ids.sort_by { (a: u64, b: u64) -> Ordering =>
+        let order = compare_rows(key, a, b)
+        let missing = std.f64.is_nan(key.number(a)) || std.f64.is_nan(key.number(b))
+        let ranked = if ascending || (missing && !(key is .Text(_))) {
+            order
+        } else {
+            match order {
+                .Less => Ordering.Greater
+                .Greater => Ordering.Less
+                .Equal => Ordering.Equal
+            }
+        }
+        if ranked is .Equal { a.cmp(b) } else { ranked }
+    }
+    df.take(ids.view_of())
+}
+
+/// One aggregated column per `(column, function)`, grouped by `key`, keys sorted.
+pub fn DataFrame.group_by(df: DataFrame, key: str, targets: [str], how: [Agg]) -> DataFrame fails { FrameError } {
+    assert targets.len() == how.len()
+    let sorted = df.sort_values(key, true)?
+    let at = sorted.position(key)?
+    // Group boundaries in the sorted frame; rows with a missing key are dropped.
+    let starts: Vec<u64> = []
+    let end: u64 = 0
+    for r in 0..sorted.rows() {
+        if sorted.columns[at].text(r).is_empty() { continue }
+        if r == 0 || !(compare_rows(sorted.columns[at], r - 1, r) is .Equal) { starts.push(r) }
+        end = r + 1
+    }
+    let out = DataFrame.new()
+    out.set(key.clone(), sorted.columns[at].take(starts.view_of()))?
+    starts.push(end)
+
+    for t in 0..targets.len() {
+        let column = sorted.position(targets[t])?
+        if sorted.columns[column] is .Text(_) && how[t] != .Count {
+            fail FrameError { message: "cannot aggregate text column ${targets[t]}" }
+        }
+        let values: Vec<f64> = []
+        for group in 0..(starts.len() - 1) {
+            let total: f64 = 0.0
+            let low: f64 = 0.0
+            let high: f64 = 0.0
+            let seen: u64 = 0
+            for r in starts[group]..starts[group + 1] {
+                let x = sorted.columns[column].number(r)
+                // A missing value is NaN, or an empty text cell.
+                let missing = if sorted.columns[column] is .Text(_) {
+                    sorted.columns[column].text(r).is_empty()
+                } else {
+                    std.f64.is_nan(x)
+                }
+                if missing { continue }
+                if seen == 0 || x < low { low = x }
+                if seen == 0 || x > high { high = x }
+                total += x
+                seen += 1
+            }
+            let value: f64 = match how[t] {
+                .Sum => total
+                .Mean => if seen == 0 { nan() } else { total / seen.to_f64() }
+                .Min => if seen == 0 { nan() } else { low }
+                .Max => if seen == 0 { nan() } else { high }
+                .Count => seen.to_f64()
+            }
+            values.push(value)
+        }
+        let whole = how[t] == .Count || (sorted.columns[column] is .Int(_) && how[t] != .Mean)
+        let result: Column = if whole {
+            let ints: Vec<i64> = []
+            for v in values { ints.push(v.to_i64()) }
+            .Int(ints)
+        } else {
+            .Float(values)
+        }
+        out.set(targets[t].clone(), result)?
+    }
+    out
+}
+
+/// Joins on the equally named column `on`. Clashing names get `_x` and `_y`.
+pub fn DataFrame.merge(left: DataFrame, right: DataFrame, on: str, how: Join) -> DataFrame fails { FrameError } {
+    let a = left.position(on)?
+    let b = right.position(on)?
+    let index = Map.new<str, Vec<u64>>()
+    for r in 0..right.rows() {
+        let key = right.columns[b].text(r)
+        let rows = index.lookup(key) ?? []
+        rows.push(r)
+        index.insert(key, move rows)
+    }
+    let from_left: Vec<u64> = []
+    let from_right: Vec<u64> = []
+    for r in 0..left.rows() {
+        let key = left.columns[a].text(r)
+        match index.lookup(key) {
+            .Some(rows) => {
+                for m in rows {
+                    from_left.push(r)
+                    from_right.push(m)
+                }
+            }
+            .None => {
+                if how == .Left {
+                    from_left.push(r)
+                    from_right.push(std.u64.MAX)
+                }
+            }
+        }
+    }
+    let out = DataFrame.new()
+    for i in 0..left.names.len() {
+        let name = left.names[i].clone()
+        let clash = i != a && has_column(right, name)
+        out.set(if clash { "${name}_x" } else { name }, left.columns[i].take(from_left.view_of()))?
+    }
+    for i in 0..right.names.len() {
+        if i == b { continue }
+        let name = right.names[i].clone()
+        let clash = has_column(left, name)
+        out.set(if clash { "${name}_y" } else { name }, right.columns[i].take(from_right.view_of()))?
+    }
+    out
+}
+
+fn has_column(df: DataFrame, name: str) -> bool {
+    for i in 0..df.names.len() {
+        if df.names[i] == name { return true }
+    }
+    false
+}
+
+/// Numeric columns stacked into a `[rows, columns]` tensor.
+pub fn DataFrame.to_tensor(df: DataFrame, names: [str]) -> heme.Tensor fails { FrameError } {
+    let rows = df.rows()
+    let out = heme.Tensor.zeros([rows, names.len()])
+    for c in 0..names.len() {
+        let values = df.numbers(names[c])?
+        for r in 0..rows { out.data[r * names.len() + c] = values[r].to_f32() }
+    }
+    out
+}
+
+/// Count, mean, standard deviation (n - 1), min and max of a numeric column.
+@derive(Copy)
+pub struct Summary {
+    pub count: u64
+    pub mean: f64
+    pub std_dev: f64
+    pub min: f64
+    pub max: f64
+}
+
+pub fn DataFrame.describe(df: DataFrame, name: str) -> Summary fails { FrameError } {
+    let values = df.numbers(name)?
+    let count: u64 = 0
+    let mean: f64 = 0.0
+    let squares: f64 = 0.0
+    let low = nan()
+    let high = nan()
+    for x in values {
+        if std.f64.is_nan(x) { continue }
+        count += 1
+        let delta = x - mean
+        mean += delta / count.to_f64()
+        squares += delta * (x - mean)
+        if count == 1 || x < low { low = x }
+        if count == 1 || x > high { high = x }
+    }
+    let std_dev = if count > 1 { (squares / (count - 1).to_f64()).sqrt() } else { nan() }
+    Summary { count, mean: if count == 0 { nan() } else { mean }, std_dev, min: low, max: high }
+}
+
+/// Splits CSV text into records, honouring quoted fields.
+fn records(text: str) -> Vec<Vec<str>> fails { FrameError } {
+    let bytes: [u8] = text
+    let out: Vec<Vec<str>> = []
+    let row: Vec<str> = []
+    let field: Vec<u8> = []
+    let quoted = false
+    let used = false
+    let i: u64 = 0
+    while i < bytes.len() {
+        let c = bytes[i]
+        if quoted {
+            if c == '"' {
+                if i + 1 < bytes.len() && bytes[i + 1] == '"' {
+                    field.push('"')
+                    i += 1
+                } else {
+                    quoted = false
+                }
+            } else {
+                field.push(c)
+            }
+        } else if c == '"' {
+            quoted = true
+            used = true
+        } else if c == ',' || c == '\n' {
+            row.push(std.sys.decode_utf8_lossy(std.mem.take(mut field)))
+            used = true
+            if c == '\n' {
+                // A blank line is not a record.
+                let done = std.mem.take(mut row)
+                if !(done.len() == 1 && done[0].is_empty()) { out.push(move done) }
+                used = false
+            }
+        } else if c != '\r' {
+            field.push(c)
+            used = true
+        }
+        i += 1
+    }
+    if quoted { fail FrameError { message: "unterminated quoted field" } }
+    if used || field.len() > 0 {
+        row.push(std.sys.decode_utf8_lossy(field))
+        out.push(row)
+    }
+    out
+}
+
+fn is_missing(s: str) -> bool { s.is_empty() || s == "NA" || s == "NaN" || s == "nan" || s == "null" }
+
+fn infer(cells: Vec<str>) -> Column {
+    let ints: Vec<i64> = []
+    let floats: Vec<f64> = []
+    let whole = true
+    for i in 0..cells.len() {
+        let cell = cells[i].trim()
+        if is_missing(cell) {
+            whole = false
+            floats.push(nan())
+            continue
+        }
+        if whole {
+            let parsed: Option<i64> = try std.num.parse_i64(cell)
+            if parsed is .Some(n) { ints.push(n) } else { whole = false }
+        }
+        let parsed: Option<f64> = try std.num.parse_f64(cell)
+        if parsed is .Some(x) { floats.push(x) } else { return .Text(cells.clone()) }
+    }
+    if whole { .Int(ints) } else { .Float(floats) }
+}
+
+/// Parses CSV with a header row, inferring integer, float and text columns.
+pub fn parse_csv(text: str) -> DataFrame fails { FrameError } {
+    let rows = records(text)?
+    if rows.len() == 0 { fail FrameError { message: "the CSV is empty" } }
+    let width = rows[0].len()
+    for r in 1..rows.len() {
+        if rows[r].len() != width { fail FrameError { message: "row $r has ${rows[r].len()} fields, not $width" } }
+    }
+    let out = DataFrame.new()
+    for c in 0..width {
+        let cells: Vec<str> = []
+        for r in 1..rows.len() { cells.push(rows[r][c].clone()) }
+        out.names.push(rows[0][c].clone())
+        out.columns.push(infer(cells))
+    }
+    out
+}
+
+pub fn read_csv(path: str) -> DataFrame needs { std.sys.Fs } fails { std.sys.IoError, FrameError } {
+    let bytes = std.sys.Fs.read(path)?
+    let text = std.sys.decode_utf8_lossy(bytes)
+    parse_csv(text)?
+}
+
+fn csv_field(s: str) -> str {
+    if !(s.contains(",") || s.contains("\"") || s.contains("\n")) { return s.clone() }
+    let doubled = s.replace("\"", "\"\"")
+    "\"$doubled\""
+}
+
+pub fn DataFrame.to_csv(df: DataFrame) -> str {
+    let out = std.bytes.Bytes.new()
+    for c in 0..df.names.len() {
+        if c > 0 { out.push_str(",") }
+        let name = csv_field(df.names[c])
+        out.push_str(name)
+    }
+    out.push_str("\n")
+    for r in 0..df.rows() {
+        for c in 0..df.columns.len() {
+            if c > 0 { out.push_str(",") }
+            let cell = df.columns[c].text(r)
+            let quoted = csv_field(cell)
+            out.push_str(quoted)
+        }
+        out.push_str("\n")
+    }
+    std.sys.decode_utf8_lossy(std.bytes.Bytes.into_vec(move out))
+}

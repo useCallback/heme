@@ -1,0 +1,18 @@
+# Heme
+
+> Machine learning library written in the Blood language: tensors, autograd, GPT-2 and LLaMA-family models, training, model formats, ONNX, tokenizer, DataFrame. Early (0.1.0), CPU training, slower than PyTorch.
+
+## Docs
+- [README](README.md): overview, install, verified behaviour, speed
+- [Getting started](docs/getting-started.md)
+- [Command line](docs/cli.md)
+- [Library guide](docs/library.md)
+- [Formats](docs/formats.md): what loads, what is refused
+- [Architecture](docs/architecture.md)
+- [Testing](docs/testing.md)
+- [Roadmap and limitations](docs/roadmap.md)
+
+## Agents
+- [AGENTS.md](AGENTS.md)
+- [Skill: using Heme](skills/heme/SKILL.md)
+- [Skill: developing Heme](skills/heme-dev/SKILL.md)

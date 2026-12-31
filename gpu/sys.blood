@@ -1,0 +1,59 @@
+namespace heme_gpu
+
+/// A GPU runtime that is missing or refused a request.
+pub struct GpuError {
+    pub message: str
+}
+
+/// The Windows loader, plus indirect calls into whatever it loads. Drivers are
+/// found at run time, so Heme builds and runs on machines without them.
+pub shareable extern service Sys {
+    fn load_library(name: std.ffi.CStr) -> u64 = "LoadLibraryA";
+    fn get_proc(module: u64, name: std.ffi.CStr) -> u64 = "GetProcAddress";
+
+    // OpenCL
+    @indirect fn cl_get_platform_ids(fp: u64, n: u32, @ptr mut platforms: [u64], mut count: u32) -> i32;
+    @indirect fn cl_get_device_ids(fp: u64, platform: u64, kind: u64, n: u32, @ptr mut devices: [u64], mut count: u32) -> i32;
+    @indirect fn cl_get_device_info(fp: u64, device: u64, param: u32, size: u64, @ptr mut value: [u8], mut used: u64) -> i32;
+    @indirect fn cl_create_context(fp: u64, props: u64, n: u32, mut device: u64, notify: u64, data: u64, mut err: i32) -> u64;
+    @indirect fn cl_create_queue(fp: u64, context: u64, device: u64, props: u64, mut err: i32) -> u64;
+    @indirect fn cl_create_program(fp: u64, context: u64, n: u32, mut source: u64, lengths: u64, mut err: i32) -> u64;
+    @indirect fn cl_build_program(fp: u64, program: u64, n: u32, mut device: u64, options: u64, notify: u64, data: u64) -> i32;
+    @indirect fn cl_get_build_info(fp: u64, program: u64, device: u64, param: u32, size: u64, @ptr mut value: [u8], mut used: u64) -> i32;
+    @indirect fn cl_create_kernel(fp: u64, program: u64, name: u64, mut err: i32) -> u64;
+    @indirect fn cl_create_buffer(fp: u64, context: u64, flags: u64, size: u64, host: u64, mut err: i32) -> u64;
+    @indirect fn cl_write(fp: u64, queue: u64, buffer: u64, blocking: u32, offset: u64, size: u64, @ptr src: [f32], n: u32, waits: u64, event: u64) -> i32;
+    @indirect fn cl_read(fp: u64, queue: u64, buffer: u64, blocking: u32, offset: u64, size: u64, @ptr mut dst: [f32], n: u32, waits: u64, event: u64) -> i32;
+    @indirect fn cl_set_arg_mem(fp: u64, kernel: u64, index: u32, size: u64, mut value: u64) -> i32;
+    @indirect fn cl_set_arg_int(fp: u64, kernel: u64, index: u32, size: u64, mut value: u32) -> i32;
+    @indirect fn cl_enqueue_kernel(fp: u64, queue: u64, kernel: u64, dims: u32, offset: u64, @ptr global: [u64], local: u64, n: u32, waits: u64, event: u64) -> i32;
+    @indirect fn cl_handle(fp: u64, handle: u64) -> i32;
+
+    // CUDA driver API
+    @indirect fn cu_init(fp: u64, flags: u32) -> i32;
+    @indirect fn cu_device_get(fp: u64, mut device: i32, ordinal: i32) -> i32;
+    @indirect fn cu_device_name(fp: u64, @ptr mut name: [u8], size: i32, device: i32) -> i32;
+    @indirect fn cu_ctx_create(fp: u64, mut context: u64, flags: u32, device: i32) -> i32;
+    @indirect fn cu_module_load(fp: u64, mut module: u64, image: u64) -> i32;
+    @indirect fn cu_module_function(fp: u64, mut function: u64, module: u64, name: u64) -> i32;
+    @indirect fn cu_mem_alloc(fp: u64, mut address: u64, size: u64) -> i32;
+    @indirect fn cu_copy_to(fp: u64, address: u64, @ptr src: [f32], size: u64) -> i32;
+    @indirect fn cu_copy_from(fp: u64, @ptr mut dst: [f32], address: u64, size: u64) -> i32;
+    @indirect fn cu_launch(fp: u64, function: u64, gx: u32, gy: u32, gz: u32, bx: u32, by: u32, bz: u32, shared: u32, stream: u64, params: u64, extra: u64) -> i32;
+    @indirect fn cu_sync(fp: u64) -> i32;
+    @indirect fn cu_free(fp: u64, address: u64) -> i32;
+}
+
+/// Address of `name` in `module`, failing if the driver lacks it.
+pub fn symbol(module: u64, name: std.ffi.CStr, label: str) -> u64 needs { Sys } fails { GpuError } {
+    let at = Sys.get_proc(module, name)
+    if at == 0 { fail GpuError { message: "driver has no $label" } }
+    at
+}
+
+/// Turns a NUL-padded driver string into a `str`.
+pub fn driver_text(bytes: [u8]) -> str {
+    let n: u64 = 0
+    while n < bytes.len() && bytes[n] != 0 { n += 1 }
+    std.text.from_utf8_slice(bytes[0..n]) catch { std.Malformed { .. } => "(unreadable)" }
+}

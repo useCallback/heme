@@ -1,0 +1,172 @@
+namespace heme
+
+/// A model file that cannot be read as asked.
+pub struct FormatError {
+    pub message: str
+}
+
+fn half_to_f32(h: u32) -> f32 {
+    let sign = (h & 0x8000) << 16
+    let exp = (h >> 10) & 0x1f
+    let frac = h & 0x3ff
+    if exp == 0x1f { return std.f32.from_bits(sign | 0x7f800000 | (frac << 13)) }
+    if exp == 0 {
+        // Subnormal: frac * 2^-24.
+        let v = frac.to_f32() * 0.000000059604645
+        return if sign == 0 { v } else { 0.0 - v }
+    }
+    std.f32.from_bits(sign | ((exp + 112) << 23) | (frac << 13))
+}
+
+pub fn dtype_size(dtype: str) -> Option<u64> {
+    match dtype {
+        "F32" | "I32" => .Some(4)
+        "F16" | "BF16" => .Some(2)
+        "F64" | "I64" => .Some(8)
+        "U8" | "I8" | "BOOL" => .Some(1)
+        _ => .None
+    }
+}
+
+/// Largest element count or file offset accepted from a file.
+pub const FILE_LIMIT: u64 = 0x1_0000_0000_0000
+
+/// `numel` for a shape read from a file, which must not overflow.
+pub fn checked_numel(shape: [u64]) -> u64 fails { FormatError } {
+    let n: u64 = 1
+    for d in shape {
+        if d != 0 && n > FILE_LIMIT / d { fail FormatError { message: "tensor shape is too large" } }
+        n *= d
+    }
+    n
+}
+
+/// Converts little-endian elements of `dtype` to f32.
+pub fn decode_elements(dtype: str, bytes: [u8], count: u64) -> Vec<f32> fails { FormatError } {
+    let size = dtype_size(dtype) ?? 0
+    if size == 0 { fail FormatError { message: "unsupported dtype $dtype" } }
+    if bytes.len() / size < count { fail FormatError { message: "tensor data is truncated" } }
+    let out: Vec<f32> = Vec.with_capacity<f32>(count)
+    for i in 0..count {
+        let at = i * size
+        let v: f32 = match dtype {
+            "F32" => std.f32.from_bits(std.bytes.load_u32_le(bytes, at))
+            "F16" => half_to_f32(std.bytes.load_u16_le(bytes, at).to_u32())
+            "BF16" => std.f32.from_bits(std.bytes.load_u16_le(bytes, at).to_u32() << 16)
+            "F64" => std.f64.from_bits(std.bytes.load_u64_le(bytes, at)).to_f32()
+            "I64" => std.bytes.load_u64_le(bytes, at).to_i64().to_f32()
+            "I32" => std.bytes.load_u32_le(bytes, at).to_i32().to_f32()
+            "I8" => bytes[at].to_i8().to_f32()
+            _ => bytes[at].to_f32()
+        }
+        out.push(v)
+    }
+    out
+}
+
+/// Parses a `.safetensors` file.
+pub fn parse_safetensors(bytes: [u8]) -> Params fails { FormatError } {
+    if bytes.len() < 8 { fail FormatError { message: "file too short for safetensors" } }
+    let header_len = std.bytes.load_u64_le(bytes, 0)
+    if header_len > bytes.len() - 8 { fail FormatError { message: "header length exceeds file" } }
+    let header = std.json.Value.parse_bytes(bytes[8..(8 + header_len)]) catch {
+        std.json.Bad { .. } => { fail FormatError { message: "header is not valid JSON" } }
+    }
+    let data_start = 8 + header_len
+    let out = Params.new()
+    match header {
+        .Object { keys, values } => {
+            for i in 0..keys.len() {
+                if keys[i] == "__metadata__" { continue }
+                let (dtype, shape, start, end) = tensor_entry(values[i])?
+                if end < start || end > bytes.len() - data_start {
+                    fail FormatError { message: "tensor offsets are outside the file" }
+                }
+                let data = decode_elements(dtype, bytes[(data_start + start)..(data_start + end)], checked_numel(shape.view_of())?)?
+                let name = keys[i].clone()
+                let _ = out.add(name, Tensor { shape, data })
+            }
+        }
+        _ => fail FormatError { message: "header is not a JSON object" }
+    }
+    out
+}
+
+fn tensor_entry(entry: std.json.Value) -> (str, Vec<u64>, u64, u64) fails { FormatError } {
+    let dtype_value = entry.get("dtype") catch { NotFound { .. } => { fail FormatError { message: "tensor without dtype" } } }
+    let shape_value = entry.get("shape") catch { NotFound { .. } => { fail FormatError { message: "tensor without shape" } } }
+    let offsets = entry.get("data_offsets") catch { NotFound { .. } => { fail FormatError { message: "tensor without offsets" } } }
+    let dtype = dtype_value.as_str() ?? ""
+    let shape: Vec<u64> = []
+    for i in 0..shape_value.len() { shape.push(json_index(shape_value, i)?) }
+    let start = json_index(offsets, 0)?
+    let end = json_index(offsets, 1)?
+    (dtype, shape, start, end)
+}
+
+fn json_index(list: std.json.Value, i: u64) -> u64 fails { FormatError } {
+    let item = list.at(i) catch { NotFound { .. } => { fail FormatError { message: "short list in header" } } }
+    let .Some(n) = item.as_u64() else { fail FormatError { message: "expected a non-negative integer" } }
+    n
+}
+
+/// Serializes `params` as F32 safetensors.
+pub fn encode_safetensors(params: Params) -> Vec<u8> {
+    let header = std.bytes.Bytes.new()
+    header.push_str("{")
+    let at: u64 = 0
+    for i in 0..params.names.len() {
+        if i > 0 { header.push_str(",") }
+        let size = params.tensors[i].len() * 4
+        let name = std.json.encode(params.names[i].clone())
+        header.push_str(name)
+        header.push_str(":{\"dtype\":\"F32\",\"shape\":[")
+        for d in 0..params.tensors[i].shape.len() {
+            if d > 0 { header.push_str(",") }
+            header.push_u64(params.tensors[i].shape[d])
+        }
+        header.push_str("],\"data_offsets\":[")
+        header.push_u64(at)
+        header.push_str(",")
+        header.push_u64(at + size)
+        header.push_str("]}")
+        at += size
+    }
+    header.push_str("}")
+    // The data section starts on an 8-byte boundary.
+    while header.len() % 8 != 0 { header.push_str(" ") }
+
+    let out = std.bytes.Bytes.with_capacity(8 + header.len() + at)
+    out.push_u64_le(header.len())
+    out.push_bytes(header.view_of())
+    for i in 0..params.tensors.len() {
+        for k in 0..params.tensors[i].len() { out.push_u32_le(std.f32.to_bits(params.tensors[i].data[k])) }
+    }
+    std.bytes.Bytes.into_vec(move out)
+}
+
+pub fn load_safetensors(path: str) -> Params needs { std.sys.Fs } fails { std.sys.IoError, FormatError } {
+    let bytes = std.sys.Fs.read(path)?
+    parse_safetensors(bytes.view_of())?
+}
+
+pub fn save_safetensors(path: str, params: Params) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let bytes = encode_safetensors(params)
+    std.sys.Fs.write(path, bytes)?
+}
+
+/// Copies weights from `source` into `target` by name, trying `prefix + name` too.
+pub fn Params.load_from(mut target: Params, source: Params, prefix: str) fails { FormatError } {
+    for i in 0..target.names.len() {
+        let name = target.names[i].clone()
+        let found = match source.find(name) {
+            .Some(at) => Option.Some(at)
+            .None => source.find("$prefix$name")
+        }
+        let .Some(at) = found else { fail FormatError { message: "missing tensor $name" } }
+        if !target.tensors[i].same_shape(source.tensors[at]) {
+            fail FormatError { message: "shape mismatch for $name" }
+        }
+        target.tensors[i] = source.tensors[at].dup()
+    }
+}

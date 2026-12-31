@@ -1,0 +1,170 @@
+namespace heme_gpu
+
+// CUDA through the driver API (`nvcuda.dll`), with a hand-written PTX kernel, so
+// no CUDA toolkit is needed. NOT YET RUN ON NVIDIA HARDWARE.
+
+const PTX_SOURCE: str = """
+.version 6.0
+.target sm_50
+.address_size 64
+
+.visible .entry matmul(
+    .param .u64 p_a, .param .u64 p_b, .param .u64 p_c,
+    .param .u32 p_m, .param .u32 p_k, .param .u32 p_n)
+{
+    .reg .pred %p<4>;
+    .reg .f32 %f<4>;
+    .reg .u32 %r<12>;
+    .reg .u64 %rd<10>;
+
+    ld.param.u64 %rd0, [p_a];
+    ld.param.u64 %rd1, [p_b];
+    ld.param.u64 %rd2, [p_c];
+    ld.param.u32 %r0, [p_m];
+    ld.param.u32 %r1, [p_k];
+    ld.param.u32 %r2, [p_n];
+
+    mov.u32 %r3, %ctaid.x;
+    mov.u32 %r4, %ntid.x;
+    mov.u32 %r5, %tid.x;
+    mad.lo.u32 %r6, %r3, %r4, %r5;          // column
+    mov.u32 %r3, %ctaid.y;
+    mov.u32 %r4, %ntid.y;
+    mov.u32 %r5, %tid.y;
+    mad.lo.u32 %r7, %r3, %r4, %r5;          // row
+    setp.ge.u32 %p0, %r6, %r2;
+    setp.ge.u32 %p1, %r7, %r0;
+    or.pred %p2, %p0, %p1;
+    @%p2 bra DONE;
+
+    mul.lo.u32 %r8, %r7, %r1;               // row * k
+    cvt.u64.u32 %rd3, %r8;
+    shl.b64 %rd3, %rd3, 2;
+    add.u64 %rd4, %rd0, %rd3;               // &a[row * k]
+    cvt.u64.u32 %rd5, %r6;
+    shl.b64 %rd5, %rd5, 2;
+    add.u64 %rd6, %rd1, %rd5;               // &b[column]
+    cvt.u64.u32 %rd7, %r2;
+    shl.b64 %rd7, %rd7, 2;                  // stride of b
+    mov.f32 %f0, 0f00000000;
+    mov.u32 %r9, 0;
+LOOP:
+    setp.ge.u32 %p3, %r9, %r1;
+    @%p3 bra STORE;
+    ld.global.f32 %f1, [%rd4];
+    ld.global.f32 %f2, [%rd6];
+    fma.rn.f32 %f0, %f1, %f2, %f0;
+    add.u64 %rd4, %rd4, 4;
+    add.u64 %rd6, %rd6, %rd7;
+    add.u32 %r9, %r9, 1;
+    bra LOOP;
+STORE:
+    mad.lo.u32 %r10, %r7, %r2, %r6;
+    cvt.u64.u32 %rd8, %r10;
+    shl.b64 %rd8, %rd8, 2;
+    add.u64 %rd9, %rd2, %rd8;
+    st.global.f32 [%rd9], %f0;
+DONE:
+    ret;
+}
+"""
+
+/// Entry points resolved from `nvcuda.dll`.
+@derive(Copy)
+pub struct CuApi {
+    pub alloc: u64
+    pub alloc_host: u64
+    pub copy_to: u64
+    pub copy_from: u64
+    pub launch: u64
+    pub sync: u64
+    pub free: u64
+}
+
+/// An NVIDIA GPU with the Heme kernels loaded.
+pub struct Cuda {
+    pub name: str
+    pub kernel: u64
+    pub api: CuApi
+    /// Pinned host memory: six argument slots, then six pointers to them.
+    pub arguments: u64
+}
+
+fn check_cuda(code: i32, what: str) fails { GpuError } {
+    if code != 0 { fail GpuError { message: "CUDA $what failed with code $code" } }
+}
+
+pub fn Cuda.open() -> Cuda needs { Sys, std.mem.Arena, std.Unsafe } fails { GpuError } {
+    let dll = Sys.load_library(c"nvcuda.dll")
+    if dll == 0 { fail GpuError { message: "nvcuda.dll not found (no NVIDIA driver)" } }
+
+    check_cuda(Sys.cu_init(symbol(dll, c"cuInit", "cuInit")?, 0), "initialisation")?
+    let device: i32 = 0
+    check_cuda(Sys.cu_device_get(symbol(dll, c"cuDeviceGet", "cuDeviceGet")?, mut device, 0), "device query")?
+    let text: Vec<u8> = Vec.filled(256, 0u8)
+    check_cuda(Sys.cu_device_name(symbol(dll, c"cuDeviceGetName", "cuDeviceGetName")?, mut text.items.slice_mut(0, 256), 255, device), "name query")?
+    let name = driver_text(text.view_of())
+    let context: u64 = 0
+    check_cuda(Sys.cu_ctx_create(symbol(dll, c"cuCtxCreate_v2", "cuCtxCreate_v2")?, mut context, 0, device), "context creation")?
+
+    let source = std.ffi.CStr.from_str(PTX_SOURCE) catch {
+        std.Malformed { .. } => { fail GpuError { message: "kernel source has a NUL byte" } }
+    }
+    let module: u64 = 0
+    check_cuda(Sys.cu_module_load(symbol(dll, c"cuModuleLoadData", "cuModuleLoadData")?, mut module, source.as_ptr()), "kernel load")?
+    let kernel: u64 = 0
+    let kernel_name = c"matmul"
+    check_cuda(Sys.cu_module_function(symbol(dll, c"cuModuleGetFunction", "cuModuleGetFunction")?, mut kernel, module, kernel_name.as_ptr()), "kernel lookup")?
+
+    let api = CuApi {
+        alloc: symbol(dll, c"cuMemAlloc_v2", "cuMemAlloc_v2")?
+        alloc_host: symbol(dll, c"cuMemAllocHost_v2", "cuMemAllocHost_v2")?
+        copy_to: symbol(dll, c"cuMemcpyHtoD_v2", "cuMemcpyHtoD_v2")?
+        copy_from: symbol(dll, c"cuMemcpyDtoH_v2", "cuMemcpyDtoH_v2")?
+        launch: symbol(dll, c"cuLaunchKernel", "cuLaunchKernel")?
+        sync: symbol(dll, c"cuCtxSynchronize", "cuCtxSynchronize")?
+        free: symbol(dll, c"cuMemFree_v2", "cuMemFree_v2")?
+    }
+    let arguments: u64 = 0
+    check_cuda(Sys.cu_mem_alloc(api.alloc_host, mut arguments, 96), "argument allocation")?
+    Cuda { name, kernel, api, arguments }
+}
+
+fn Cuda.buffer(d: Cuda, count: u64) -> u64 needs { Sys } fails { GpuError } {
+    let address: u64 = 0
+    check_cuda(Sys.cu_mem_alloc(d.api.alloc, mut address, count * 4), "buffer allocation")?
+    address
+}
+
+/// `a @ b` for 2-D tensors, computed on the GPU.
+pub fn Cuda.matmul(d: Cuda, a: heme.Tensor, b: heme.Tensor) -> heme.Tensor needs { Sys, std.Unsafe } fails { GpuError } {
+    assert a.shape.len() == 2 && b.shape.len() == 2 && a.shape[1] == b.shape[0]
+    let m = a.shape[0]
+    let k = a.shape[1]
+    let n = b.shape[1]
+    assert m > 0 && k > 0 && n > 0
+    let out = heme.Tensor.zeros([m, n])
+
+    let first = d.buffer(m * k)?
+    let second = d.buffer(k * n)?
+    let result = d.buffer(m * n)?
+    check_cuda(Sys.cu_copy_to(d.api.copy_to, first, a.data.view_of(), m * k * 4), "upload")?
+    check_cuda(Sys.cu_copy_to(d.api.copy_to, second, b.data.view_of(), k * n * 4), "upload")?
+
+    // `cuLaunchKernel` takes an array of pointers to the arguments.
+    let slots: std.ffi.MutPtr<u64> = std.ffi.MutPtr.from_raw(d.arguments)
+    let values: [u64; 6] = [first, second, result, m, k, n]
+    for i in 0..6u64 {
+        slots.write_at(i, values[i])
+        slots.write_at(6 + i, d.arguments + 8 * i)
+    }
+    let gx = ((n + 15) / 16).to_u32()
+    let gy = ((m + 15) / 16).to_u32()
+    check_cuda(Sys.cu_launch(d.api.launch, d.kernel, gx, gy, 1, 16, 16, 1, 0, 0, d.arguments + 48, 0), "launch")?
+    check_cuda(Sys.cu_sync(d.api.sync), "synchronisation")?
+    check_cuda(Sys.cu_copy_from(d.api.copy_from, mut out.data.items.slice_mut(0, m * n), result, m * n * 4), "download")?
+    check_cuda(Sys.cu_free(d.api.free, first), "release")?
+    check_cuda(Sys.cu_free(d.api.free, second), "release")?
+    check_cuda(Sys.cu_free(d.api.free, result), "release")?
+    out
+}

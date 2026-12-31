@@ -1,0 +1,131 @@
+namespace heme
+
+// Eight-lane transcendental functions (AVX2 + FMA), good to about 1 ulp of f32
+// in range, far faster than calling the scalar ones per element.
+
+const LOG2E: f32 = 1.44269504
+const LN2_HI: f32 = 0.693359375
+const LN2_LO: f32 = -0.000212194440
+/// Adding this puts the rounded integer part of a small float in its low bits.
+const ROUND_MAGIC: f32 = 12582912.0
+
+/// `e^x` per lane. Inputs are clamped to the finite f32 range.
+@overflow(wrap) @inline(always)
+pub fn exp8(x: simd<f32, 8>) -> simd<f32, 8> {
+    let lo = std.simd.f32x8.splat(-87.0)
+    let hi = std.simd.f32x8.splat(88.0)
+    let low = std.simd.f32x8.select(x < lo, lo, x)
+    let v = std.simd.f32x8.select(low > hi, hi, low)
+
+    let magic = std.simd.f32x8.splat(ROUND_MAGIC)
+    let k = std.simd.f32x8.fma(v, std.simd.f32x8.splat(LOG2E), magic)
+    let n = k - magic
+    let r0 = std.simd.f32x8.fma(n, std.simd.f32x8.splat(0.0 - LN2_HI), v)
+    let r = std.simd.f32x8.fma(n, std.simd.f32x8.splat(0.0 - LN2_LO), r0)
+
+    let p0 = std.simd.f32x8.splat(0.00019875691)
+    let p1 = std.simd.f32x8.fma(p0, r, std.simd.f32x8.splat(0.0013981999))
+    let p2 = std.simd.f32x8.fma(p1, r, std.simd.f32x8.splat(0.008333452))
+    let p3 = std.simd.f32x8.fma(p2, r, std.simd.f32x8.splat(0.041665796))
+    let p4 = std.simd.f32x8.fma(p3, r, std.simd.f32x8.splat(0.16666666))
+    let p5 = std.simd.f32x8.fma(p4, r, std.simd.f32x8.splat(0.5))
+    let poly = std.simd.f32x8.fma(p5, r * r, r + std.simd.f32x8.splat(1.0))
+
+    // `2^n`: the integer sits in the low bits of `k`, so shift it into the exponent.
+    let lanes = std.simd.f32x8.to_array(k)
+    for i in 0..8u64 { lanes[i] = std.f32.from_bits((std.f32.to_bits(lanes[i]) << 23).wrapping_add(0x3f800000)) }
+    poly * std.simd.f32x8.from_array(lanes)
+}
+
+/// `tanh(x)` per lane.
+@inline(always)
+pub fn tanh8(x: simd<f32, 8>) -> simd<f32, 8> {
+    let one = std.simd.f32x8.splat(1.0)
+    let two = std.simd.f32x8.splat(2.0)
+    one - two / (exp8(x * two) + one)
+}
+
+/// The tanh approximation of GELU per lane.
+@inline(always)
+pub fn gelu_tanh8(x: simd<f32, 8>) -> simd<f32, 8> {
+    let cubed = x * x * x
+    let inner = std.simd.f32x8.fma(cubed, std.simd.f32x8.splat(0.044715), x) * std.simd.f32x8.splat(0.7978846)
+    std.simd.f32x8.splat(0.5) * x * (std.simd.f32x8.splat(1.0) + tanh8(inner))
+}
+
+/// `out[i] = gelu_tanh(x[i])`.
+pub fn gelu_tanh_into(x: [f32], mut out: [f32]) {
+    let n = x.len()
+    let i: u64 = 0
+    while i + 8 <= n {
+        std.simd.f32x8.store_slice(gelu_tanh8(std.simd.f32x8.load_slice(x, i)), mut out, i)
+        i += 8
+    }
+    while i < n {
+        out[i] = gelu_tanh_f32(x[i])
+        i += 1
+    }
+}
+
+/// Softmax of `x[at..at + width]` into the same range of `out`.
+pub fn softmax_row(x: [f32], mut out: [f32], at: u64, width: u64) {
+    let top = x[at]
+    for j in 1..width { top = std.f32.max(top, x[at + j]) }
+    let shift = std.simd.f32x8.splat(top)
+    let acc = std.simd.f32x8.splat(0.0)
+    let total: f32 = 0.0
+    let i: u64 = 0
+    while i + 8 <= width {
+        let e = exp8(std.simd.f32x8.load_slice(x, at + i) - shift)
+        std.simd.f32x8.store_slice(e, mut out, at + i)
+        acc = acc + e
+        i += 8
+    }
+    while i < width {
+        let e = std.f32.exp(x[at + i] - top)
+        out[at + i] = e
+        total += e
+        i += 1
+    }
+    for lane in 0..8u64 { total += std.simd.f32x8.lane(acc, lane) }
+    let inverse = 1.0 / total
+    let scale = std.simd.f32x8.splat(inverse)
+    let j: u64 = 0
+    while j + 8 <= width {
+        std.simd.f32x8.store_slice(std.simd.f32x8.load_slice(out, at + j) * scale, mut out, at + j)
+        j += 8
+    }
+    while j < width {
+        out[at + j] *= inverse
+        j += 1
+    }
+}
+
+/// `d[i] *= gelu_tanh'(x[i])`.
+pub fn gelu_tanh_slope_in_place(x: [f32], mut d: [f32]) {
+    let n = x.len()
+    let i: u64 = 0
+    let one = std.simd.f32x8.splat(1.0)
+    let half = std.simd.f32x8.splat(0.5)
+    let outer = std.simd.f32x8.splat(0.7978846)
+    let cube = std.simd.f32x8.splat(0.044715)
+    while i + 8 <= n {
+        let v = std.simd.f32x8.load_slice(x, i)
+        let squared = v * v
+        let t = tanh8(std.simd.f32x8.fma(squared * v, cube, v) * outer)
+        let inner = outer * std.simd.f32x8.fma(squared, std.simd.f32x8.splat(0.134145), one)
+        let slope = std.simd.f32x8.fma(half * v * (one - t * t), inner, half * (one + t))
+        std.simd.f32x8.store_slice(std.simd.f32x8.load_slice(d, i) * slope, mut d, i)
+        i += 8
+    }
+    while i < n {
+        d[i] *= gelu_tanh_slope(x[i])
+        i += 1
+    }
+}
+
+pub fn gelu_tanh_slope(x: f32) -> f32 {
+    let t = std.f32.tanh(0.7978846 * (x + 0.044715 * x * x * x))
+    let inner = 0.7978846 * (1.0 + 3.0 * 0.044715 * x * x)
+    0.5 * (1.0 + t) + 0.5 * x * (1.0 - t * t) * inner
+}

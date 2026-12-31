@@ -1,0 +1,35 @@
+namespace heme_examples.autograd
+
+/// Fits `y = w x + b` to points on the line `y = 3x - 1` by gradient descent.
+fn run() needs { std.tasks.Tasks, std.sys.Stdio } fails { std.sys.IoError } {
+    let x = heme.Tensor.from_vec([4, 1], [0.0f32, 1.0, 2.0, 3.0].to_vec())
+    let y = heme.Tensor.from_vec([4, 1], [-1.0f32, 2.0, 5.0, 8.0].to_vec())
+
+    let params = heme.Params.new()
+    let w = params.add("w", heme.Tensor.zeros([1, 1]))
+    let b = params.add("b", heme.Tensor.zeros([1]))
+    let optimizer = heme.Sgd.new(params, 0.05, 0.9)
+
+    for _step in 0..200u64 {
+        let g = heme.Graph.new()
+        let vars = params.bind(mut g)
+        let inputs = g.input(x.dup())
+        let targets = g.input(y.dup())
+        let scaled = g.matmul(inputs, vars[w])
+        let predicted = g.add(scaled, vars[b])
+        let difference = g.sub(predicted, targets)
+        let squared = g.mul(difference, difference)
+        let loss = g.mean(squared)
+        g.backward(loss)
+        let gradients = g.grads_of(vars.view_of())
+        optimizer.step(mut params, gradients.view_of())
+    }
+
+    let slope = params.tensors[w].data[0]
+    let intercept = params.tensors[b].data[0]
+    std.sys.Stdio.write_out("y = $slope x + $intercept\n")?
+}
+
+pub fn main() needs { std.sys.Stdio } fails { std.sys.IoError } {
+    provide { std.tasks.PoolTasks } { run()? }
+}

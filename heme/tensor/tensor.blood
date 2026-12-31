@@ -1,0 +1,253 @@
+namespace heme
+
+/// A dense, row-major (C order) f32 tensor. Loaders convert other dtypes to f32.
+pub struct Tensor {
+    pub shape: Vec<u64>
+    pub data: Vec<f32>
+}
+
+pub fn numel(shape: [u64]) -> u64 {
+    let n: u64 = 1
+    for d in shape { n *= d }
+    n
+}
+
+/// Row-major strides of `shape`.
+pub fn strides(shape: [u64]) -> Vec<u64> {
+    let out: Vec<u64> = Vec.filled(shape.len(), 1)
+    let i = shape.len()
+    let acc: u64 = 1
+    while i > 0 {
+        i -= 1
+        out[i] = acc
+        acc *= shape[i]
+    }
+    out
+}
+
+pub fn Tensor.zeros(shape: [u64]) -> Tensor {
+    Tensor { shape: shape.to_vec(), data: Vec.filled(numel(shape), 0.0) }
+}
+
+pub fn Tensor.full(shape: [u64], value: f32) -> Tensor {
+    Tensor { shape: shape.to_vec(), data: Vec.filled(numel(shape), value) }
+}
+
+pub fn Tensor.ones(shape: [u64]) -> Tensor { Tensor.full(shape, 1.0) }
+
+pub fn Tensor.scalar(value: f32) -> Tensor { Tensor.full([], value) }
+
+pub fn Tensor.from_vec(shape: [u64], move data: Vec<f32>) -> Tensor {
+    assert data.len() == numel(shape)
+    Tensor { shape: shape.to_vec(), data }
+}
+
+/// `0, 1, ..., n - 1`.
+pub fn Tensor.arange(n: u64) -> Tensor {
+    let data: Vec<f32> = Vec.with_capacity<f32>(n)
+    for i in 0..n { data.push(i.to_f32()) }
+    Tensor { shape: [n].to_vec(), data }
+}
+
+pub fn Tensor.dup(t: Tensor) -> Tensor {
+    Tensor { shape: t.shape.clone(), data: t.data.clone() }
+}
+
+pub fn Tensor.len(t: Tensor) -> u64 { t.data.len() }
+
+pub fn Tensor.rank(t: Tensor) -> u64 { t.shape.len() }
+
+/// Size of dimension `i`.
+pub fn Tensor.dim(t: Tensor, i: u64) -> u64 { t.shape[i] }
+
+/// The only element of a one-element tensor.
+pub fn Tensor.item(t: Tensor) -> f32 {
+    assert t.data.len() == 1
+    t.data[0]
+}
+
+pub fn Tensor.at(t: Tensor, index: [u64]) -> f32 {
+    assert index.len() == t.shape.len()
+    let flat: u64 = 0
+    for i in 0..index.len() {
+        assert index[i] < t.shape[i]
+        flat = flat * t.shape[i] + index[i]
+    }
+    t.data[flat]
+}
+
+pub fn Tensor.same_shape(a: Tensor, b: Tensor) -> bool { shape_eq(a.shape, b.shape) }
+
+pub fn shape_eq(a: [u64], b: [u64]) -> bool {
+    if a.len() != b.len() { return false }
+    for i in 0..a.len() {
+        if a[i] != b[i] { return false }
+    }
+    true
+}
+
+pub fn Tensor.reshape(t: Tensor, shape: [u64]) -> Tensor {
+    assert numel(shape) == t.data.len()
+    Tensor { shape: shape.to_vec(), data: t.data.clone() }
+}
+
+/// Reorders dimensions: output dimension `i` is input dimension `order[i]`.
+pub fn Tensor.permute(t: Tensor, order: [u64]) -> Tensor {
+    let r = t.shape.len()
+    assert order.len() == r
+    if is_last_swap(order) { return transpose_last(t) }
+    let in_strides = strides(t.shape)
+    let shape: Vec<u64> = []
+    let step: Vec<u64> = []
+    for i in 0..r {
+        shape.push(t.shape[order[i]])
+        step.push(in_strides[order[i]])
+    }
+    let n = t.data.len()
+    let keeps_last = r > 0 && order[r - 1] == r - 1
+    let run: u64 = if keeps_last { t.shape[r - 1] } else { 1 }
+    let outer = if keeps_last { r - 1 } else { r }
+    let data: Vec<f32> = Vec.filled(n, 0.0)
+    let dst: [f32] = data.items.slice_mut(0, n)
+    let src: [f32] = t.data.view_of()
+    let index: Vec<u64> = Vec.filled(r, 0)
+    let offset: u64 = 0
+    for k in 0..(if run == 0 { 0 } else { n / run }) {
+        let at = k * run
+        let j: u64 = 0
+        while j + 8 <= run {
+            std.simd.f32x8.store_slice(std.simd.f32x8.load_slice(src, offset + j), mut dst, at + j)
+            j += 8
+        }
+        while j < run {
+            dst[at + j] = src[offset + j]
+            j += 1
+        }
+        let d = outer
+        while d > 0 {
+            d -= 1
+            index[d] += 1
+            offset += step[d]
+            if index[d] < shape[d] { break }
+            offset -= step[d] * shape[d]
+            index[d] = 0
+        }
+    }
+    Tensor { shape, data }
+}
+
+/// Swaps the last two dimensions.
+pub fn Tensor.t(t: Tensor) -> Tensor {
+    let r = t.shape.len()
+    assert r >= 2
+    let order: Vec<u64> = []
+    for i in 0..r { order.push(i) }
+    order[r - 2] = r - 1
+    order[r - 1] = r - 2
+    t.permute(order)
+}
+
+/// The slice `[start, end)` of dimension `axis`.
+pub fn Tensor.narrow(t: Tensor, axis: u64, start: u64, end: u64) -> Tensor {
+    assert axis < t.shape.len() && start <= end && end <= t.shape[axis]
+    let (outer, size, inner) = split_at(t.shape, axis)
+    let shape = t.shape.clone()
+    shape[axis] = end - start
+    let data: Vec<f32> = Vec.with_capacity<f32>(outer * (end - start) * inner)
+    for o in 0..outer {
+        let base = o * size * inner
+        for k in (base + start * inner)..(base + end * inner) { data.push(t.data[k]) }
+    }
+    Tensor { shape, data }
+}
+
+/// `(product before axis, size of axis, product after axis)`.
+pub fn split_at(shape: [u64], axis: u64) -> (u64, u64, u64) {
+    let outer: u64 = 1
+    let inner: u64 = 1
+    for i in 0..shape.len() {
+        if i < axis { outer *= shape[i] }
+        if i > axis { inner *= shape[i] }
+    }
+    (outer, shape[axis], inner)
+}
+
+/// Joins tensors along `axis`. All other dimensions must match.
+pub fn concat(parts: [Tensor], axis: u64) -> Tensor {
+    assert parts.len() > 0 && axis < parts[0].shape.len()
+    let (outer, _, inner) = split_at(parts[0].shape, axis)
+    let total: u64 = 0
+    for i in 0..parts.len() {
+        let (o, size, n) = split_at(parts[i].shape, axis)
+        assert o == outer && n == inner
+        total += size
+    }
+    let shape = parts[0].shape.clone()
+    shape[axis] = total
+    let data: Vec<f32> = Vec.with_capacity<f32>(outer * total * inner)
+    for o in 0..outer {
+        for i in 0..parts.len() {
+            let block = parts[i].shape[axis] * inner
+            for k in (o * block)..((o + 1) * block) { data.push(parts[i].data[k]) }
+        }
+    }
+    Tensor { shape, data }
+}
+
+/// Selects rows of dimension 0, the lookup behind embeddings.
+pub fn Tensor.index_select(t: Tensor, ids: [u64]) -> Tensor {
+    assert t.shape.len() >= 1
+    let (_, rows, width) = split_at(t.shape, 0)
+    let shape = t.shape.clone()
+    shape[0] = ids.len()
+    let data: Vec<f32> = Vec.with_capacity<f32>(ids.len() * width)
+    for id in ids {
+        assert id < rows
+        for k in (id * width)..((id + 1) * width) { data.push(t.data[k]) }
+    }
+    Tensor { shape, data }
+}
+
+fn is_last_swap(order: [u64]) -> bool {
+    let r = order.len()
+    if r < 2 || order[r - 1] != r - 2 || order[r - 2] != r - 1 { return false }
+    for i in 0..(r - 2) {
+        if order[i] != i { return false }
+    }
+    true
+}
+
+/// Side of the square tiles a transpose walks, so both sides stay in cache.
+const TILE: u64 = 32
+
+/// Swaps the last two dimensions, tile by tile.
+fn transpose_last(t: Tensor) -> Tensor {
+    let r = t.shape.len()
+    let rows = t.shape[r - 2]
+    let cols = t.shape[r - 1]
+    let shape = t.shape.clone()
+    shape[r - 2] = cols
+    shape[r - 1] = rows
+    let n = t.data.len()
+    let data: Vec<f32> = Vec.filled(n, 0.0)
+    let dst: [f32] = data.items.slice_mut(0, n)
+    let src: [f32] = t.data.view_of()
+    let size = rows * cols
+    for block in 0..(if size == 0 { 0 } else { n / size }) {
+        let base = block * size
+        let i0: u64 = 0
+        while i0 < rows {
+            let i1 = if i0 + TILE < rows { i0 + TILE } else { rows }
+            let j0: u64 = 0
+            while j0 < cols {
+                let j1 = if j0 + TILE < cols { j0 + TILE } else { cols }
+                for i in i0..i1 {
+                    for j in j0..j1 { dst[base + j * rows + i] = src[base + i * cols + j] }
+                }
+                j0 = j1
+            }
+            i0 = i1
+        }
+    }
+    Tensor { shape, data }
+}

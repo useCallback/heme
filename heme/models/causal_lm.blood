@@ -1,0 +1,78 @@
+namespace heme
+
+/// Any supported language model, so loading and generation are written once.
+pub enum CausalLm {
+    Gpt2(Gpt),
+    Llama(Llama),
+}
+
+/// Longest sequence the model accepts.
+pub fn CausalLm.context(m: CausalLm) -> u64 {
+    match m {
+        .Gpt2(gpt) => gpt.config.context
+        .Llama(llama) => llama.config.context
+    }
+}
+
+pub fn CausalLm.vocab(m: CausalLm) -> u64 {
+    match m {
+        .Gpt2(gpt) => gpt.config.vocab
+        .Llama(llama) => llama.config.vocab
+    }
+}
+
+/// Logits for the new `tokens`, one batch row, after the positions in `cache`.
+fn CausalLm.step(m: CausalLm, tokens: [u64], mut cache: KvCache) -> Tensor needs { std.tasks.Tasks } {
+    let g = Graph.new()
+    match m {
+        .Gpt2(gpt) => {
+            let vars = gpt.params.freeze(mut g)
+            let logits = gpt.forward_cached(mut g, vars.view_of(), tokens, 1, mut cache)
+            g.values[logits.id].narrow(0, tokens.len() - 1, tokens.len())
+        }
+        .Llama(llama) => {
+            let vars = llama.params.freeze(mut g)
+            let logits = llama.forward(mut g, vars.view_of(), tokens, 1, mut cache)
+            g.values[logits.id].narrow(0, tokens.len() - 1, tokens.len())
+        }
+    }
+}
+
+/// Extends `prompt` by `count` tokens. Past the context length, the window
+/// slides and the cache is rebuilt for every token.
+pub fn CausalLm.generate(m: CausalLm, prompt: [u64], count: u64, options: Sampling, mut rng: Rng) -> Vec<u64>
+    needs { std.tasks.Tasks } {
+    assert prompt.len() > 0
+    let tokens = prompt.to_vec()
+    let cache = KvCache.new()
+    let context = m.context()
+    // Tokens already in the cache.
+    let seen: u64 = 0
+    for _step in 0..count {
+        if tokens.len() > context {
+            cache.clear()
+            seen = tokens.len() - context
+        }
+        let fresh = tokens.slice(seen, tokens.len())
+        let last = m.step(fresh.view_of(), mut cache)
+        seen = tokens.len()
+        tokens.push(sample(last.data.view_of(), options, mut rng))
+    }
+    tokens
+}
+
+/// A deep copy.
+pub fn CausalLm.dup(m: CausalLm) -> CausalLm {
+    match m {
+        .Gpt2(gpt) => {
+            let copy = Gpt.new(gpt.config, 0)
+            for i in 0..gpt.params.tensors.len() { copy.params.tensors[i] = gpt.params.tensors[i].dup() }
+            .Gpt2(copy)
+        }
+        .Llama(llama) => {
+            let copy = Llama.new(llama.config, 0)
+            for i in 0..llama.params.tensors.len() { copy.params.tensors[i] = llama.params.tensors[i].dup() }
+            .Llama(copy)
+        }
+    }
+}

@@ -1,0 +1,109 @@
+namespace heme
+
+// Just enough Protocol Buffers for ONNX.
+
+/// One field: varints and fixed-width values in `number`, length-delimited ones
+/// as `start..end` of the source buffer.
+@derive(Copy)
+pub struct Field {
+    pub id: u64
+    pub wire: u64
+    pub number: u64
+    pub start: u64
+    pub end: u64
+}
+
+fn varint(b: [u8], mut at: u64, end: u64) -> u64 fails { FormatError } {
+    let out: u64 = 0
+    let shift: u64 = 0
+    loop {
+        if at >= end || shift > 63 { fail FormatError { message: "bad protobuf varint" } }
+        let byte = b[at]
+        at += 1
+        out |= (byte & 0x7f).to_u64() << shift
+        if byte < 0x80 { break }
+        shift += 7
+    }
+    out
+}
+
+/// The fields of the message in `b[start..end]`.
+pub fn fields(b: [u8], start: u64, end: u64) -> Vec<Field> fails { FormatError } {
+    let out: Vec<Field> = []
+    let at = start
+    while at < end {
+        let key = varint(b, mut at, end)?
+        let wire = key & 7
+        let id = key >> 3
+        let number: u64 = 0
+        let from = at
+        let to = at
+        match wire {
+            0 => number = varint(b, mut at, end)?
+            1 => {
+                if end - at < 8 { fail FormatError { message: "protobuf is truncated" } }
+                number = std.bytes.load_u64_le(b, at)
+                at += 8
+            }
+            2 => {
+                let len = varint(b, mut at, end)?
+                if len > end - at { fail FormatError { message: "protobuf is truncated" } }
+                from = at
+                to = at + len
+                at = to
+            }
+            5 => {
+                if end - at < 4 { fail FormatError { message: "protobuf is truncated" } }
+                number = std.bytes.load_u32_le(b, at).to_u64()
+                at += 4
+            }
+            _ => fail FormatError { message: "unsupported protobuf wire type" }
+        }
+        out.push(Field { id, wire, number, start: from, end: to })
+    }
+    out
+}
+
+pub fn field_text(b: [u8], f: Field) -> str fails { FormatError } {
+    let out = std.text.from_utf8_slice(b[f.start..f.end]) catch {
+        std.Malformed { .. } => { fail FormatError { message: "protobuf string is not UTF-8" } }
+    }
+    out
+}
+
+/// Appends a repeated integer field, packed or not.
+pub fn field_ints(b: [u8], f: Field, mut out: Vec<i64>) fails { FormatError } {
+    if f.wire == 0 {
+        out.push(f.number.to_i64())
+        return
+    }
+    let at = f.start
+    while at < f.end { out.push(varint(b, mut at, f.end)?.to_i64()) }
+}
+
+// --- writing ---
+
+pub fn put_varint(mut out: std.bytes.Bytes, value: u64) {
+    let v = value
+    while v >= 0x80 {
+        out.push_byte((v & 0x7f).to_u8() | 0x80)
+        v = v >> 7
+    }
+    out.push_byte(v.to_u8())
+}
+
+pub fn put_number(mut out: std.bytes.Bytes, id: u64, value: u64) {
+    put_varint(mut out, id << 3)
+    put_varint(mut out, value)
+}
+
+pub fn put_bytes(mut out: std.bytes.Bytes, id: u64, data: [u8]) {
+    put_varint(mut out, (id << 3) | 2)
+    put_varint(mut out, data.len())
+    out.push_bytes(data)
+}
+
+pub fn put_string(mut out: std.bytes.Bytes, id: u64, s: str) {
+    let data: [u8] = s
+    put_bytes(mut out, id, data)
+}

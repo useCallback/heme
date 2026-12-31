@@ -1,0 +1,269 @@
+namespace heme
+
+@derive(Copy, Eq)
+pub enum Binary { Add, Sub, Mul, Div, Pow, Max, Min }
+
+@derive(Copy, Eq)
+pub enum Unary { Neg, Exp, Ln, Sqrt, Abs, Relu, Gelu, Tanh, Sigmoid, Silu }
+
+@inline(always)
+pub fn apply_binary(op: Binary, a: f32, b: f32) -> f32 {
+    match op {
+        .Add => a + b
+        .Sub => a - b
+        .Mul => a * b
+        .Div => a / b
+        .Pow => std.f32.pow(a, b)
+        .Max => std.f32.max(a, b)
+        .Min => std.f32.min(a, b)
+    }
+}
+
+/// The exact (erf) form, matching `torch.nn.functional.gelu`.
+@inline(always)
+pub fn gelu_f32(x: f32) -> f32 {
+    0.5 * x * (1.0 + std.f32.erf(x * 0.70710677))
+}
+
+/// The tanh approximation GPT-2 uses (`gelu_new`).
+@inline(always)
+pub fn gelu_tanh_f32(x: f32) -> f32 {
+    0.5 * x * (1.0 + std.f32.tanh(0.7978846 * (x + 0.044715 * x * x * x)))
+}
+
+pub fn sigmoid_f32(x: f32) -> f32 { 1.0 / (1.0 + std.f32.exp(0.0 - x)) }
+
+@inline(always)
+pub fn apply_unary(op: Unary, x: f32) -> f32 {
+    match op {
+        .Neg => 0.0 - x
+        .Exp => std.f32.exp(x)
+        .Ln => std.f32.ln(x)
+        .Sqrt => x.sqrt()
+        .Abs => if x < 0.0 { 0.0 - x } else { x }
+        .Relu => if x > 0.0 { x } else { 0.0 }
+        .Gelu => gelu_f32(x)
+        .Tanh => std.f32.tanh(x)
+        .Sigmoid => sigmoid_f32(x)
+        .Silu => x * sigmoid_f32(x)
+    }
+}
+
+pub fn Tensor.map(t: Tensor, op: Unary) -> Tensor {
+    let n = t.data.len()
+    let data: Vec<f32> = Vec.with_capacity<f32>(n)
+    for i in 0..n { data.push(apply_unary(op, t.data[i])) }
+    Tensor { shape: t.shape.clone(), data }
+}
+
+/// NumPy broadcasting: the result shape of `a` and `b`.
+pub fn broadcast_shape(a: [u64], b: [u64]) -> Vec<u64> {
+    let r = if a.len() > b.len() { a.len() } else { b.len() }
+    let out: Vec<u64> = Vec.filled(r, 1)
+    for i in 0..r {
+        let da: u64 = if i + a.len() >= r { a[i + a.len() - r] } else { 1 }
+        let db: u64 = if i + b.len() >= r { b[i + b.len() - r] } else { 1 }
+        assert da == db || da == 1 || db == 1
+        out[i] = if da == 1 { db } else { da }
+    }
+    out
+}
+
+/// Strides of `shape` viewed as `target`: broadcast dimensions get stride 0.
+fn broadcast_strides(shape: [u64], target: [u64]) -> Vec<u64> {
+    let own = strides(shape)
+    let pad = target.len() - shape.len()
+    let out: Vec<u64> = Vec.filled(target.len(), 0)
+    for i in pad..target.len() {
+        if shape[i - pad] != 1 { out[i] = own[i - pad] }
+    }
+    out
+}
+
+/// Whether `short` equals the trailing dimensions of `long`.
+pub fn is_suffix(short: [u64], long: [u64]) -> bool {
+    if short.len() > long.len() || numel(short) == 0 { return false }
+    let pad = long.len() - short.len()
+    shape_eq(short, long[pad..long.len()])
+}
+
+pub fn Tensor.zip(a: Tensor, b: Tensor, op: Binary) -> Tensor {
+    let n = a.data.len()
+    let m = b.data.len()
+    if a.same_shape(b) {
+        let data: Vec<f32> = Vec.with_capacity<f32>(n)
+        for i in 0..n { data.push(apply_binary(op, a.data[i], b.data[i])) }
+        return Tensor { shape: a.shape.clone(), data }
+    }
+    if is_suffix(b.shape, a.shape) {
+        let data: Vec<f32> = Vec.with_capacity<f32>(n)
+        let start: u64 = 0
+        while start < n {
+            for j in 0..m { data.push(apply_binary(op, a.data[start + j], b.data[j])) }
+            start += m
+        }
+        return Tensor { shape: a.shape.clone(), data }
+    }
+    let shape = broadcast_shape(a.shape, b.shape)
+    let sa = broadcast_strides(a.shape, shape)
+    let sb = broadcast_strides(b.shape, shape)
+    let total = numel(shape)
+    let r = shape.len()
+    let data: Vec<f32> = Vec.with_capacity<f32>(total)
+    let index: Vec<u64> = Vec.filled(r, 0)
+    let ia: u64 = 0
+    let ib: u64 = 0
+    for _k in 0..total {
+        data.push(apply_binary(op, a.data[ia], b.data[ib]))
+        let d = r
+        while d > 0 {
+            d -= 1
+            index[d] += 1
+            ia += sa[d]
+            ib += sb[d]
+            if index[d] < shape[d] { break }
+            ia -= sa[d] * shape[d]
+            ib -= sb[d] * shape[d]
+            index[d] = 0
+        }
+    }
+    Tensor { shape, data }
+}
+
+pub fn Tensor.add(a: Tensor, b: Tensor) -> Tensor { a.zip(b, .Add) }
+pub fn Tensor.sub(a: Tensor, b: Tensor) -> Tensor { a.zip(b, .Sub) }
+pub fn Tensor.mul(a: Tensor, b: Tensor) -> Tensor { a.zip(b, .Mul) }
+pub fn Tensor.div(a: Tensor, b: Tensor) -> Tensor { a.zip(b, .Div) }
+
+pub fn Tensor.scale(t: Tensor, k: f32) -> Tensor {
+    let n = t.data.len()
+    let data: Vec<f32> = Vec.with_capacity<f32>(n)
+    for i in 0..n { data.push(t.data[i] * k) }
+    Tensor { shape: t.shape.clone(), data }
+}
+
+/// `acc += x`, shapes equal.
+pub fn Tensor.add_in_place(mut acc: Tensor, x: Tensor) {
+    assert acc.data.len() == x.data.len()
+    let n = acc.data.len()
+    let out: [f32] = acc.data.items.slice_mut(0, n)
+    let src: [f32] = x.data.view_of()
+    let i: u64 = 0
+    while i + 8 <= n {
+        std.simd.f32x8.store_slice(std.simd.f32x8.load_slice(out, i) + std.simd.f32x8.load_slice(src, i), mut out, i)
+        i += 8
+    }
+    while i < n {
+        out[i] += src[i]
+        i += 1
+    }
+}
+
+/// Sums `t` down to `shape`, the reverse of broadcasting.
+pub fn Tensor.sum_to(t: Tensor, shape: [u64]) -> Tensor {
+    if shape_eq(t.shape, shape) { return t.dup() }
+    if is_suffix(shape, t.shape) {
+        let out = Tensor.zeros(shape)
+        let m = out.data.len()
+        let start: u64 = 0
+        while start < t.data.len() {
+            for j in 0..m { out.data[j] += t.data[start + j] }
+            start += m
+        }
+        return out
+    }
+    let s = broadcast_strides(shape, t.shape)
+    let out = Tensor.zeros(shape)
+    let r = t.shape.len()
+    let index: Vec<u64> = Vec.filled(r, 0)
+    let at: u64 = 0
+    for k in 0..t.data.len() {
+        out.data[at] += t.data[k]
+        let d = r
+        while d > 0 {
+            d -= 1
+            index[d] += 1
+            at += s[d]
+            if index[d] < t.shape[d] { break }
+            at -= s[d] * t.shape[d]
+            index[d] = 0
+        }
+    }
+    out
+}
+
+pub fn Tensor.sum(t: Tensor) -> f32 {
+    let acc: f64 = 0.0
+    for i in 0..t.data.len() { acc += t.data[i].to_f64() }
+    acc.to_f32()
+}
+
+pub fn Tensor.mean(t: Tensor) -> f32 {
+    assert t.data.len() > 0
+    t.sum() / t.data.len().to_f32()
+}
+
+/// Sums one dimension away.
+pub fn Tensor.sum_axis(t: Tensor, axis: u64) -> Tensor {
+    let (outer, size, inner) = split_at(t.shape, axis)
+    let shape: Vec<u64> = []
+    for i in 0..t.shape.len() {
+        if i != axis { shape.push(t.shape[i]) }
+    }
+    let out = Tensor.zeros(shape)
+    for o in 0..outer {
+        for s in 0..size {
+            for k in 0..inner { out.data[o * inner + k] += t.data[(o * size + s) * inner + k] }
+        }
+    }
+    out
+}
+
+pub fn Tensor.mean_axis(t: Tensor, axis: u64) -> Tensor {
+    t.sum_axis(axis).scale(1.0 / t.shape[axis].to_f32())
+}
+
+/// Index of the largest value along the last dimension, one per row.
+pub fn Tensor.argmax(t: Tensor) -> Vec<u64> {
+    assert t.shape.len() >= 1
+    let width = t.shape[t.shape.len() - 1]
+    assert width > 0
+    let out: Vec<u64> = []
+    for row in 0..(t.data.len() / width) {
+        let best: u64 = 0
+        for j in 1..width {
+            if t.data[row * width + j] > t.data[row * width + best] { best = j }
+        }
+        out.push(best)
+    }
+    out
+}
+
+/// Softmax over the last dimension.
+pub fn Tensor.softmax(t: Tensor) -> Tensor {
+    assert t.shape.len() >= 1
+    let width = t.shape[t.shape.len() - 1]
+    assert width > 0
+    let out = Tensor.zeros(t.shape)
+    for row in 0..(t.data.len() / width) {
+        softmax_row(t.data.view_of(), mut out.data.items.slice_mut(0, out.data.len()), row * width, width)
+    }
+    out
+}
+
+pub fn Tensor.log_softmax(t: Tensor) -> Tensor {
+    assert t.shape.len() >= 1
+    let width = t.shape[t.shape.len() - 1]
+    assert width > 0
+    let out = t.dup()
+    for row in 0..(t.data.len() / width) {
+        let base = row * width
+        let top = t.data[base]
+        for j in 1..width { top = std.f32.max(top, t.data[base + j]) }
+        let total: f64 = 0.0
+        for j in 0..width { total += std.f32.exp(t.data[base + j] - top).to_f64() }
+        let shift = top + std.f64.ln(total).to_f32()
+        for j in 0..width { out.data[base + j] = t.data[base + j] - shift }
+    }
+    out
+}

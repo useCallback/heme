@@ -1,0 +1,124 @@
+# Library guide
+
+Add the package:
+
+```sh
+blood pkg add github:useCallback/heme@v0.1.0 --path heme
+```
+
+Everything is under `heme`, with `heme.frame`, `heme.linalg` and `heme.onnx`
+below it.
+
+## Blood in three lines
+
+Signatures say what a function needs and how it can fail:
+
+- `needs { std.tasks.Tasks }`: it uses threads. Provide them once, in `main` or a
+  test: `provide { std.tasks.PoolTasks } { ... }`.
+- `needs { std.sys.Fs }`: it touches files.
+- `fails { heme.FormatError }`: handle with `catch`, or pass on with `?`.
+
+`mut` and `move` are written at call sites: `model.params.load_from(w, "")?`,
+`optimizer.step(mut params, grads)`. Values are not copied silently; use `.dup()`.
+
+## Tensors
+
+`heme.Tensor { shape, data }`, row-major f32.
+
+- Make: `zeros`, `ones`, `full`, `scalar`, `from_vec`, `arange`, `randn`
+- Shape: `reshape`, `permute`, `t`, `narrow`, `index_select`, `heme.concat`
+- Elementwise: `add`, `sub`, `mul`, `div`, `zip`, `map`, `scale` (NumPy broadcasting)
+- Reduce: `sum`, `mean`, `sum_axis`, `mean_axis`, `argmax`, `softmax`, `log_softmax`
+- Linear algebra: `matmul`, `conv2d`, `pool2d`, `unfold`, `fold`
+
+## Autograd
+
+A `Graph` records operations; `Var` names a node. Build a new graph every step.
+
+```blood
+let g = heme.Graph.new()
+let x = g.param(tensor)          // gets a gradient; `g.input` does not
+let y = g.tanh(x)
+let loss = g.sum(y)
+g.backward(loss)
+let gradient = g.grad(x)
+```
+
+Operations: `add sub mul div zip`, `map relu gelu gelu_tanh tanh sigmoid silu
+exp ln`, `scale`, `matmul`, `reshape permute narrow concat gather`, `sum mean`,
+`softmax log_softmax nll cross_entropy`, `layer_norm rms_norm causal_mask`.
+Convolution and pooling have no gradient yet.
+
+## Parameters and optimizers
+
+`Params` holds named tensors. `add` returns an index; `bind` puts all of them in a
+graph as trainable variables (`freeze` as constants), indexed the same way.
+
+```blood
+let params = heme.Params.new()
+let w = params.add("w", heme.Tensor.zeros([4, 1]))
+let optimizer = heme.AdamW.new(params, 0.001)
+// each step:
+let vars = params.bind(mut g)
+// ... use vars[w] ...
+let gradients = g.grads_of(vars.view_of())
+let _norm = heme.clip_grad_norm(mut gradients, 1.0)
+optimizer.step(mut params, gradients.view_of())
+```
+
+Also `Sgd`, `cosine_lr`, and the layers `Linear`, `LayerNorm`, `Attention`,
+`Block`, `attend`.
+
+## Language models
+
+```blood
+let model = heme.load_model("path/to/model")?          // heme.CausalLm
+let tokenizer = heme.Tokenizer.load("path/to/model/tokenizer.json")?
+let prompt = tokenizer.encode("Hello")
+let rng = heme.Rng.new(1)
+let out = model.generate(prompt.view_of(), 50, .{ temperature: 0.8, top_k: 40 }, mut rng)
+let text = tokenizer.decode(out.view_of())
+heme.save_model("copy", model)?
+```
+
+For training, match on the model and call `forward` with a graph:
+
+```blood
+match model {
+    .Gpt2(gpt) => { let vars = gpt.params.bind(mut g); gpt.forward(mut g, vars.view_of(), ids, batch) }
+    .Llama(llama) => {
+        let vars = llama.params.bind(mut g)
+        let cache = heme.KvCache.disabled()
+        llama.forward(mut g, vars.view_of(), ids, batch, mut cache)
+    }
+}
+```
+
+`Gpt.new` and `Llama.new` make randomly initialised models.
+
+## Data
+
+```blood
+let df = heme.frame.read_csv("sales.csv")?
+let totals = df.group_by("city", ["units"], [.Sum])?
+let ordered = totals.sort_values("units", false)?
+let features = df.to_tensor(["units", "price"])?
+```
+
+`heme.linalg`: `solve`, `inv`, `det`, `cholesky`, `eigh`, `fft`, `quantile`,
+`sort`, `variance`.
+
+## ONNX
+
+```blood
+let model = heme.onnx.load("model.onnx")?
+let out = model.run([heme.onnx.Value.from_floats(input)])?
+```
+
+`heme.onnx.export` writes any autograd graph; `export_gpt` wraps a GPT-2.
+
+## GPU
+
+The separate `heme_gpu` package (Windows) offers `OpenCl.open()?.matmul(a, b)?`
+and the same for `Cuda`. A package using it needs `allow_ffi: true` on the
+dependency. See [`gpu-check/`](../gpu-check).

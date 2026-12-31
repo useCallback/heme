@@ -1,0 +1,142 @@
+namespace heme_checks.parity
+
+/// Largest `|a - b|`.
+fn max_error(a: heme.Tensor, b: heme.Tensor) -> f32 {
+    assert a.same_shape(b)
+    let worst: f32 = 0.0
+    for i in 0..a.data.len() {
+        let d = a.data[i] - b.data[i]
+        worst = std.f32.max(worst, if d < 0.0 { 0.0 - d } else { d })
+    }
+    worst
+}
+
+fn tensor(p: heme.Params, name: str) -> heme.Tensor fails { heme.FormatError } {
+    let .Some(i) = p.find(name) else { fail heme.FormatError { message: "reference lacks $name" } }
+    p.tensors[i].dup()
+}
+
+fn ids(t: heme.Tensor) -> Vec<u64> {
+    let out: Vec<u64> = []
+    for i in 0..t.len() { out.push(t.data[i].to_u64()) }
+    out
+}
+
+/// Loss and gradients of one forward pass, compared with PyTorch's.
+fn compare(mut g: heme.Graph, vars: [heme.Var], logits: heme.Var, names: [str], reference: heme.Params)
+    -> u64 needs { std.tasks.Tasks, std.sys.Stdio } fails { std.sys.IoError, heme.FormatError } {
+    let failures: u64 = 0
+    let targets = ids(tensor(reference, "targets")?)
+    let loss = g.cross_entropy(logits, targets.view_of())
+    g.backward(loss)
+
+    let want_logits = tensor(reference, "logits")?
+    let got_logits = g.value(logits).reshape(want_logits.shape.view_of())
+    let logit_error = max_error(got_logits, want_logits)
+    let want_loss = tensor(reference, "loss")?.item()
+    let got_loss = g.value(loss).item()
+    std.sys.Stdio.write_out("  logits max error $logit_error\n")?
+    std.sys.Stdio.write_out("  loss heme $got_loss, torch $want_loss\n")?
+    if logit_error > 0.001 { failures += 1 }
+
+    let worst: f32 = 0.0
+    let worst_name = ""
+    for i in 0..vars.len() {
+        let name = names[i].clone()
+        let want = tensor(reference, "grad.$name")?
+        let err = max_error(g.grad(vars[i]), want)
+        if err >= worst {
+            worst = err
+            worst_name = name
+        }
+    }
+    std.sys.Stdio.write_out("  gradients max error $worst ($worst_name), ${vars.len()} tensors\n")?
+    if worst > 0.0001 { failures += 1 }
+    failures
+}
+
+fn check(name: str) -> u64
+    needs { std.tasks.Tasks, std.sys.Stdio, std.sys.Fs }
+    fails { std.sys.IoError, heme.FormatError, heme.ModelError } {
+    let dir = "build/parity/$name"
+    std.sys.Stdio.write_out("$name\n")?
+    let reference = heme.load_safetensors("$dir/reference.safetensors")?
+    let tokens = ids(tensor(reference, "tokens")?)
+    let batch = tensor(reference, "tokens")?.shape[0]
+    let model = heme.load_model(dir)?
+    heme.save_model("$dir/saved", model.dup())?
+
+    let g = heme.Graph.new()
+    let failures = match model {
+        .Gpt2(gpt) => {
+            let vars = gpt.params.bind(mut g)
+            let logits = gpt.forward(mut g, vars.view_of(), tokens.view_of(), batch)
+            compare(mut g, vars.view_of(), logits, gpt.params.names.view_of(), reference)?
+        }
+        .Llama(llama) => {
+            let vars = llama.params.bind(mut g)
+            let cache = heme.KvCache.disabled()
+            let logits = llama.forward(mut g, vars.view_of(), tokens.view_of(), batch, mut cache)
+            compare(mut g, vars.view_of(), logits, llama.params.names.view_of(), reference)?
+        }
+    }
+
+    // Cached generation, long enough to slide past the context window.
+    let expected = ids(tensor(reference, "generated")?)
+    let again = heme.load_model(dir)?
+    let generated = again.generate(tokens.slice(0, 5).view_of(), expected.len() - 5, .{}, mut heme.Rng.new(0))
+    let matching = generated.len() == expected.len()
+    if matching {
+        for i in 0..generated.len() {
+            if generated[i] != expected[i] { matching = false }
+        }
+    }
+    std.sys.Stdio.write_out("  cached greedy generation matches: $matching\n")?
+    if !matching { failures += 1 }
+    failures
+}
+
+/// Checks Heme against Hugging Face on the files `tools/parity.py` writes.
+pub fn run() -> u8
+    needs { std.tasks.Tasks, std.sys.Stdio, std.sys.Fs }
+    fails { std.sys.IoError, heme.FormatError, heme.ModelError } {
+    let failures: u64 = 0
+    for name in ["gpt2", "llama", "qwen2"] { failures += check(name)? }
+    std.sys.Stdio.write_out(if failures == 0 { "PARITY OK\n" } else { "PARITY FAILED\n" })?
+    if failures == 0 { 0 } else { 1 }
+}
+
+/// Compares a model directory's logits with those `tools/real_model.py` saved.
+pub fn logits(dir: str) -> u8
+    needs { std.tasks.Tasks, std.sys.Stdio, std.sys.Fs }
+    fails { std.sys.IoError, heme.FormatError, heme.ModelError } {
+    let reference = heme.load_safetensors("$dir/reference.safetensors")?
+    let tokens = ids(tensor(reference, "tokens")?)
+    let want = tensor(reference, "logits")?
+    let model = heme.load_model(dir)?
+    let generated = model.generate(tokens.view_of(), 8, .{}, mut heme.Rng.new(0))
+    let expected = ids(tensor(reference, "generated")?)
+    let matching = generated.len() == expected.len()
+    if matching {
+        for i in 0..generated.len() {
+            if generated[i] != expected[i] { matching = false }
+        }
+    }
+
+    let g = heme.Graph.new()
+    let got = match model {
+        .Gpt2(gpt) => {
+            let vars = gpt.params.freeze(mut g)
+            gpt.forward(mut g, vars.view_of(), tokens.view_of(), 1)
+        }
+        .Llama(llama) => {
+            let vars = llama.params.freeze(mut g)
+            let cache = heme.KvCache.disabled()
+            llama.forward(mut g, vars.view_of(), tokens.view_of(), 1, mut cache)
+        }
+    }
+    let error = max_error(g.value(got).reshape(want.shape.view_of()), want)
+    std.sys.Stdio.write_out("logits max error $error\n")?
+    std.sys.Stdio.write_out("greedy generation matches: $matching\n")?
+    if matching && error < 0.05 { 0 } else { 1 }
+}

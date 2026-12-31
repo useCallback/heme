@@ -1,0 +1,59 @@
+namespace heme
+
+fn tiny_llama() -> Llama {
+    Llama.new(.{ vocab: 31, context: 16, width: 16, hidden: 32, heads: 4, kv_heads: 2, head_width: 4, layers: 2 }, 3)
+}
+
+/// Logits of the last position, computed all at once or token by token.
+fn last_logits(model: Llama, tokens: [u64], cached: bool) -> Tensor needs { std.tasks.Tasks } {
+    let cache = KvCache.new()
+    let step = if cached { 1 } else { tokens.len() }
+    let out = Tensor.zeros([1])
+    let at: u64 = 0
+    while at < tokens.len() {
+        let g = Graph.new()
+        let vars = model.params.freeze(mut g)
+        let part = tokens[at..(at + step)].to_vec()
+        let logits = model.forward(mut g, vars.view_of(), part.view_of(), 1, mut cache)
+        out = g.values[logits.id].narrow(0, part.len() - 1, part.len())
+        at += step
+    }
+    out
+}
+
+test "decoding with a key/value cache gives the same logits as without" {
+    provide { std.tasks.PoolTasks } {
+        let model = tiny_llama()
+        let tokens: [u64; 6] = [1, 5, 9, 2, 30, 7]
+        let whole = last_logits(model, tokens, false)
+        let stepped = last_logits(model, tokens, true)
+        for i in 0..whole.len() {
+            let difference = whole.data[i] - stepped.data[i]
+            assert difference < 0.0001 && difference > -0.0001
+        }
+    }
+}
+
+test "a training step lowers the loss of a LLaMA model" {
+    provide { std.tasks.PoolTasks } {
+        let model = tiny_llama()
+        let optimizer = AdamW.new(model.params, 0.01)
+        let inputs: [u64; 4] = [1, 2, 3, 4]
+        let targets: [u64; 4] = [2, 3, 4, 5]
+        let first: f32 = 0.0
+        let last: f32 = 0.0
+        for step in 0..10u64 {
+            let g = Graph.new()
+            let vars = model.params.bind(mut g)
+            let cache = KvCache.disabled()
+            let logits = model.forward(mut g, vars.view_of(), inputs, 1, mut cache)
+            let loss = g.cross_entropy(logits, targets)
+            g.backward(loss)
+            let gradients = g.grads_of(vars.view_of())
+            optimizer.step(mut model.params, gradients.view_of())
+            last = g.values[loss.id].item()
+            if step == 0 { first = last }
+        }
+        assert last < first * 0.5
+    }
+}

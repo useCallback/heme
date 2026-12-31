@@ -1,0 +1,100 @@
+namespace heme
+
+/// The GPT-2 architecture, with Hugging Face's parameter names.
+@derive(Copy)
+pub struct GptConfig {
+    pub vocab: u64
+    pub context: u64
+    pub width: u64
+    pub heads: u64
+    pub layers: u64
+}
+
+pub struct Gpt {
+    pub config: GptConfig
+    pub params: Params
+    pub wte: u64
+    pub wpe: u64
+    pub blocks: Vec<Block>
+    pub ln_f: LayerNorm
+}
+
+pub fn Gpt.new(config: GptConfig, seed: u64) -> Gpt {
+    let rng = Rng.new(seed)
+    let params = Params.new()
+    let wte = params.add("wte.weight", Tensor.randn([config.vocab, config.width], 0.02, mut rng))
+    let wpe = params.add("wpe.weight", Tensor.randn([config.context, config.width], 0.01, mut rng))
+    let blocks: Vec<Block> = []
+    for i in 0..config.layers {
+        blocks.push(Block.new(mut params, "h.$i", config.width, config.heads, mut rng))
+    }
+    let ln_f = LayerNorm.new(mut params, "ln_f", config.width)
+    Gpt { config, params, wte, wpe, blocks, ln_f }
+}
+
+/// Logits `[batch * time, vocab]` for `tokens`, `batch` rows of `time` ids each.
+pub fn Gpt.forward(m: Gpt, mut g: Graph, vars: [Var], tokens: [u64], batch: u64) -> Var needs { std.tasks.Tasks } {
+    let cache = KvCache.disabled()
+    m.forward_cached(mut g, vars, tokens, batch, mut cache)
+}
+
+/// Like [[Gpt.forward]] for ids that follow the positions already in `cache`.
+pub fn Gpt.forward_cached(m: Gpt, mut g: Graph, vars: [Var], tokens: [u64], batch: u64, mut cache: KvCache) -> Var
+    needs { std.tasks.Tasks } {
+    assert batch > 0 && tokens.len() % batch == 0
+    let time = tokens.len() / batch
+    let past = cache.length
+    assert time > 0 && past + time <= m.config.context
+    let positions: Vec<u64> = []
+    for i in 0..time { positions.push(past + i) }
+
+    let words = g.gather(vars[m.wte], tokens)
+    let shaped = g.reshape(words, [batch, time, m.config.width])
+    let places = g.gather(vars[m.wpe], positions)
+    let x = g.add(shaped, places)
+    for i in 0..m.blocks.len() { x = m.blocks[i].forward(mut g, vars, x, i, mut cache) }
+    if cache.keep { cache.length = past + time }
+    let normed = m.ln_f.forward(mut g, vars, x)
+    let flat = g.reshape(normed, [batch * time, m.config.width])
+    // The output layer shares its weights with the token embedding.
+    let table = g.permute(vars[m.wte], [1, 0])
+    g.matmul(flat, table)
+}
+
+/// Sampling options. `temperature == 0.0` picks the most likely token.
+@derive(Copy)
+pub struct Sampling {
+    pub temperature: f32 = 0.0
+    pub top_k: u64 = 0
+}
+
+/// Draws one token id from a row of logits.
+pub fn sample(logits: [f32], options: Sampling, mut rng: Rng) -> u64 {
+    let best: u64 = 0
+    for i in 1..logits.len() {
+        if logits[i] > logits[best] { best = i }
+    }
+    if options.temperature <= 0.0 { return best }
+
+    let floor = if options.top_k > 0 && options.top_k < logits.len() {
+        let sorted = logits.to_vec()
+        sorted.sort_by { (a: f32, b: f32) -> Ordering => if b > a { .Greater } else if b < a { .Less } else { .Equal } }
+        sorted[options.top_k - 1]
+    } else {
+        -3.0e38
+    }
+    let weights: Vec<f32> = []
+    let total: f32 = 0.0
+    for i in 0..logits.len() {
+        let w = if logits[i] >= floor { std.f32.exp((logits[i] - logits[best]) / options.temperature) } else { 0.0 }
+        weights.push(w)
+        total += w
+    }
+    let target = rng.uniform() * total
+    let seen: f32 = 0.0
+    for i in 0..weights.len() {
+        seen += weights[i]
+        if seen > target { return i }
+    }
+    best
+}

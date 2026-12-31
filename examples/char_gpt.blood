@@ -1,0 +1,54 @@
+namespace heme_examples.char_gpt
+
+/// Trains a small character-level GPT and samples from it.
+fn run() needs { std.tasks.Tasks, std.sys.Stdio, std.sys.Clock } fails { std.sys.IoError } {
+    let text = "to be, or not to be, that is the question: whether tis nobler in the mind to suffer the slings and arrows of outrageous fortune, or to take arms against a sea of troubles and by opposing end them. "
+    let bytes: [u8] = text
+    let data: Vec<u64> = []
+    for i in 0..bytes.len() { data.push(bytes[i].to_u64()) }
+
+    let model = heme.Gpt.new(.{ vocab: 128, context: 32, width: 64, heads: 4, layers: 2 }, 1)
+    let opt = heme.AdamW.new(model.params, 0.003)
+    let rng = heme.Rng.new(7)
+    std.sys.Stdio.write_out("parameters: ${model.params.count()}\n")?
+
+    let batch: u64 = 8
+    let time: u64 = 32
+    let timer = std.time.Timer.start()
+    for step in 0..201u64 {
+        let inputs: Vec<u64> = []
+        let targets: Vec<u64> = []
+        for _b in 0..batch {
+            let start = rng.below(data.len() - time - 1)
+            for t in 0..time {
+                inputs.push(data[start + t])
+                targets.push(data[start + t + 1])
+            }
+        }
+        let g = heme.Graph.new()
+        let vars = model.params.bind(mut g)
+        let logits = model.forward(mut g, vars.view_of(), inputs.view_of(), batch)
+        let loss = g.cross_entropy(logits, targets.view_of())
+        g.backward(loss)
+        let grads = g.grads_of(vars.view_of())
+        let _norm = heme.clip_grad_norm(mut grads, 1.0)
+        opt.step(mut model.params, grads.view_of())
+        if step % 20 == 0 {
+            let value = g.value(loss).item()
+            std.sys.Stdio.write_out("step $step loss $value (${timer.elapsed_ms()} ms)\n")?
+        }
+    }
+
+    let prompt: Vec<u64> = []
+    let seed: [u8] = "to be"
+    for i in 0..seed.len() { prompt.push(seed[i].to_u64()) }
+    let out = heme.CausalLm.Gpt2(model).generate(prompt.view_of(), 120, .{ temperature: 0.0 }, mut rng)
+    let chars: Vec<u8> = []
+    for id in out { chars.push(id.to_u8()) }
+    let sample = std.text.from_utf8_slice(chars.view_of()) catch { std.Malformed { .. } => "(not utf-8)" }
+    std.sys.Stdio.write_out("sample: $sample\n")?
+}
+
+pub fn main() needs { std.sys.Stdio, std.sys.Clock } fails { std.sys.IoError } {
+    provide { std.tasks.PoolTasks } { run()? }
+}

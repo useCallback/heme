@@ -1,0 +1,35 @@
+namespace heme
+
+fn sample_weights() -> Params {
+    let rng = Rng.new(9)
+    let params = Params.new()
+    let _ = params.add("layer.weight", Tensor.randn([3, 5], 1.0, mut rng))
+    let _ = params.add("layer.bias", Tensor.randn([5], 1.0, mut rng))
+    params
+}
+
+fn same(a: Params, b: Params) -> bool {
+    if a.names.len() != b.names.len() { return false }
+    for i in 0..a.names.len() {
+        if !(b.find(a.names[i]) is .Some(_)) { return false }
+        let at = b.find(a.names[i]) ?? 0
+        if !a.tensors[i].same_shape(b.tensors[at]) { return false }
+        for k in 0..a.tensors[i].len() {
+            if a.tensors[i].data[k] != b.tensors[at].data[k] { return false }
+        }
+    }
+    true
+}
+
+test "every writable weight format reads back exactly" {
+    let params = sample_weights()
+    let files: Vec<Vec<u8>> = []
+    files.push(encode_safetensors(params))
+    files.push(encode_torch(params))
+    files.push(encode_gguf(params, "test"))
+    files.push(encode_npz(params))
+    for i in 0..files.len() {
+        let loaded = parse_weights(files[i].view_of())?
+        assert same(params, loaded)
+    }
+}

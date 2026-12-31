@@ -1,0 +1,469 @@
+namespace heme
+
+// PyTorch `torch.save` files: a zip holding `data.pkl` and one file per storage.
+// The pickle reader only understands what builds tensors and containers. It never
+// runs code, so loading an untrusted checkpoint is safe.
+
+enum Pickled {
+    Nothing,
+    Flag(bool),
+    Int(i64),
+    Real(f64),
+    Text(str),
+    Seq(Vec<u64>),
+    Dict(Vec<u64>, Vec<u64>),
+    Global(str),
+    /// (dtype, storage file name)
+    Storage(str, str),
+    /// (storage value, element offset, shape value, stride value)
+    Built(u64, u64, u64, u64),
+}
+
+struct Unpickler {
+    values: Vec<Pickled>
+    stack: Vec<u64>
+    marks: Vec<u64>
+    memo: Map<u64, u64>
+}
+
+fn Unpickler.push(mut u: Unpickler, move v: Pickled) {
+    u.values.push(v)
+    u.stack.push(u.values.len() - 1)
+}
+
+fn Unpickler.pop(mut u: Unpickler) -> u64 fails { FormatError } {
+    let out = u.stack.pop() catch { NotFound { .. } => { fail FormatError { message: "pickle stack underflow" } } }
+    out
+}
+
+fn Unpickler.top(u: Unpickler) -> u64 fails { FormatError } {
+    if u.stack.len() == 0 { fail FormatError { message: "pickle stack underflow" } }
+    u.stack[u.stack.len() - 1]
+}
+
+/// Pops everything above the last MARK.
+fn Unpickler.since_mark(mut u: Unpickler) -> Vec<u64> fails { FormatError } {
+    let mark = u.marks.pop() catch { NotFound { .. } => { fail FormatError { message: "pickle has no mark" } } }
+    if mark > u.stack.len() { fail FormatError { message: "bad pickle mark" } }
+    let out: Vec<u64> = []
+    for i in mark..u.stack.len() { out.push(u.stack[i]) }
+    while u.stack.len() > mark { let _ = u.pop()? }
+    out
+}
+
+fn Unpickler.int(u: Unpickler, id: u64) -> u64 fails { FormatError } {
+    match u.values[id] {
+        .Int(v) => {
+            if v < 0 { fail FormatError { message: "negative size in pickle" } }
+            v.to_u64()
+        }
+        _ => fail FormatError { message: "expected an integer in pickle" }
+    }
+}
+
+fn Unpickler.text(u: Unpickler, id: u64) -> str fails { FormatError } {
+    match u.values[id] {
+        .Text(s) => s.clone()
+        .Global(s) => s.clone()
+        _ => fail FormatError { message: "expected a string in pickle" }
+    }
+}
+
+fn Unpickler.items(u: Unpickler, id: u64) -> Vec<u64> fails { FormatError } {
+    match u.values[id] {
+        .Seq(v) => v.clone()
+        _ => fail FormatError { message: "expected a tuple in pickle" }
+    }
+}
+
+fn need(b: [u8], at: u64, len: u64) fails { FormatError } {
+    if at > b.len() || len > b.len() - at { fail FormatError { message: "pickle is truncated" } }
+}
+
+fn pickle_text(b: [u8], at: u64, len: u64) -> str fails { FormatError } {
+    need(b, at, len)?
+    let out = std.text.from_utf8_slice(b[at..(at + len)]) catch {
+        std.Malformed { .. } => { fail FormatError { message: "pickle string is not UTF-8" } }
+    }
+    out
+}
+
+/// Offset of the next newline at or after `at`.
+fn line_end(b: [u8], at: u64) -> u64 fails { FormatError } {
+    let i = at
+    while i < b.len() && b[i] != '\n' { i += 1 }
+    if i >= b.len() { fail FormatError { message: "pickle is truncated" } }
+    i
+}
+
+fn storage_dtype(global: str) -> str fails { FormatError } {
+    match global {
+        "torch FloatStorage" => "F32"
+        "torch DoubleStorage" => "F64"
+        "torch HalfStorage" => "F16"
+        "torch BFloat16Storage" => "BF16"
+        "torch LongStorage" => "I64"
+        "torch IntStorage" => "I32"
+        "torch ByteStorage" => "U8"
+        "torch CharStorage" => "I8"
+        "torch BoolStorage" => "BOOL"
+        _ => fail FormatError { message: "unsupported storage type $global" }
+    }
+}
+
+/// Applies `function(args)` for the few constructors checkpoints use.
+fn Unpickler.reduce(mut u: Unpickler) fails { FormatError } {
+    let args_id = u.pop()?
+    let function_id = u.pop()?
+    let function = u.text(function_id)?
+    let args = u.items(args_id)?
+    match function {
+        "collections OrderedDict" => u.push(.Dict([], []))
+        "torch._utils _rebuild_tensor_v2" => {
+            if args.len() < 4 { fail FormatError { message: "bad tensor record" } }
+            u.push(.Built(args[0], u.int(args[1])?, args[2], args[3]))
+        }
+        "torch._utils _rebuild_parameter" => {
+            if args.len() < 1 { fail FormatError { message: "bad parameter record" } }
+            u.stack.push(args[0])
+        }
+        _ => fail FormatError { message: "refusing to call $function" }
+    }
+}
+
+fn Unpickler.set_items(mut u: Unpickler, items: [u64]) fails { FormatError } {
+    let target = u.top()?
+    if items.len() % 2 != 0 { fail FormatError { message: "odd dictionary items" } }
+    match std.mem.replace(mut u.values[target], Pickled.Nothing) {
+        .Dict(keys, values) => {
+            let k = move keys
+            let v = move values
+            let i: u64 = 0
+            while i < items.len() {
+                k.push(items[i])
+                v.push(items[i + 1])
+                i += 2
+            }
+            u.values[target] = .Dict(move k, move v)
+        }
+        _ => fail FormatError { message: "SETITEMS on a non-dictionary" }
+    }
+}
+
+fn Unpickler.append_items(mut u: Unpickler, items: [u64]) fails { FormatError } {
+    let target = u.top()?
+    match std.mem.replace(mut u.values[target], Pickled.Nothing) {
+        .Seq(list) => {
+            let l = move list
+            for x in items { l.push(x) }
+            u.values[target] = .Seq(move l)
+        }
+        _ => fail FormatError { message: "APPENDS on a non-list" }
+    }
+}
+
+/// Runs the pickle and returns the machine with its result on top of the stack.
+fn unpickle(b: [u8]) -> Unpickler fails { FormatError } {
+    let u = Unpickler { values: [], stack: [], marks: [], memo: Map.new<u64, u64>() }
+    let at: u64 = 0
+    loop {
+        need(b, at, 1)?
+        let op = b[at].to_u64()
+        at += 1
+        match op {
+            0x80 => at += 1                                  // PROTO
+            0x95 => at += 8                                  // FRAME
+            0x2e => break                                    // STOP
+            0x28 => u.marks.push(u.stack.len())              // MARK
+            0x4e => u.push(.Nothing)
+            0x88 => u.push(.Flag(true))
+            0x89 => u.push(.Flag(false))
+            0x4b => {                                        // BININT1
+                need(b, at, 1)?
+                u.push(.Int(b[at].to_i64()))
+                at += 1
+            }
+            0x4d => {                                        // BININT2
+                need(b, at, 2)?
+                u.push(.Int(std.bytes.load_u16_le(b, at).to_i64()))
+                at += 2
+            }
+            0x4a => {                                        // BININT
+                need(b, at, 4)?
+                u.push(.Int(std.bytes.load_u32_le(b, at).to_i32().to_i64()))
+                at += 4
+            }
+            0x8a => {                                        // LONG1
+                need(b, at, 1)?
+                let len = b[at].to_u64()
+                need(b, at + 1, len)?
+                if len > 8 { fail FormatError { message: "integer too large" } }
+                let raw: u64 = 0
+                for i in 0..len { raw |= b[at + 1 + i].to_u64() << (8 * i) }
+                if len > 0 && len < 8 && (b[at + len] & 0x80) != 0 { raw |= std.u64.MAX << (8 * len) }
+                u.push(.Int(raw.to_i64()))
+                at += 1 + len
+            }
+            0x47 => {                                        // BINFLOAT (big-endian)
+                need(b, at, 8)?
+                let raw: u64 = 0
+                for i in 0..8u64 { raw = (raw << 8) | b[at + i].to_u64() }
+                u.push(.Real(std.f64.from_bits(raw)))
+                at += 8
+            }
+            0x58 | 0x42 => {                                 // BINUNICODE
+                need(b, at, 4)?
+                let len = std.bytes.load_u32_le(b, at).to_u64()
+                u.push(.Text(pickle_text(b, at + 4, len)?))
+                at += 4 + len
+            }
+            0x8c => {                                        // SHORT_BINUNICODE
+                need(b, at, 1)?
+                let len = b[at].to_u64()
+                u.push(.Text(pickle_text(b, at + 1, len)?))
+                at += 1 + len
+            }
+            0x63 => {                                        // GLOBAL
+                let first = line_end(b, at)?
+                let second = line_end(b, first + 1)?
+                let module = pickle_text(b, at, first - at)?
+                let name = pickle_text(b, first + 1, second - first - 1)?
+                u.push(.Global("$module $name"))
+                at = second + 1
+            }
+            0x93 => {                                        // STACK_GLOBAL
+                let name = u.text(u.pop()?)?
+                let module = u.text(u.pop()?)?
+                u.push(.Global("$module $name"))
+            }
+            0x71 => {                                        // BINPUT
+                need(b, at, 1)?
+                u.memo.insert(b[at].to_u64(), u.top()?)
+                at += 1
+            }
+            0x72 => {                                        // LONG_BINPUT
+                need(b, at, 4)?
+                u.memo.insert(std.bytes.load_u32_le(b, at).to_u64(), u.top()?)
+                at += 4
+            }
+            0x94 => u.memo.insert(u.memo.len(), u.top()?)    // MEMOIZE
+            0x68 | 0x6a => {                                 // BINGET, LONG_BINGET
+                let width: u64 = if op == 0x68 { 1 } else { 4 }
+                need(b, at, width)?
+                let key = if width == 1 { b[at].to_u64() } else { std.bytes.load_u32_le(b, at).to_u64() }
+                let .Some(id) = u.memo.lookup(key) else { fail FormatError { message: "bad memo reference" } }
+                u.stack.push(id)
+                at += width
+            }
+            0x29 => u.push(.Seq([]))                         // EMPTY_TUPLE
+            0x5d => u.push(.Seq([]))                         // EMPTY_LIST
+            0x7d => u.push(.Dict([], []))                    // EMPTY_DICT
+            0x74 => u.push(.Seq(u.since_mark()?))            // TUPLE
+            0x85 | 0x86 | 0x87 => {                          // TUPLE1..3
+                let count = op - 0x84
+                let items: Vec<u64> = Vec.filled(count, 0)
+                let i = count
+                while i > 0 {
+                    i -= 1
+                    items[i] = u.pop()?
+                }
+                u.push(.Seq(items))
+            }
+            0x61 => {                                        // APPEND
+                let item = u.pop()?
+                u.append_items([item])?
+            }
+            0x65 => {                                        // APPENDS
+                let items = u.since_mark()?
+                u.append_items(items.view_of())?
+            }
+            0x73 => {                                        // SETITEM
+                let value = u.pop()?
+                let key = u.pop()?
+                u.set_items([key, value])?
+            }
+            0x75 => {                                        // SETITEMS
+                let items = u.since_mark()?
+                u.set_items(items.view_of())?
+            }
+            0x51 => {                                        // BINPERSID
+                let record = u.items(u.pop()?)?
+                if record.len() < 3 { fail FormatError { message: "bad storage record" } }
+                let dtype = storage_dtype(u.text(record[1])?)?
+                let file = u.text(record[2])?
+                u.push(.Storage(dtype, file))
+            }
+            0x52 => u.reduce()?                              // REDUCE
+            0x62 => { let _ = u.pop()? }                     // BUILD: drop `_metadata`
+            _ => fail FormatError { message: "unsupported pickle opcode $op" }
+        }
+    }
+    u
+}
+
+/// Reads a saved `state_dict` (or a checkpoint dictionary holding one).
+pub fn parse_torch(b: [u8]) -> Params fails { FormatError } {
+    let entries = zip_entries(b)?
+    let pickle_at = Option<u64>.None
+    for i in 0..entries.len() {
+        if entries[i].name.ends_with("data.pkl") { pickle_at = .Some(i) }
+    }
+    let .Some(main) = pickle_at else { fail FormatError { message: "no data.pkl: not a torch.save file" } }
+    let prefix = entries[main].name.replace("data.pkl", "data/")
+    let program = zip_read(b, entries[main])?
+    let u = unpickle(program.view_of())?
+
+    let out = Params.new()
+    collect(u, b, entries.view_of(), prefix, u.top()?, "", mut out, 0)?
+    if out.names.len() == 0 { fail FormatError { message: "no tensors in file" } }
+    out
+}
+
+/// Walks dictionaries, naming nested tensors `outer.inner`.
+fn collect(u: Unpickler, b: [u8], entries: [ZipEntry], prefix: str, id: u64, name: str, mut out: Params, depth: u64)
+    fails { FormatError } {
+    if depth > 16 { fail FormatError { message: "checkpoint is nested too deeply" } }
+    match u.values[id] {
+        .Dict(keys, values) => {
+            for i in 0..keys.len() {
+                let key = match u.values[keys[i]] {
+                    .Text(s) => s.clone()
+                    .Int(n) => "$n"
+                    _ => "?"
+                }
+                let full = if name.is_empty() { key } else { "$name.$key" }
+                collect(u, b, entries, prefix, values[i], full, mut out, depth + 1)?
+            }
+        }
+        .Built(storage, offset, shape_id, stride_id) => {
+            let (dtype, file) = match u.values[storage] {
+                .Storage(d, f) => (d.clone(), f.clone())
+                _ => fail FormatError { message: "tensor without storage" }
+            }
+            let shape: Vec<u64> = []
+            let steps: Vec<u64> = []
+            for x in u.items(shape_id)? { shape.push(u.int(x)?) }
+            for x in u.items(stride_id)? { steps.push(u.int(x)?) }
+            if steps.len() != shape.len() { fail FormatError { message: "bad stride" } }
+            let t = read_storage(b, entries, "$prefix$file", dtype, offset, move shape, steps.view_of())?
+            let _ = out.add(name.clone(), t)
+        }
+        _ => {}
+    }
+}
+
+fn read_storage(b: [u8], entries: [ZipEntry], file: str, dtype: str, offset: u64, move shape: Vec<u64>, steps: [u64])
+    -> Tensor fails { FormatError } {
+    for i in 0..entries.len() {
+        if entries[i].name != file { continue }
+        let raw = zip_read(b, entries[i])?
+        let size = dtype_size(dtype) ?? 1
+        let stored = decode_elements(dtype, raw.view_of(), raw.len() / size)?
+        let n = checked_numel(shape.view_of())?
+        // Views may repeat elements, but not without bound.
+        if n > stored.len() * 64 + 1024 { fail FormatError { message: "tensor is far larger than its storage" } }
+        if offset > stored.len() { fail FormatError { message: "tensor starts past its storage" } }
+        for d in 0..steps.len() {
+            if steps[d] > FILE_LIMIT / 65536 || shape[d] > 65536 && steps[d] > stored.len() {
+                fail FormatError { message: "tensor stride is out of range" }
+            }
+        }
+        let data: Vec<f32> = Vec.with_capacity<f32>(n)
+        let index: Vec<u64> = Vec.filled(shape.len(), 0)
+        for _k in 0..n {
+            let at = offset
+            for d in 0..shape.len() {
+                if steps[d] != 0 && index[d] > stored.len() / steps[d] {
+                    fail FormatError { message: "tensor reaches past its storage" }
+                }
+                at += index[d] * steps[d]
+            }
+            if at >= stored.len() { fail FormatError { message: "tensor reaches past its storage" } }
+            data.push(stored[at])
+            let d = shape.len()
+            while d > 0 {
+                d -= 1
+                index[d] += 1
+                if index[d] < shape[d] { break }
+                index[d] = 0
+            }
+        }
+        return Tensor { shape, data }
+    }
+    fail FormatError { message: "missing storage $file" }
+}
+
+fn put_text(mut p: std.bytes.Bytes, s: str) {
+    let b: [u8] = s
+    p.push_byte(0x58)
+    p.push_u32_le(b.len().to_u32())
+    p.push_bytes(b)
+}
+
+fn put_int(mut p: std.bytes.Bytes, n: u64) {
+    assert n <= 0x7fffffff
+    p.push_byte(0x4a)
+    p.push_u32_le(n.to_u32())
+}
+
+fn put_global(mut p: std.bytes.Bytes, module: str, name: str) {
+    p.push_byte(0x63)
+    p.push_str(module)
+    p.push_byte('\n')
+    p.push_str(name)
+    p.push_byte('\n')
+}
+
+fn put_tuple(mut p: std.bytes.Bytes, items: [u64]) {
+    p.push_byte(0x28)
+    for x in items { put_int(mut p, x) }
+    p.push_byte(0x74)
+}
+
+/// A file `torch.load(path, weights_only=True)` reads as a `state_dict`.
+pub fn encode_torch(params: Params) -> Vec<u8> {
+    let p = std.bytes.Bytes.new()
+    p.push_byte(0x80)
+    p.push_byte(2)
+    p.push_byte(0x7d)                    // the dictionary
+    p.push_byte(0x28)
+    for i in 0..params.names.len() {
+        let name = params.names[i].clone()
+        put_text(mut p, name)
+        put_global(mut p, "torch._utils", "_rebuild_tensor_v2")
+        p.push_byte(0x28)                // the arguments
+        p.push_byte(0x28)                // the storage record
+        put_text(mut p, "storage")
+        put_global(mut p, "torch", "FloatStorage")
+        let file = "$i"
+        put_text(mut p, file)
+        put_text(mut p, "cpu")
+        put_int(mut p, params.tensors[i].len())
+        p.push_byte(0x74)
+        p.push_byte(0x51)
+        put_int(mut p, 0)
+        put_tuple(mut p, params.tensors[i].shape.view_of())
+        let steps = strides(params.tensors[i].shape.view_of())
+        put_tuple(mut p, steps.view_of())
+        p.push_byte(0x89)                // requires_grad = False
+        put_global(mut p, "collections", "OrderedDict")
+        p.push_byte(0x29)
+        p.push_byte(0x52)
+        p.push_byte(0x74)
+        p.push_byte(0x52)
+    }
+    p.push_byte(0x75)
+    p.push_byte(0x2e)
+
+    let z = ZipWriter.new()
+    z.add("archive/data.pkl", p.view_of())
+    z.add("archive/byteorder", std.bytes.of_str("little").view_of())
+    for i in 0..params.tensors.len() {
+        let data = std.bytes.Bytes.with_capacity(4 * params.tensors[i].len())
+        for k in 0..params.tensors[i].len() { data.push_u32_le(std.f32.to_bits(params.tensors[i].data[k])) }
+        let file = "archive/data/$i"
+        z.add(file, data.view_of())
+    }
+    z.add("archive/version", std.bytes.of_str("3\n").view_of())
+    ZipWriter.finish(move z)
+}

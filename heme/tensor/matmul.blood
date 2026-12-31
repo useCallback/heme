@@ -1,0 +1,253 @@
+namespace heme
+
+// A packed, blocked GEMM in the BLIS style: B is copied into strips of `NR`
+// columns, A into strips of `MR` rows, and a 6 x 16 AVX2 kernel multiplies them.
+const MR: u64 = 6
+const NR: u64 = 16
+/// Depth of one packed block: an `NR` strip of B then stays in L1.
+const KC: u64 = 256
+/// Below this many multiply-adds, threads cost more than they save.
+const PARALLEL_MIN: u64 = 200000
+
+/// Copies `rows x depth` of A into strips of `MR` rows, padding with zeros.
+fn pack_a(a: [f32], at: u64, lda: u64, rows: u64, depth: u64, mut out: Vec<f32>) {
+    out.clear()
+    let strip: u64 = 0
+    while strip < rows {
+        for p in 0..depth {
+            for r in 0..MR {
+                let value: f32 = if strip + r < rows { a[at + (strip + r) * lda + p] } else { 0.0 }
+                out.push(value)
+            }
+        }
+        strip += MR
+    }
+}
+
+/// Copies `depth x cols` of B into strips of `NR` columns. `out` starts zeroed.
+fn pack_b(b: [f32], at: u64, ldb: u64, depth: u64, cols: u64, mut out: [f32]) {
+    let strip: u64 = 0
+    while strip < cols {
+        let used = if cols - strip < NR { cols - strip } else { NR }
+        let base = strip * depth
+        for p in 0..depth {
+            let from = at + p * ldb + strip
+            if used == NR {
+                std.simd.f32x8.store_slice(std.simd.f32x8.load_slice(b, from), mut out, base + p * NR)
+                std.simd.f32x8.store_slice(std.simd.f32x8.load_slice(b, from + 8), mut out, base + p * NR + 8)
+            } else {
+                for j in 0..used { out[base + p * NR + j] = b[from + j] }
+            }
+        }
+        strip += NR
+    }
+}
+
+/// Adds `v` to `c[at..at + 8]`.
+@inline(always)
+fn add8(v: simd<f32, 8>, mut c: [f32], at: u64) {
+    std.simd.f32x8.store_slice(std.simd.f32x8.load_slice(c, at) + v, mut c, at)
+}
+
+/// Multiplies one `MR` strip of A by one `NR` strip of B and adds the valid
+/// `rows x cols` corner into `c` at `at`, whose rows are `n` apart.
+@inline(always)
+fn kernel(a: [f32], a_at: u64, b: [f32], b_at: u64, depth: u64, mut c: [f32], at: u64, n: u64, rows: u64, cols: u64) {
+    let z = std.simd.f32x8.splat(0.0)
+    let r00 = z
+    let r01 = z
+    let r10 = z
+    let r11 = z
+    let r20 = z
+    let r21 = z
+    let r30 = z
+    let r31 = z
+    let r40 = z
+    let r41 = z
+    let r50 = z
+    let r51 = z
+    for p in 0..depth {
+        let b0 = std.simd.f32x8.load_slice(b, b_at + p * NR)
+        let b1 = std.simd.f32x8.load_slice(b, b_at + p * NR + 8)
+        let i = a_at + p * MR
+        let x0 = std.simd.f32x8.splat(a[i])
+        r00 = std.simd.f32x8.fma(x0, b0, r00)
+        r01 = std.simd.f32x8.fma(x0, b1, r01)
+        let x1 = std.simd.f32x8.splat(a[i + 1])
+        r10 = std.simd.f32x8.fma(x1, b0, r10)
+        r11 = std.simd.f32x8.fma(x1, b1, r11)
+        let x2 = std.simd.f32x8.splat(a[i + 2])
+        r20 = std.simd.f32x8.fma(x2, b0, r20)
+        r21 = std.simd.f32x8.fma(x2, b1, r21)
+        let x3 = std.simd.f32x8.splat(a[i + 3])
+        r30 = std.simd.f32x8.fma(x3, b0, r30)
+        r31 = std.simd.f32x8.fma(x3, b1, r31)
+        let x4 = std.simd.f32x8.splat(a[i + 4])
+        r40 = std.simd.f32x8.fma(x4, b0, r40)
+        r41 = std.simd.f32x8.fma(x4, b1, r41)
+        let x5 = std.simd.f32x8.splat(a[i + 5])
+        r50 = std.simd.f32x8.fma(x5, b0, r50)
+        r51 = std.simd.f32x8.fma(x5, b1, r51)
+    }
+    if rows == MR && cols == NR {
+        add8(r00, mut c, at)
+        add8(r01, mut c, at + 8)
+        add8(r10, mut c, at + n)
+        add8(r11, mut c, at + n + 8)
+        add8(r20, mut c, at + 2 * n)
+        add8(r21, mut c, at + 2 * n + 8)
+        add8(r30, mut c, at + 3 * n)
+        add8(r31, mut c, at + 3 * n + 8)
+        add8(r40, mut c, at + 4 * n)
+        add8(r41, mut c, at + 4 * n + 8)
+        add8(r50, mut c, at + 5 * n)
+        add8(r51, mut c, at + 5 * n + 8)
+        return
+    }
+    // An edge tile: spill to a scratch tile and copy what fits.
+    let tile: [f32; 96] = [0.0; 96]
+    std.simd.f32x8.store_slice(r00, mut tile, 0)
+    std.simd.f32x8.store_slice(r01, mut tile, 8)
+    std.simd.f32x8.store_slice(r10, mut tile, 16)
+    std.simd.f32x8.store_slice(r11, mut tile, 24)
+    std.simd.f32x8.store_slice(r20, mut tile, 32)
+    std.simd.f32x8.store_slice(r21, mut tile, 40)
+    std.simd.f32x8.store_slice(r30, mut tile, 48)
+    std.simd.f32x8.store_slice(r31, mut tile, 56)
+    std.simd.f32x8.store_slice(r40, mut tile, 64)
+    std.simd.f32x8.store_slice(r41, mut tile, 72)
+    std.simd.f32x8.store_slice(r50, mut tile, 80)
+    std.simd.f32x8.store_slice(r51, mut tile, 88)
+    for r in 0..rows {
+        for j in 0..cols { c[at + r * n + j] += tile[r * NR + j] }
+    }
+}
+
+/// Adds the product of the rows in `chunk` (starting at row `first`) with a packed block of B.
+fn block_rows(a: [f32], a_at: u64, k: u64, packed_b: [f32], depth: u64, n: u64, first: u64, mut chunk: [f32]) {
+    let rows = chunk.len() / n
+    let packed_a: Vec<f32> = Vec.with_capacity<f32>((rows + MR - 1) / MR * MR * depth)
+    pack_a(a, a_at + first * k, k, rows, depth, mut packed_a)
+    let strip: u64 = 0
+    while strip < n {
+        let cols = if n - strip < NR { n - strip } else { NR }
+        let row: u64 = 0
+        while row < rows {
+            let used = if rows - row < MR { rows - row } else { MR }
+            kernel(packed_a.view_of(), row * depth, packed_b, strip * depth, depth, mut chunk, row * n + strip, n, used, cols)
+            row += MR
+        }
+        strip += NR
+    }
+}
+
+/// [[gemm]] on the calling thread.
+fn gemm_serial(a: [f32], a_base: u64, b: [f32], b_base: u64, m: u64, k: u64, n: u64, mut out: [f32]) {
+    if m == 0 || n == 0 { return }
+    let k0: u64 = 0
+    while k0 < k {
+        let depth = if k - k0 < KC { k - k0 } else { KC }
+        let packed: Vec<f32> = Vec.filled((n + NR - 1) / NR * NR * depth, 0.0)
+        pack_b(b, b_base + k0 * n, n, depth, n, mut packed.items.slice_mut(0, packed.len()))
+        block_rows(a, a_base + k0, k, packed.view_of(), depth, n, 0, mut out)
+        k0 += depth
+    }
+}
+
+/// One `m x k` by `k x n` product added into `out[0..m*n]`.
+fn gemm(a: [f32], a_base: u64, b: [f32], b_base: u64, m: u64, k: u64, n: u64, mut out: [f32]) needs { std.tasks.Tasks } {
+    if m == 0 || n == 0 { return }
+    let k0: u64 = 0
+    while k0 < k {
+        let depth = if k - k0 < KC { k - k0 } else { KC }
+        let packed: Vec<f32> = Vec.filled((n + NR - 1) / NR * NR * depth, 0.0)
+        pack_b(b, b_base + k0 * n, n, depth, n, mut packed.items.slice_mut(0, packed.len()))
+        let packed_b: [f32] = packed.view_of()
+        if m * k * n < PARALLEL_MIN {
+            block_rows(a, a_base + k0, k, packed_b, depth, n, 0, mut out)
+        } else {
+            // About two tasks per thread, in whole strips of `MR` rows.
+            let share = m / (2 * std.tasks.Tasks.width())
+            let rows = if share < MR { MR } else { share / MR * MR }
+            std.tasks.par_for_chunks_mut(mut out, rows * n, |index: u64, mut chunk: [f32]| -> () {
+                block_rows(a, a_base + k0, k, packed_b, depth, n, index * rows, mut chunk)
+            })
+        }
+        k0 += depth
+    }
+}
+
+/// Matrix product of the last two dimensions, broadcasting the leading ones
+/// like `torch.matmul`. Both inputs need rank 2 or more.
+pub fn Tensor.matmul(a: Tensor, b: Tensor) -> Tensor needs { std.tasks.Tasks } {
+    let ra = a.shape.len()
+    let rb = b.shape.len()
+    assert ra >= 2 && rb >= 2
+    let m = a.shape[ra - 2]
+    let k = a.shape[ra - 1]
+    let n = b.shape[rb - 1]
+    assert b.shape[rb - 2] == k
+
+    // A shared 2-D weight: fold the batch dimensions into the rows.
+    if rb == 2 {
+        let shape: Vec<u64> = []
+        for i in 0..(ra - 1) { shape.push(a.shape[i]) }
+        shape.push(n)
+        let out = Tensor.zeros(shape)
+        let rows = if k == 0 { 0 } else { a.data.len() / k }
+        gemm(a.data, 0, b.data, 0, rows, k, n, mut out.data.items.slice_mut(0, out.data.len()))
+        return out
+    }
+
+    let lead_a: Vec<u64> = []
+    let lead_b: Vec<u64> = []
+    for i in 0..(ra - 2) { lead_a.push(a.shape[i]) }
+    for i in 0..(rb - 2) { lead_b.push(b.shape[i]) }
+    let lead = broadcast_shape(lead_a, lead_b)
+    let count = numel(lead)
+    let shape = lead.clone()
+    shape.push(m)
+    shape.push(n)
+    let out = Tensor.zeros(shape)
+    let count_a = numel(lead_a)
+    let count_b = numel(lead_b)
+    if count > 1 && count * m * k * n >= PARALLEL_MIN && m * n > 0 {
+        // Many small products: one task per matrix beats threading inside each.
+        let lead_view: [u64] = lead.view_of()
+        let own_a: [u64] = lead_a.view_of()
+        let own_b: [u64] = lead_b.view_of()
+        let left: [f32] = a.data.view_of()
+        let right: [f32] = b.data.view_of()
+        std.tasks.par_for_chunks_mut(mut out.data.items.slice_mut(0, out.data.len()), m * n, |batch: u64, mut chunk: [f32]| -> () {
+            let ia = broadcast_index(batch, lead_view, own_a, count_a)
+            let ib = broadcast_index(batch, lead_view, own_b, count_b)
+            gemm_serial(left, ia * m * k, right, ib * k * n, m, k, n, mut chunk)
+        })
+    } else {
+        for batch in 0..count {
+            let ia = broadcast_index(batch, lead, lead_a, count_a)
+            let ib = broadcast_index(batch, lead, lead_b, count_b)
+            gemm(a.data, ia * m * k, b.data, ib * k * n, m, k, n,
+                mut out.data.items.slice_mut(batch * m * n, (batch + 1) * m * n))
+        }
+    }
+    out
+}
+
+/// Which matrix of an operand with leading shape `own` feeds output batch `batch`.
+fn broadcast_index(batch: u64, lead: [u64], own: [u64], own_count: u64) -> u64 {
+    if own_count == 1 { return 0 }
+    let rest = batch
+    let out: u64 = 0
+    let scale: u64 = 1
+    let pad = lead.len() - own.len()
+    let d = lead.len()
+    while d > pad {
+        d -= 1
+        let index = rest % lead[d]
+        rest = rest / lead[d]
+        if own[d - pad] != 1 { out += index * scale }
+        scale *= own[d - pad]
+    }
+    out
+}

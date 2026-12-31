@@ -1,0 +1,50 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+permissions:
+  contents: read
+
+env:
+  BLOOD_VERSION: "0.0.28"
+
+jobs:
+  linux:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install Blood
+        run: |
+          file="blood-${BLOOD_VERSION}-linux-x86_64.tar.gz"
+          curl -fsSLO "https://github.com/anomalyco/blood/releases/download/v${BLOOD_VERSION}/${file}"
+          echo "6722f48ec0407017595c0539682077132385607710f1657e3766884a6483365b  ${file}" | sha256sum -c
+          mkdir -p "$RUNNER_TEMP/blood"
+          tar -xzf "$file" -C "$RUNNER_TEMP/blood"
+          blood="$(find "$RUNNER_TEMP/blood" -type f -name blood -path '*bin*' | head -1)"
+          dirname "$blood" >> "$GITHUB_PATH"
+          rm "$file"
+      - run: blood --version
+      - run: blood check
+      - run: blood lint
+      - run: blood test
+      - name: Build the command and examples
+        run: |
+          ./scripts/install.sh
+          "$HOME/.local/bin/heme" version
+          blood run heme_examples.autograd.main
+          blood run heme_examples.dataframe.main
+      - name: Train and generate
+        run: |
+          "$HOME/.local/bin/heme" train README.md build/smoke 20
+          "$HOME/.local/bin/heme" generate build/smoke "Heme" 10
+      - name: Compare with PyTorch and friends
+        run: |
+          pip install --quiet --extra-index-url https://download.pytorch.org/whl/cpu -r tools/requirements.txt
+          blood build heme_checks.main -o build/heme-checks
+          for name in parity compat onnx_check data_check; do python "tools/$name.py" make; done
+          for check in parity compat onnx data; do ./build/heme-checks "$check"; done
+          for name in parity compat onnx_check data_check; do python "tools/$name.py" verify; done

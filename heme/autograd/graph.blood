@@ -1,0 +1,280 @@
+namespace heme
+
+/// A value recorded in a [[Graph]].
+@derive(Copy)
+pub struct Var {
+    pub id: u64
+}
+
+/// How a node was computed. Each `u64` names an earlier node.
+pub enum Op {
+    Leaf,
+    Zip(Binary, u64, u64),
+    Map(Unary, u64),
+    GeluTanh(u64),
+    Scale(f32, u64),
+    MatMul(u64, u64),
+    Permute(Vec<u64>, u64),
+    Reshape(u64),
+    Narrow(u64, u64, u64),
+    Concat(Vec<u64>, u64),
+    Gather(Vec<u64>, u64),
+    Sum(u64),
+    Mean(u64),
+    Softmax(u64),
+    LogSoftmax(u64),
+    Nll(Vec<u64>, u64),
+    LayerNorm(f32, u64, u64, u64),
+    RmsNorm(f32, u64, u64),
+    CausalMask(u64),
+}
+
+/// The autograd tape. Values live in an arena and ops refer to them by index,
+/// so no reference counting is needed. Build a fresh graph for every step.
+pub struct Graph {
+    pub values: Vec<Tensor>
+    pub ops: Vec<Op>
+    pub needs_grad: Vec<bool>
+    pub grads: Vec<Option<Tensor>>
+}
+
+/// Targets with this value are skipped by the loss (PyTorch's `ignore_index=-100`).
+pub const IGNORE_INDEX: u64 = 0xffffffffffffffff
+
+pub fn Graph.new() -> Graph {
+    Graph { values: [], ops: [], needs_grad: [], grads: [] }
+}
+
+fn Graph.push(mut g: Graph, move value: Tensor, move op: Op, needs: bool) -> Var {
+    let id = g.values.len()
+    g.values.push(value)
+    g.ops.push(op)
+    g.needs_grad.push(needs)
+    g.grads.push(Option.None)
+    Var { id }
+}
+
+/// A constant input.
+pub fn Graph.input(mut g: Graph, move t: Tensor) -> Var { g.push(t, .Leaf, false) }
+
+/// A leaf that receives a gradient.
+pub fn Graph.param(mut g: Graph, move t: Tensor) -> Var { g.push(t, .Leaf, true) }
+
+/// The value of `v`. The view lasts until the graph is next changed.
+pub fn Graph.value(g: Graph, v: Var) -> view Tensor { g.values[v.id] }
+
+/// A copy of the gradient of `v`, zeros if none reached it.
+pub fn Graph.grad(g: Graph, v: Var) -> Tensor {
+    match g.grads[v.id] {
+        .Some(t) => t.dup()
+        .None => Tensor.zeros(g.values[v.id].shape)
+    }
+}
+
+pub fn Graph.zip(mut g: Graph, a: Var, b: Var, op: Binary) -> Var {
+    let out = g.values[a.id].zip(g.values[b.id], op)
+    let needs = g.needs_grad[a.id] || g.needs_grad[b.id]
+    g.push(out, .Zip(op, a.id, b.id), needs)
+}
+
+pub fn Graph.add(mut g: Graph, a: Var, b: Var) -> Var { g.zip(a, b, .Add) }
+pub fn Graph.sub(mut g: Graph, a: Var, b: Var) -> Var { g.zip(a, b, .Sub) }
+pub fn Graph.mul(mut g: Graph, a: Var, b: Var) -> Var { g.zip(a, b, .Mul) }
+pub fn Graph.div(mut g: Graph, a: Var, b: Var) -> Var { g.zip(a, b, .Div) }
+
+pub fn Graph.map(mut g: Graph, a: Var, op: Unary) -> Var {
+    let out = g.values[a.id].map(op)
+    let needs = g.needs_grad[a.id]
+    g.push(out, .Map(op, a.id), needs)
+}
+
+pub fn Graph.relu(mut g: Graph, a: Var) -> Var { g.map(a, .Relu) }
+pub fn Graph.gelu(mut g: Graph, a: Var) -> Var { g.map(a, .Gelu) }
+pub fn Graph.tanh(mut g: Graph, a: Var) -> Var { g.map(a, .Tanh) }
+pub fn Graph.sigmoid(mut g: Graph, a: Var) -> Var { g.map(a, .Sigmoid) }
+pub fn Graph.silu(mut g: Graph, a: Var) -> Var { g.map(a, .Silu) }
+pub fn Graph.exp(mut g: Graph, a: Var) -> Var { g.map(a, .Exp) }
+pub fn Graph.ln(mut g: Graph, a: Var) -> Var { g.map(a, .Ln) }
+
+pub fn Graph.gelu_tanh(mut g: Graph, a: Var) -> Var {
+    let out = Tensor.zeros(g.values[a.id].shape)
+    gelu_tanh_into(g.values[a.id].data.view_of(), mut out.data.items.slice_mut(0, out.data.len()))
+    let needs = g.needs_grad[a.id]
+    g.push(out, .GeluTanh(a.id), needs)
+}
+
+pub fn Graph.scale(mut g: Graph, a: Var, k: f32) -> Var {
+    let out = g.values[a.id].scale(k)
+    let needs = g.needs_grad[a.id]
+    g.push(out, .Scale(k, a.id), needs)
+}
+
+pub fn Graph.matmul(mut g: Graph, a: Var, b: Var) -> Var needs { std.tasks.Tasks } {
+    let out = g.values[a.id].matmul(g.values[b.id])
+    let needs = g.needs_grad[a.id] || g.needs_grad[b.id]
+    g.push(out, .MatMul(a.id, b.id), needs)
+}
+
+pub fn Graph.permute(mut g: Graph, a: Var, order: [u64]) -> Var {
+    let out = g.values[a.id].permute(order)
+    let needs = g.needs_grad[a.id]
+    g.push(out, .Permute(order.to_vec(), a.id), needs)
+}
+
+pub fn Graph.reshape(mut g: Graph, a: Var, shape: [u64]) -> Var {
+    let out = g.values[a.id].reshape(shape)
+    let needs = g.needs_grad[a.id]
+    g.push(out, .Reshape(a.id), needs)
+}
+
+pub fn Graph.narrow(mut g: Graph, a: Var, axis: u64, start: u64, end: u64) -> Var {
+    let out = g.values[a.id].narrow(axis, start, end)
+    let needs = g.needs_grad[a.id]
+    g.push(out, .Narrow(axis, start, a.id), needs)
+}
+
+pub fn Graph.concat(mut g: Graph, vars: [Var], axis: u64) -> Var {
+    let parts: Vec<Tensor> = []
+    let ids: Vec<u64> = []
+    let needs = false
+    for v in vars {
+        parts.push(g.values[v.id].dup())
+        ids.push(v.id)
+        needs = needs || g.needs_grad[v.id]
+    }
+    let out = concat(parts.view_of(), axis)
+    g.push(out, .Concat(ids, axis), needs)
+}
+
+/// Embedding lookup: rows `ids` of `table`.
+pub fn Graph.gather(mut g: Graph, table: Var, ids: [u64]) -> Var {
+    let out = g.values[table.id].index_select(ids)
+    let needs = g.needs_grad[table.id]
+    g.push(out, .Gather(ids.to_vec(), table.id), needs)
+}
+
+pub fn Graph.sum(mut g: Graph, a: Var) -> Var {
+    let out = Tensor.scalar(g.values[a.id].sum())
+    let needs = g.needs_grad[a.id]
+    g.push(out, .Sum(a.id), needs)
+}
+
+pub fn Graph.mean(mut g: Graph, a: Var) -> Var {
+    let out = Tensor.scalar(g.values[a.id].mean())
+    let needs = g.needs_grad[a.id]
+    g.push(out, .Mean(a.id), needs)
+}
+
+pub fn Graph.softmax(mut g: Graph, a: Var) -> Var {
+    let out = g.values[a.id].softmax()
+    let needs = g.needs_grad[a.id]
+    g.push(out, .Softmax(a.id), needs)
+}
+
+pub fn Graph.log_softmax(mut g: Graph, a: Var) -> Var {
+    let out = g.values[a.id].log_softmax()
+    let needs = g.needs_grad[a.id]
+    g.push(out, .LogSoftmax(a.id), needs)
+}
+
+/// Mean negative log likelihood of `targets` over rows of `[n, classes]` log probabilities.
+pub fn Graph.nll(mut g: Graph, log_probs: Var, targets: [u64]) -> Var {
+    let shape = g.values[log_probs.id].shape.clone()
+    assert shape.len() == 2 && shape[0] == targets.len()
+    let classes = shape[1]
+    let total: f64 = 0.0
+    let used: u64 = 0
+    for i in 0..targets.len() {
+        if targets[i] != IGNORE_INDEX {
+            assert targets[i] < classes
+            total += g.values[log_probs.id].data[i * classes + targets[i]].to_f64()
+            used += 1
+        }
+    }
+    assert used > 0
+    let out = Tensor.scalar(0.0 - (total / used.to_f64()).to_f32())
+    let needs = g.needs_grad[log_probs.id]
+    g.push(out, .Nll(targets.to_vec(), log_probs.id), needs)
+}
+
+/// `torch.nn.functional.cross_entropy` for `[n, classes]` logits.
+pub fn Graph.cross_entropy(mut g: Graph, logits: Var, targets: [u64]) -> Var {
+    let log_probs = g.log_softmax(logits)
+    g.nll(log_probs, targets)
+}
+
+/// Layer normalization over the last dimension, then `* weight + bias`.
+pub fn Graph.layer_norm(mut g: Graph, x: Var, weight: Var, bias: Var, eps: f32) -> Var {
+    let shape = g.values[x.id].shape.clone()
+    let width = shape[shape.len() - 1]
+    assert g.values[weight.id].len() == width && g.values[bias.id].len() == width
+    let out = Tensor.zeros(shape)
+    for row in 0..(out.len() / width) {
+        let (mean, inv_std) = row_stats(g.values[x.id].data, row * width, width, eps)
+        for j in 0..width {
+            let unit = (g.values[x.id].data[row * width + j] - mean) * inv_std
+            out.data[row * width + j] = unit * g.values[weight.id].data[j] + g.values[bias.id].data[j]
+        }
+    }
+    let needs = g.needs_grad[x.id] || g.needs_grad[weight.id] || g.needs_grad[bias.id]
+    g.push(out, .LayerNorm(eps, x.id, weight.id, bias.id), needs)
+}
+
+/// Root mean square normalization over the last dimension, then `* weight`.
+pub fn Graph.rms_norm(mut g: Graph, x: Var, weight: Var, eps: f32) -> Var {
+    let shape = g.values[x.id].shape.clone()
+    let width = shape[shape.len() - 1]
+    assert g.values[weight.id].len() == width
+    let out = Tensor.zeros(shape)
+    for row in 0..(out.len() / width) {
+        let scale = inverse_rms(g.values[x.id].data, row * width, width, eps)
+        for j in 0..width {
+            out.data[row * width + j] = g.values[x.id].data[row * width + j] * scale * g.values[weight.id].data[j]
+        }
+    }
+    let needs = g.needs_grad[x.id] || g.needs_grad[weight.id]
+    g.push(out, .RmsNorm(eps, x.id, weight.id), needs)
+}
+
+/// `1 / sqrt(mean(x^2) + eps)` of `data[at..at + width]`.
+pub fn inverse_rms(data: [f32], at: u64, width: u64, eps: f32) -> f32 {
+    let total: f32 = 0.0
+    for j in 0..width { total += data[at + j] * data[at + j] }
+    1.0 / (total / width.to_f32() + eps).sqrt()
+}
+
+/// Mean and `1 / sqrt(variance + eps)` of `data[at..at + width]`.
+pub fn row_stats(data: [f32], at: u64, width: u64, eps: f32) -> (f32, f32) {
+    let mean: f32 = 0.0
+    for j in 0..width { mean += data[at + j] }
+    mean /= width.to_f32()
+    let variance: f32 = 0.0
+    for j in 0..width {
+        let d = data[at + j] - mean
+        variance += d * d
+    }
+    variance /= width.to_f32()
+    (mean, 1.0 / (variance + eps).sqrt())
+}
+
+/// Causal mask over `[.., queries, keys]` scores, where the queries are the last
+/// positions of the keys (`keys > queries` when earlier keys were cached).
+pub fn Graph.causal_mask(mut g: Graph, scores: Var) -> Var {
+    let out = g.values[scores.id].dup()
+    mask_future(mut out, -1000000000.0)
+    let needs = g.needs_grad[scores.id]
+    g.push(out, .CausalMask(scores.id), needs)
+}
+
+/// Overwrites every position that lies after its query with `value`.
+pub fn mask_future(mut t: Tensor, value: f32) {
+    let rows = t.shape[t.rank() - 2]
+    let cols = t.shape[t.rank() - 1]
+    assert cols >= rows
+    let past = cols - rows
+    for block in 0..(t.len() / (rows * cols)) {
+        for i in 0..rows {
+            for j in (past + i + 1)..cols { t.data[(block * rows + i) * cols + j] = value }
+        }
+    }
+}

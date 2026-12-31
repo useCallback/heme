@@ -48,7 +48,10 @@ pub fn parse_request(b: [u8]) -> Parsed {
         if name == "transfer-encoding" { return .Bad(501) }
         if name == "content-length" {
             let value = parts[1].trim()
-            length = std.num.parse_u64(value) catch { _ => { return .Bad(400) } }
+            length = std.num.parse_u64(value) catch {
+                std.Malformed { .. } => { return .Bad(400) }
+                std.Overflow => { return .Bad(413) }
+            }
         }
     }
     let start = end + 4
@@ -124,7 +127,7 @@ pub struct CompletionRequest {
 }
 
 fn member(root: std.json.Value, key: str) -> Option<std.json.Value> {
-    let value = root.get(key) catch { _ => { return .None } }
+    let value = root.get(key) catch { NotFound { .. } => { return .None } }
     if value is .Null { return .None }
     .Some(value)
 }

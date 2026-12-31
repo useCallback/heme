@@ -50,7 +50,7 @@ fn send(fd: std.os.Fd, text: str) -> bool needs { std.sys.Net } {
     try {
         std.sys.Net.send(fd, bytes)?
     } catch {
-        _ => return false
+        std.sys.IoError { .. } => return false
     }
     true
 }
@@ -202,7 +202,9 @@ fn Server.step(mut s: Server) needs { std.tasks.Tasks, std.sys.Net } {
         if done || !alive {
             let Job { fd, .. } = move job
             std.sys.Net.close_quiet(move fd)
-            while s.finished.len() >= KEPT { let _ = s.finished.swap_remove(0) catch { _ => { break } } }
+            while s.finished.len() >= KEPT {
+                let _ = s.finished.swap_remove(0) catch { NotFound { .. } => { break } }
+            }
             s.finished.push(current)
         } else {
             s.jobs.push(job)
@@ -219,7 +221,7 @@ fn is_stop(stop: [u64], id: u64) -> bool {
 }
 
 /// Takes one new connection, if there is one.
-fn Server.accept(mut s: Server, listener: std.os.Fd) needs { std.sys.Net, std.sys.Clock } {
+fn Server.accept(mut s: Server, listener: std.os.Fd) needs { std.sys.Net, std.sys.Clock, std.sys.Stdio } {
     try {
         let fd = std.sys.Net.accept_nonblocking(listener)?
         try {
@@ -229,7 +231,10 @@ fn Server.accept(mut s: Server, listener: std.os.Fd) needs { std.sys.Net, std.sy
             std.sys.IoError { .. } => std.sys.Net.close_quiet(move fd)
         }
     } catch {
-        std.sys.IoError { .. } => {}
+        std.sys.IoError { kind, .. } => {
+            // Nothing waiting is the usual case.
+            if !(kind is .WouldBlock) { std.sys.Stdio.eprintln("heme: could not accept a connection") }
+        }
     }
 }
 

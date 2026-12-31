@@ -54,6 +54,9 @@ pub fn fit(input: str, dir: str, steps: u64)
         (heme.Gpt.new(config, 1), tokenizer)
     }
 
+    if tokenizer.tokens.len() > model.config.vocab {
+        fail heme_cli.UsageError { message: "the tokenizer does not match the model" }
+    }
     let data = tokenizer.encode(text)
     let time = model.config.context
     if data.len() < time + 2 {

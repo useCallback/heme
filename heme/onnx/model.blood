@@ -91,7 +91,19 @@ fn parse_tensor(b: [u8], start: u64, end: u64) -> (str, Value) fails { heme.Form
         16 => "BF16"
         _ => fail heme.FormatError { message: "unsupported ONNX data type $kind" }
     }
-    let count = heme.numel(shape.view_of())
+    // NumPy's limit; reordering costs time in proportion to the rank.
+    if shape.len() > 64 { fail heme.FormatError { message: "tensor $name has too many dimensions" } }
+    let count = heme.checked_numel(shape.view_of())?
+    // An empty tensor has no data to back its other dimensions, which operators loop over.
+    if count == 0 {
+        let others: Vec<u64> = []
+        for d in shape {
+            if d != 0 { others.push(d) }
+        }
+        if heme.checked_numel(others.view_of())? > 0x1000_0000 {
+            fail heme.FormatError { message: "tensor $name is empty but its shape is too large" }
+        }
+    }
     if raw_end > raw_start {
         data = heme.decode_elements(dtype, b[raw_start..raw_end], count)?
     } else if typed.len() > 0 {

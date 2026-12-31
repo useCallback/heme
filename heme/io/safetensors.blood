@@ -31,14 +31,20 @@ pub fn dtype_size(dtype: str) -> Option<u64> {
 /// Largest element count or file offset accepted from a file.
 pub const FILE_LIMIT: u64 = 0x1_0000_0000_0000
 
-/// `numel` for a shape read from a file, which must not overflow.
+/// `numel` for a shape read from a file. The product of the nonzero dimensions is
+/// bounded too, so that strides and partial products of empty tensors fit.
 pub fn checked_numel(shape: [u64]) -> u64 fails { FormatError } {
     let n: u64 = 1
+    let empty = false
     for d in shape {
-        if d != 0 && n > FILE_LIMIT / d { fail FormatError { message: "tensor shape is too large" } }
+        if d == 0 {
+            empty = true
+            continue
+        }
+        if n > FILE_LIMIT / d { fail FormatError { message: "tensor shape is too large" } }
         n *= d
     }
-    n
+    if empty { 0 } else { n }
 }
 
 /// Converts little-endian elements of `dtype` to f32.
@@ -74,6 +80,8 @@ pub fn parse_safetensors(bytes: [u8]) -> Params fails { FormatError } {
     }
     let data_start = 8 + header_len
     let out = Params.new()
+    // Tensors may not share bytes, or a small file could decode to any size.
+    let used: u64 = 0
     match header {
         .Object { keys, values } => {
             for i in 0..keys.len() {
@@ -82,6 +90,10 @@ pub fn parse_safetensors(bytes: [u8]) -> Params fails { FormatError } {
                 if end < start || end > bytes.len() - data_start {
                     fail FormatError { message: "tensor offsets are outside the file" }
                 }
+                if end - start > bytes.len() - data_start - used {
+                    fail FormatError { message: "tensors overlap" }
+                }
+                used += end - start
                 let data = decode_elements(dtype, bytes[(data_start + start)..(data_start + end)], checked_numel(shape.view_of())?)?
                 let name = keys[i].clone()
                 let _ = out.add(name, Tensor { shape, data })

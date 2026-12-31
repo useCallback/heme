@@ -42,6 +42,7 @@ pub fn parse_npy(b: [u8]) -> Tensor fails { FormatError } {
     let fortran = header_value(header, "fortran_order")?.starts_with("True")
 
     let text = header_value(header, "shape")?
+    if !text.starts_with("(") { fail FormatError { message: "bad npy shape" } }
     let close = text.find(")") catch { NotFound { .. } => { fail FormatError { message: "bad npy shape" } } }
     let shape: Vec<u64> = []
     let inside = text[1..close].clone()
@@ -50,6 +51,8 @@ pub fn parse_npy(b: [u8]) -> Tensor fails { FormatError } {
         let part = parts[i].trim()
         if part.is_empty() { continue }
         let n = std.num.parse_u64(part) catch { _ => { fail FormatError { message: "bad npy dimension" } } }
+        // NumPy's own limit. Reordering costs time in proportion to the rank.
+        if shape.len() >= 64 { fail FormatError { message: "npy rank is too large" } }
         shape.push(n)
     }
 

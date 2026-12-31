@@ -137,6 +137,8 @@ pub fn parse_gguf(b: [u8]) -> Params fails { FormatError } {
     let data_start = (r.at + alignment - 1) / alignment * alignment
 
     let out = Params.new()
+    // Tensors may not share bytes, or a small file could decode to any size.
+    let used: u64 = 0
     for i in 0..names.len() {
         let count = checked_numel(shapes[i].view_of())?
         let (per_block, block_bytes) = block_of(kinds[i])?
@@ -145,6 +147,8 @@ pub fn parse_gguf(b: [u8]) -> Params fails { FormatError } {
         if data_start > b.len() || offsets[i] > b.len() - data_start || size > b.len() - data_start - offsets[i] {
             fail FormatError { message: "gguf tensor data is truncated" }
         }
+        if size > b.len() - data_start - used { fail FormatError { message: "gguf tensors overlap" } }
+        used += size
         let start = data_start + offsets[i]
         let data = dequantize(kinds[i], b[start..(start + size)], count)?
         let name = names[i].clone()

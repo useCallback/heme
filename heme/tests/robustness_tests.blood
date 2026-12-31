@@ -1,0 +1,369 @@
+namespace heme
+
+// Crafted files from strangers must be refused, not crash, hang or exhaust memory.
+
+fn rejects(bytes: [u8]) -> bool {
+    let _p = parse_weights(bytes) catch { FormatError { .. } => { return true } }
+    false
+}
+
+fn npy_rejected(bytes: [u8]) -> bool {
+    let _t = parse_npy(bytes) catch { FormatError { .. } => { return true } }
+    false
+}
+
+fn safetensors_of(header: str, data: u64) -> Vec<u8> {
+    let out = std.bytes.Bytes.new()
+    let text: [u8] = header
+    out.push_u64_le(text.len())
+    out.push_bytes(text)
+    for _i in 0..data { out.push_byte(0) }
+    std.bytes.Bytes.into_vec(move out)
+}
+
+fn npy_of(header: str) -> Vec<u8> {
+    let out = std.bytes.Bytes.new()
+    out.push_byte(0x93)
+    out.push_str("NUMPY")
+    out.push_byte(1)
+    out.push_byte(0)
+    let text: [u8] = header
+    out.push_u16_le(text.len().to_u16())
+    out.push_bytes(text)
+    std.bytes.Bytes.into_vec(move out)
+}
+
+test "an empty npy tensor with huge dimensions is refused" {
+    let file = npy_of("{'descr': '<f4', 'fortran_order': True, 'shape': (0, 1099511627776, 1099511627776), }")
+    assert npy_rejected(file.view_of())
+}
+
+test "a malformed npy shape is refused" {
+    let file = npy_of("{'descr': '<f4', 'fortran_order': False, 'shape': é), }")
+    assert npy_rejected(file.view_of())
+}
+
+test "an npy tensor of absurd rank is refused" {
+    let header = std.bytes.Bytes.new()
+    header.push_str("{'descr': '<f4', 'fortran_order': True, 'shape': (")
+    for _i in 0..1000u64 { header.push_str("1,") }
+    header.push_str("), }")
+    let text = std.sys.decode_utf8_lossy(std.bytes.Bytes.into_vec(move header))
+    let file = npy_of(text)
+    file.push(0)
+    file.push(0)
+    file.push(0)
+    file.push(0)
+    assert npy_rejected(file.view_of())
+}
+
+test "safetensors tensors that share data are refused" {
+    let file = safetensors_of("{\"a\":{\"dtype\":\"F32\",\"shape\":[4],\"data_offsets\":[0,16]},\"b\":{\"dtype\":\"F32\",\"shape\":[4],\"data_offsets\":[0,16]}}", 16)
+    assert rejects(file.view_of())
+}
+
+test "gguf tensors that share data are refused" {
+    let out = std.bytes.Bytes.new()
+    out.push_u32_le(0x46554747)
+    out.push_u32_le(3)
+    out.push_u64_le(2)
+    out.push_u64_le(0)
+    for name in ["a", "b"] {
+        let text: [u8] = name
+        out.push_u64_le(1)
+        out.push_bytes(text)
+        out.push_u32_le(1)
+        out.push_u64_le(8)
+        out.push_u32_le(0)
+        out.push_u64_le(0)
+    }
+    while out.len() % 32 != 0 { out.push_byte(0) }
+    for _i in 0..32u64 { out.push_byte(0) }
+    let file = std.bytes.Bytes.into_vec(move out)
+    assert rejects(file.view_of())
+}
+
+/// A zip whose `copies` directory records all name the same stored entry.
+fn overlapping_zip(copies: u64) -> Vec<u8> {
+    let z = ZipWriter.new()
+    let data = encode_npy(Tensor.zeros([64]))
+    z.add("a.npy", data.view_of())
+    let record = z.directory.view_of().to_vec()
+    for _i in 1..copies {
+        z.directory.push_bytes(record.view_of())
+        z.count += 1
+    }
+    ZipWriter.finish(move z)
+}
+
+test "zip entries that share data are refused" {
+    let file = overlapping_zip(8)
+    assert rejects(file.view_of())
+}
+
+/// A torch file whose pickle is `program`, with one four-element storage.
+fn torch_of(program: [u8]) -> Vec<u8> {
+    let z = ZipWriter.new()
+    z.add("archive/data.pkl", program)
+    let data: Vec<u8> = Vec.filled(16, 0u8)
+    z.add("archive/data/0", data.view_of())
+    ZipWriter.finish(move z)
+}
+
+fn op(mut p: std.bytes.Bytes, code: u8) { p.push_byte(code) }
+
+fn text_op(mut p: std.bytes.Bytes, s: str) {
+    let b: [u8] = s
+    p.push_byte(0x58)
+    p.push_u32_le(b.len().to_u32())
+    p.push_bytes(b)
+}
+
+test "pickle strings that double forever are refused" {
+    let p = std.bytes.Bytes.new()
+    text_op(mut p, "abcdefgh")
+    op(mut p, 0x94)
+    // memo[k + 1] = STACK_GLOBAL(memo[k], memo[k])
+    for k in 0..40u8 {
+        op(mut p, 0x68)
+        op(mut p, k)
+        op(mut p, 0x68)
+        op(mut p, k)
+        op(mut p, 0x93)
+        op(mut p, 0x94)
+    }
+    op(mut p, 0x2e)
+    let file = torch_of(p.view_of())
+    assert rejects(file.view_of())
+}
+
+test "pickle dictionaries shared over and over are refused" {
+    let p = std.bytes.Bytes.new()
+    op(mut p, 0x7d)
+    op(mut p, 0x94)
+    // Each level holds the one below fifty times, so walking them takes 50^8 steps.
+    for level in 0..8u8 {
+        op(mut p, 0x7d)
+        op(mut p, 0x94)
+        op(mut p, 0x28)
+        for i in 0..50u64 {
+            text_op(mut p, "k$i")
+            op(mut p, 0x68)
+            op(mut p, level)
+        }
+        op(mut p, 0x75)
+    }
+    op(mut p, 0x2e)
+    let file = torch_of(p.view_of())
+    assert rejects(file.view_of())
+}
+
+test "a long pickle argument tuple is refused" {
+    let p = std.bytes.Bytes.new()
+    text_op(mut p, "collections OrderedDict")
+    op(mut p, 0x28)
+    for _i in 0..1000u64 { op(mut p, 0x4e) }
+    op(mut p, 0x74)
+    op(mut p, 0x52)
+    op(mut p, 0x2e)
+    let _u = unpickle(p.view_of()) catch { FormatError { .. } => { return } }
+    assert false
+}
+
+// --- ONNX ---
+
+fn attribute(name: str, number: i64, ints: [i64]) -> heme.onnx.Attribute {
+    heme.onnx.Attribute {
+        name: name.clone(), number, real: 0.0, text: "", ints: ints.to_vec(), floats: [], tensor: Option.None
+    }
+}
+
+fn floats(shape: [u64], values: [f32]) -> heme.onnx.Value {
+    heme.onnx.Value.from_floats(Tensor.from_vec(shape, values.to_vec()))
+}
+
+/// Runs one node over constants and reports whether it was refused.
+fn refused(kind: str, move attributes: Vec<heme.onnx.Attribute>, move values: Vec<heme.onnx.Value>, outputs: u64)
+    -> bool needs { std.tasks.Tasks } {
+    let node = heme.onnx.Node { kind: kind.clone(), inputs: [], outputs: [], attributes }
+    let constants = Map.new<str, heme.onnx.Value>()
+    for i in 0..values.len() {
+        node.inputs.push("c$i")
+        constants.insert("c$i", values[i].dup())
+    }
+    for i in 0..outputs { node.outputs.push("y$i") }
+    let model = heme.onnx.Model { nodes: [], constants, inputs: [], outputs: [], opset: 17 }
+    model.nodes.push(node)
+    let _r = model.run([]) catch { FormatError { .. } => { return true } }
+    false
+}
+
+fn zeros(shape: [u64]) -> heme.onnx.Value { heme.onnx.Value.from_floats(Tensor.zeros(shape)) }
+
+test "onnx shapes that do not fit their operator are refused" {
+    provide { std.tasks.PoolTasks } {
+        assert refused("Add", [], [zeros([2]), zeros([3])], 1)
+        assert refused("Equal", [], [zeros([2]), zeros([3])], 1)
+        assert refused("Where", [], [zeros([2]), zeros([2]), zeros([3])], 1)
+        assert refused("Clip", [], [zeros([2]), zeros([3])], 1)
+        assert refused("MatMul", [], [zeros([]), zeros([2])], 1)
+        assert refused("MatMul", [], [zeros([2, 2, 3]), zeros([3, 3, 2])], 1)
+        assert refused("Gemm", [], [zeros([2]), zeros([2, 2])], 1)
+        assert refused("Gemm", [], [zeros([2, 3]), zeros([2, 3])], 1)
+        assert refused("Softmax", [], [zeros([0])], 1)
+        assert refused("Flatten", [attribute("axis", 5, [])], [zeros([2])], 1)
+        assert refused("Transpose", [attribute("perm", 0, [0, 0])], [zeros([2, 3])], 1)
+        assert refused("Squeeze", [attribute("axes", 0, [0])], [zeros([2])], 1)
+        assert refused("Unsqueeze", [attribute("axes", 0, [0, 0])], [zeros([2])], 1)
+        assert refused("Concat", [], [], 1)
+        assert refused("Concat", [], [zeros([2, 2]), zeros([2])], 1)
+        assert refused("LayerNormalization", [], [zeros([2, 0]), zeros([0])], 1)
+        assert refused("LayerNormalization", [], [zeros([2, 3]), zeros([1])], 1)
+        assert refused("BatchNormalization", [], [zeros([2]), zeros([2]), zeros([2]), zeros([2]), zeros([2])], 1)
+    }
+}
+
+test "onnx index and size arguments out of range are refused" {
+    provide { std.tasks.PoolTasks } {
+        assert refused("Reshape", [], [zeros([4]), floats([3], [1000000000.0, 1000000000.0, 1000000000.0])], 1)
+        assert refused("Reshape", [], [zeros([4]), floats([1], [-5.0])], 1)
+        assert refused("Slice", [attribute("starts", 0, [0])], [zeros([4])], 1)
+        assert refused("Split", [], [zeros([4])], 0)
+        assert refused("Split", [attribute("split", 0, [5])], [zeros([4])], 1)
+        assert refused("Split", [attribute("split", 0, [-1])], [zeros([4])], 1)
+        assert refused("Range", [], [zeros([2]), zeros([1]), zeros([1])], 1)
+    }
+}
+
+test "onnx graphs that would allocate or loop without bound are refused" {
+    provide { std.tasks.PoolTasks } {
+        let huge = floats([2], [1000000000.0, 1000000000.0])
+        assert refused("ConstantOfShape", [], [huge.dup()], 1)
+        assert refused("Expand", [], [zeros([1]), huge.dup()], 1)
+        assert refused("ConstantOfShape", [], [floats([1], [-1.0])], 1)
+        // A step too small to move the start never ends.
+        assert refused("Range", [], [floats([1], [1.0e9]), floats([1], [2.0e9]), floats([1], [1.0])], 1)
+        assert refused("Add", [], [zeros([20000, 1]), zeros([1, 20000])], 1)
+        assert refused("MatMul", [], [zeros([20000, 1]), zeros([1, 20000])], 1)
+        assert refused("Gather", [], [zeros([1, 20000]), zeros([20000])], 1)
+    }
+}
+
+test "onnx window attributes that make no window are refused" {
+    provide { std.tasks.PoolTasks } {
+        let kernel = [2i64, 2]
+        assert refused("MaxPool", [attribute("kernel_shape", 0, [3, 3])], [zeros([1, 1, 2, 2])], 1)
+        assert refused("MaxPool", [attribute("kernel_shape", 0, kernel), attribute("strides", 0, [0, 0])], [zeros([1, 1, 2, 2])], 1)
+        assert refused("MaxPool", [attribute("kernel_shape", 0, kernel), attribute("pads", 0, [-1, -1, -1, -1])], [zeros([1, 1, 2, 2])], 1)
+        assert refused("Conv", [], [zeros([1, 2, 4, 4]), zeros([2, 2, 3, 3]), zeros([3])], 1)
+        assert refused("Conv", [], [zeros([1, 2, 4, 4]), zeros([2, 3, 3, 3])], 1)
+        assert refused("Conv", [attribute("group", 0, [])], [zeros([1, 2, 4, 4]), zeros([2, 2, 3, 3])], 1)
+        assert refused("Conv", [attribute("group", 8, [])], [zeros([0, 8, 1, 1]), zeros([0, 1, 1, 1])], 1)
+    }
+}
+
+test "a negative slice step over an empty dimension is empty" {
+    provide { std.tasks.PoolTasks } {
+        let values = [zeros([0, 2]), floats([1], [-1.0]), floats([1], [-5.0]), floats([1], [0.0]), floats([1], [-1.0])]
+        assert !refused("Slice", [], values.to_vec(), 1)
+    }
+}
+
+/// A model with one initializer of the given dimensions and no data.
+fn onnx_with_dims(dims: [u64]) -> Vec<u8> {
+    let tensor = std.bytes.Bytes.new()
+    for d in dims { put_number(mut tensor, 1, d) }
+    put_number(mut tensor, 2, 1)
+    put_string(mut tensor, 8, "w")
+    let graph = std.bytes.Bytes.new()
+    put_bytes(mut graph, 5, tensor.view_of())
+    let model = std.bytes.Bytes.new()
+    put_bytes(mut model, 7, graph.view_of())
+    std.bytes.Bytes.into_vec(move model)
+}
+
+fn onnx_refused(bytes: [u8]) -> bool {
+    let _m = heme.onnx.parse(bytes) catch { FormatError { .. } => { return true } }
+    false
+}
+
+test "onnx initializers with impossible dimensions are refused" {
+    let overflow = onnx_with_dims([1099511627776, 1099511627776])
+    assert onnx_refused(overflow.view_of())
+    let empty = onnx_with_dims([1099511627776, 0])
+    assert onnx_refused(empty.view_of())
+}
+
+// --- model directories ---
+
+test "a config larger than its weights is refused before allocation" {
+    let huge = GptConfig { vocab: 16777216, context: 16777216, width: 16777216, heads: 1, layers: 16777216 }
+    let refused_gpt = false
+    check_gpt_size(huge, 10, 1000) catch { ModelError { .. } => { refused_gpt = true } }
+    assert refused_gpt
+    let llama = LlamaConfig {
+        vocab: 16777216, context: 8, width: 16777216, hidden: 16777216, heads: 16777216, kv_heads: 1,
+        head_width: 16777216, layers: 16777216
+    }
+    let refused_llama = false
+    check_llama_size(llama, 10, 1000) catch { ModelError { .. } => { refused_llama = true } }
+    assert refused_llama
+}
+
+test "the config of a real model fits its own weights" {
+    let gpt = Gpt.new(GptConfig { vocab: 7, context: 5, width: 4, heads: 2, layers: 2 }, 0)
+    check_gpt_size(gpt.config, gpt.params.names.len(), gpt.params.count())?
+    let llama = Llama.new(
+        LlamaConfig { vocab: 7, context: 5, width: 4, hidden: 1, heads: 2, kv_heads: 1, head_width: 2, layers: 2, tied: true },
+        0)
+    check_llama_size(llama.config, llama.params.names.len(), llama.params.count())?
+}
+
+test "shards that repeat a tensor are refused" {
+    let part = Params.new()
+    let _ = part.add("w", Tensor.zeros([2]))
+    let out = Params.new()
+    let seen = Map.new<str, bool>()
+    merge_shard(mut out, mut seen, part)?
+    let refused_copy = false
+    merge_shard(mut out, mut seen, part) catch { ModelError { .. } => { refused_copy = true } }
+    assert refused_copy
+}
+
+/// A torch file with `count` tensors, each a view of all four elements of one storage.
+fn torch_views(count: u64) -> Vec<u8> {
+    let p = std.bytes.Bytes.new()
+    op(mut p, 0x7d)
+    for i in 0..count {
+        text_op(mut p, "t$i")
+        op(mut p, 0x63)
+        p.push_str("torch._utils\n_rebuild_tensor_v2\n")
+        op(mut p, 0x28)
+        op(mut p, 0x28)
+        text_op(mut p, "storage")
+        op(mut p, 0x63)
+        p.push_str("torch\nFloatStorage\n")
+        text_op(mut p, "0")
+        op(mut p, 0x74)
+        op(mut p, 0x51)
+        op(mut p, 0x4b)
+        op(mut p, 0)
+        op(mut p, 0x4b)
+        op(mut p, 4)
+        op(mut p, 0x85)
+        op(mut p, 0x4b)
+        op(mut p, 1)
+        op(mut p, 0x85)
+        op(mut p, 0x74)
+        op(mut p, 0x52)
+        op(mut p, 0x73)
+    }
+    op(mut p, 0x2e)
+    torch_of(p.view_of())
+}
+
+test "torch tensors may share a storage" {
+    let file = torch_views(100)
+    let loaded = parse_weights(file.view_of())?
+    assert loaded.names.len() == 100 && loaded.count() == 400
+}

@@ -61,17 +61,29 @@ fn Unpickler.int(u: Unpickler, id: u64) -> u64 fails { FormatError } {
     }
 }
 
+/// A module, function or storage name. All are short, and memo references can
+/// copy or join one any number of times, so longer ones are refused.
 fn Unpickler.text(u: Unpickler, id: u64) -> str fails { FormatError } {
     match u.values[id] {
-        .Text(s) => s.clone()
-        .Global(s) => s.clone()
+        .Text(s) => short_name(s)?
+        .Global(s) => short_name(s)?
         _ => fail FormatError { message: "expected a string in pickle" }
     }
 }
 
+fn short_name(s: str) -> str fails { FormatError } {
+    let bytes: [u8] = s
+    if bytes.len() > 256 { fail FormatError { message: "name in pickle is too long" } }
+    s.clone()
+}
+
 fn Unpickler.items(u: Unpickler, id: u64) -> Vec<u64> fails { FormatError } {
     match u.values[id] {
-        .Seq(v) => v.clone()
+        // Argument lists, records and shapes; memo references can copy them often.
+        .Seq(v) => {
+            if v.len() > 64 { fail FormatError { message: "tuple in pickle is too long" } }
+            v.clone()
+        }
         _ => fail FormatError { message: "expected a tuple in pickle" }
     }
 }
@@ -314,14 +326,32 @@ pub fn parse_torch(b: [u8]) -> Params fails { FormatError } {
     let u = unpickle(program.view_of())?
 
     let out = Params.new()
-    collect(u, b, entries.view_of(), prefix, u.top()?, "", mut out, 0)?
+    let budget = Budget {
+        names: 16 * program.len() + 1024,
+        elements: 64 * b.len() + 1024,
+        cached: Map.new<str, u64>(),
+        storages: [],
+    }
+    collect(u, b, entries.view_of(), prefix, u.top()?, "", mut out, 0, mut budget)?
     if out.names.len() == 0 { fail FormatError { message: "no tensors in file" } }
     out
 }
 
+/// What a checkpoint may still cost. Memo references let one dictionary, tensor
+/// or storage appear many times, so the file size alone does not bound the work.
+struct Budget {
+    /// Values visited plus bytes of their names.
+    names: u64
+    /// Elements of the tensors built.
+    elements: u64
+    /// Decoded storages, by dtype and file name.
+    cached: Map<str, u64>
+    storages: Vec<Vec<f32>>
+}
+
 /// Walks dictionaries, naming nested tensors `outer.inner`.
-fn collect(u: Unpickler, b: [u8], entries: [ZipEntry], prefix: str, id: u64, name: str, mut out: Params, depth: u64)
-    fails { FormatError } {
+fn collect(u: Unpickler, b: [u8], entries: [ZipEntry], prefix: str, id: u64, name: str, mut out: Params, depth: u64,
+    mut budget: Budget) fails { FormatError } {
     if depth > 16 { fail FormatError { message: "checkpoint is nested too deeply" } }
     match u.values[id] {
         .Dict(keys, values) => {
@@ -332,7 +362,10 @@ fn collect(u: Unpickler, b: [u8], entries: [ZipEntry], prefix: str, id: u64, nam
                     _ => "?"
                 }
                 let full = if name.is_empty() { key } else { "$name.$key" }
-                collect(u, b, entries, prefix, values[i], full, mut out, depth + 1)?
+                let bytes: [u8] = full
+                if bytes.len() >= budget.names { fail FormatError { message: "checkpoint names too many values" } }
+                budget.names -= bytes.len() + 1
+                collect(u, b, entries, prefix, values[i], full, mut out, depth + 1, mut budget)?
             }
         }
         .Built(storage, offset, shape_id, stride_id) => {
@@ -345,52 +378,69 @@ fn collect(u: Unpickler, b: [u8], entries: [ZipEntry], prefix: str, id: u64, nam
             for x in u.items(shape_id)? { shape.push(u.int(x)?) }
             for x in u.items(stride_id)? { steps.push(u.int(x)?) }
             if steps.len() != shape.len() { fail FormatError { message: "bad stride" } }
-            let t = read_storage(b, entries, "$prefix$file", dtype, offset, move shape, steps.view_of())?
+            let t = read_storage(b, entries, "$prefix$file", dtype, offset, move shape, steps.view_of(), mut budget)?
             let _ = out.add(name.clone(), t)
         }
         _ => {}
     }
 }
 
-fn read_storage(b: [u8], entries: [ZipEntry], file: str, dtype: str, offset: u64, move shape: Vec<u64>, steps: [u64])
-    -> Tensor fails { FormatError } {
+/// The index in `budget.storages` of a storage, decoding it on first use.
+fn decoded_storage(b: [u8], entries: [ZipEntry], file: str, dtype: str, mut budget: Budget) -> u64
+    fails { FormatError } {
+    let key = "$dtype $file"
+    if budget.cached.lookup(key) is .Some(at) { return at }
     for i in 0..entries.len() {
         if entries[i].name != file { continue }
         let raw = zip_read(b, entries[i])?
         let size = dtype_size(dtype) ?? 1
         let stored = decode_elements(dtype, raw.view_of(), raw.len() / size)?
-        let n = checked_numel(shape.view_of())?
-        // Views may repeat elements, but not without bound.
-        if n > stored.len() * 64 + 1024 { fail FormatError { message: "tensor is far larger than its storage" } }
-        if offset > stored.len() { fail FormatError { message: "tensor starts past its storage" } }
-        for d in 0..steps.len() {
-            if steps[d] > FILE_LIMIT / 65536 || shape[d] > 65536 && steps[d] > stored.len() {
-                fail FormatError { message: "tensor stride is out of range" }
-            }
-        }
-        let data: Vec<f32> = Vec.with_capacity<f32>(n)
-        let index: Vec<u64> = Vec.filled(shape.len(), 0)
-        for _k in 0..n {
-            let at = offset
-            for d in 0..shape.len() {
-                if steps[d] != 0 && index[d] > stored.len() / steps[d] {
-                    fail FormatError { message: "tensor reaches past its storage" }
-                }
-                at += index[d] * steps[d]
-            }
-            if at >= stored.len() { fail FormatError { message: "tensor reaches past its storage" } }
-            data.push(stored[at])
-            let d = shape.len()
-            while d > 0 {
-                d -= 1
-                index[d] += 1
-                if index[d] < shape[d] { break }
-                index[d] = 0
-            }
-        }
-        return Tensor { shape, data }
+        // Compressed storages can hold more elements than the file has bytes.
+        budget.elements += 2 * stored.len()
+        let at = budget.storages.len()
+        budget.storages.push(stored)
+        budget.cached.insert(key, at)
+        return at
     }
     fail FormatError { message: "missing storage $file" }
+}
+
+fn read_storage(b: [u8], entries: [ZipEntry], file: str, dtype: str, offset: u64, move shape: Vec<u64>, steps: [u64],
+    mut budget: Budget) -> Tensor fails { FormatError } {
+    let found = decoded_storage(b, entries, file, dtype, mut budget)?
+    let n = checked_numel(shape.view_of())?
+    if n > budget.elements { fail FormatError { message: "checkpoint tensors are far larger than the file" } }
+    budget.elements -= n
+    let stored: [f32] = budget.storages[found].view_of()
+    // Views may repeat elements, but not without bound.
+    if n > stored.len() * 64 + 1024 { fail FormatError { message: "tensor is far larger than its storage" } }
+    if offset > stored.len() { fail FormatError { message: "tensor starts past its storage" } }
+    for d in 0..steps.len() {
+        if steps[d] > FILE_LIMIT / 65536 || shape[d] > 65536 && steps[d] > stored.len() {
+            fail FormatError { message: "tensor stride is out of range" }
+        }
+    }
+    let data: Vec<f32> = Vec.with_capacity<f32>(n)
+    let index: Vec<u64> = Vec.filled(shape.len(), 0)
+    for _k in 0..n {
+        let at = offset
+        for d in 0..shape.len() {
+            if steps[d] != 0 && index[d] > stored.len() / steps[d] {
+                fail FormatError { message: "tensor reaches past its storage" }
+            }
+            at += index[d] * steps[d]
+        }
+        if at >= stored.len() { fail FormatError { message: "tensor reaches past its storage" } }
+        data.push(stored[at])
+        let d = shape.len()
+        while d > 0 {
+            d -= 1
+            index[d] += 1
+            if index[d] < shape[d] { break }
+            index[d] = 0
+        }
+    }
+    Tensor { shape, data }
 }
 
 fn put_text(mut p: std.bytes.Bytes, s: str) {

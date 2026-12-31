@@ -103,6 +103,35 @@ fn llama_config(root: std.json.Value, kind: str) -> LlamaConfig fails { ModelErr
     }
 }
 
+/// Refuses a config describing a bigger model than the weight file holds, before
+/// that model is allocated. `tensors` and `elements` count what the file holds.
+/// Each test is a lower bound on what a loadable model needs.
+fn check_gpt_size(c: GptConfig, tensors: u64, elements: u64) fails { ModelError } {
+    if c.layers > tensors || c.vocab > elements / c.width || c.context > elements / c.width
+        || c.width > elements / c.width / c.layers {
+        fail ModelError { message: "config.json describes a larger model than the weights" }
+    }
+}
+
+/// [[check_gpt_size]] for the LLaMA family.
+fn check_llama_size(c: LlamaConfig, tensors: u64, elements: u64) fails { ModelError } {
+    let per_layer = elements / c.width / c.layers
+    if c.layers > tensors || c.vocab > elements / c.width || c.heads * c.head_width > per_layer
+        || c.kv_heads * c.head_width > per_layer || c.hidden > per_layer {
+        fail ModelError { message: "config.json describes a larger model than the weights" }
+    }
+}
+
+/// Adds one shard's tensors. A name in two shards is refused: the index could
+/// otherwise load one file over and over under names the file system equates.
+fn merge_shard(mut out: Params, mut seen: Map<str, bool>, part: Params) fails { ModelError } {
+    for k in 0..part.names.len() {
+        if seen.contains(part.names[k]) { fail ModelError { message: "two shards hold the same tensor" } }
+        seen.insert(part.names[k].clone(), true)
+        let _ = out.add(part.names[k].clone(), part.tensors[k].dup())
+    }
+}
+
 /// All weights of a model directory, from one safetensors file or its shards.
 pub fn load_checkpoint(dir: str) -> Params needs { std.sys.Fs } fails { std.sys.IoError, FormatError, ModelError } {
     let index = "$dir/model.safetensors.index.json"
@@ -129,11 +158,10 @@ pub fn load_checkpoint(dir: str) -> Params needs { std.sys.Fs } fails { std.sys.
         _ => fail ModelError { message: "weight_map is not an object" }
     }
     let out = Params.new()
+    let seen = Map.new<str, bool>()
     for i in 0..shards.len() {
         let part = load_weights("$dir/${shards[i]}")?
-        for k in 0..part.names.len() {
-            let _ = out.add(part.names[k].clone(), part.tensors[k].dup())
-        }
+        merge_shard(mut out, mut seen, part)?
     }
     out
 }
@@ -144,15 +172,19 @@ pub fn load_model(dir: str) -> CausalLm needs { std.sys.Fs } fails { std.sys.IoE
     let kind = text_of(root, "model_type")
     match kind {
         "gpt2" => {
-            let model = Gpt.new(gpt_config(root)?, 0)
+            let config = gpt_config(root)?
             let weights = load_checkpoint(dir)?
+            check_gpt_size(config, weights.names.len(), weights.count())?
+            let model = Gpt.new(config, 0)
             let prefix = if weights.find("transformer.wte.weight") is .Some(_) { "transformer." } else { "" }
             model.params.load_from(weights, prefix)?
             .Gpt2(model)
         }
         "llama" | "mistral" | "qwen2" => {
-            let model = Llama.new(llama_config(root, kind)?, 0)
+            let config = llama_config(root, kind)?
             let weights = load_checkpoint(dir)?
+            check_llama_size(config, weights.names.len(), weights.count())?
+            let model = Llama.new(config, 0)
             model.params.load_from(weights, "")?
             .Llama(model)
         }

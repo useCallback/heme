@@ -126,7 +126,7 @@ fn propagate(values: [Tensor], op: Op, i: u64, grad: Tensor, needs_grad: [bool],
         }
         .GeluTanh(a) => {
             let d = grad.dup()
-            gelu_tanh_slope_in_place(values[a].data.view_of(), mut d.data.items.slice_mut(0, d.data.len()))
+            gelu_tanh_slope_parallel(values[a].data.view_of(), mut d.data.items.slice_mut(0, d.data.len()))
             accumulate(needs_grad, mut grads, a, d)
         }
         .Scale(factor, a) => accumulate(needs_grad, mut grads, a, grad.scale(factor))
@@ -179,17 +179,10 @@ fn propagate(values: [Tensor], op: Op, i: u64, grad: Tensor, needs_grad: [bool],
             accumulate(needs_grad, mut grads, a, Tensor.full(values[a].shape, share))
         }
         .Softmax(a) => {
-            // dx = y * (g - sum(g * y)), row by row.
-            let y = values[i].dup()
-            let width = y.shape[y.rank() - 1]
-            let d = Tensor.zeros(y.shape)
-            for row in 0..(y.len() / width) {
-                let dot: f32 = 0.0
-                for j in 0..width { dot += grad.data[row * width + j] * y.data[row * width + j] }
-                for j in 0..width {
-                    d.data[row * width + j] = y.data[row * width + j] * (grad.data[row * width + j] - dot)
-                }
-            }
+            let width = values[i].shape[values[i].rank() - 1]
+            let d = Tensor.zeros(values[i].shape)
+            softmax_grad_rows(values[i].data.view_of(), grad.data.view_of(), width,
+                mut d.data.items.slice_mut(0, d.data.len()))
             accumulate(needs_grad, mut grads, a, d)
         }
         .LogSoftmax(a) => {

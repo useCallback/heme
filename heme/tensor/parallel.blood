@@ -1,0 +1,52 @@
+namespace heme
+
+// Element-wise work split across threads. Below `CHUNK` elements the cost of
+// starting tasks is larger than the work, so it stays on the caller.
+
+const CHUNK: u64 = 65536
+
+fn gelu_tanh_parallel(x: [f32], mut out: [f32]) needs { std.tasks.Tasks } {
+    if out.len() <= CHUNK {
+        gelu_tanh_into(x, mut out)
+        return
+    }
+    std.tasks.par_for_chunks_mut(mut out, CHUNK, |index: u64, mut chunk: [f32]| -> () {
+        let at = index * CHUNK
+        gelu_tanh_into(x[at..(at + chunk.len())], mut chunk)
+    })
+}
+
+fn gelu_tanh_slope_parallel(x: [f32], mut d: [f32]) needs { std.tasks.Tasks } {
+    if d.len() <= CHUNK {
+        gelu_tanh_slope_in_place(x, mut d)
+        return
+    }
+    std.tasks.par_for_chunks_mut(mut d, CHUNK, |index: u64, mut chunk: [f32]| -> () {
+        let at = index * CHUNK
+        gelu_tanh_slope_in_place(x[at..(at + chunk.len())], mut chunk)
+    })
+}
+
+/// Softmax of every `width`-long row of `x`.
+fn softmax_rows(x: [f32], width: u64, mut out: [f32]) needs { std.tasks.Tasks } {
+    let per = if width < CHUNK { CHUNK / width * width } else { width }
+    std.tasks.par_for_chunks_mut(mut out, per, |index: u64, mut chunk: [f32]| -> () {
+        let at = index * per
+        let rows = x[at..(at + chunk.len())]
+        for row in 0..(chunk.len() / width) { softmax_row(rows, mut chunk, row * width, width) }
+    })
+}
+
+/// The softmax gradient `y * (g - sum(g * y))`, row by row.
+fn softmax_grad_rows(y: [f32], g: [f32], width: u64, mut out: [f32]) needs { std.tasks.Tasks } {
+    let per = if width < CHUNK { CHUNK / width * width } else { width }
+    std.tasks.par_for_chunks_mut(mut out, per, |index: u64, mut chunk: [f32]| -> () {
+        let base = index * per
+        for row in 0..(chunk.len() / width) {
+            let at = row * width
+            let dot: f32 = 0.0
+            for j in 0..width { dot += g[base + at + j] * y[base + at + j] }
+            for j in 0..width { chunk[at + j] = y[base + at + j] * (g[base + at + j] - dot) }
+        }
+    })
+}

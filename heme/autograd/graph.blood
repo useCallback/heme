@@ -101,9 +101,9 @@ pub fn Graph.silu(mut g: Graph, a: Var) -> Var { g.map(a, .Silu) }
 pub fn Graph.exp(mut g: Graph, a: Var) -> Var { g.map(a, .Exp) }
 pub fn Graph.ln(mut g: Graph, a: Var) -> Var { g.map(a, .Ln) }
 
-pub fn Graph.gelu_tanh(mut g: Graph, a: Var) -> Var {
+pub fn Graph.gelu_tanh(mut g: Graph, a: Var) -> Var needs { std.tasks.Tasks } {
     let out = Tensor.zeros(g.values[a.id].shape)
-    gelu_tanh_into(g.values[a.id].data.view_of(), mut out.data.items.slice_mut(0, out.data.len()))
+    gelu_tanh_parallel(g.values[a.id].data.view_of(), mut out.data.items.slice_mut(0, out.data.len()))
     let needs = g.needs_grad[a.id]
     g.push(out, .GeluTanh(a.id), needs)
 }
@@ -170,8 +170,12 @@ pub fn Graph.mean(mut g: Graph, a: Var) -> Var {
     g.push(out, .Mean(a.id), needs)
 }
 
-pub fn Graph.softmax(mut g: Graph, a: Var) -> Var {
-    let out = g.values[a.id].softmax()
+pub fn Graph.softmax(mut g: Graph, a: Var) -> Var needs { std.tasks.Tasks } {
+    let shape = g.values[a.id].shape.clone()
+    let width = shape[shape.len() - 1]
+    assert width > 0
+    let out = Tensor.zeros(shape)
+    softmax_rows(g.values[a.id].data.view_of(), width, mut out.data.items.slice_mut(0, out.data.len()))
     let needs = g.needs_grad[a.id]
     g.push(out, .Softmax(a.id), needs)
 }

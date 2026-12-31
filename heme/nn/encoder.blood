@@ -1,0 +1,149 @@
+namespace heme
+
+// Attention over a whole sequence and the transformer encoder. ([[Attention]] in
+// layers.blood is the causal form the language models use.)
+
+/// `[batch, time, heads * head]` as `[batch, heads, time, head]`.
+pub fn Graph.split_heads(mut g: Graph, x: Var, heads: u64) -> Var {
+    let shape = g.values[x.id].shape.clone()
+    assert shape.len() == 3 && heads > 0 && shape[2] % heads == 0
+    let split = g.reshape(x, [shape[0], shape[1], heads, shape[2] / heads])
+    g.permute(split, [0, 2, 1, 3])
+}
+
+/// Scaled dot-product attention without a causal mask. `q`, `k` and `v` are
+/// `[batch, heads, time, head]`; `mask`, if given, is added to the
+/// `[batch, heads, queries, keys]` scores. Returns `[batch, queries, heads * head]`.
+pub fn attend_all(mut g: Graph, q: Var, k: Var, v: Var, mask: Option<Var>) -> Var needs { std.tasks.Tasks } {
+    let shape = g.values[q.id].shape.clone()
+    let keys = g.permute(k, [0, 1, 3, 2])
+    let dots = g.matmul(q, keys)
+    let scores = g.scale(dots, 1.0 / shape[3].to_f32().sqrt())
+    if mask is .Some(m) { scores = g.add(scores, m) }
+    let weights = g.softmax(scores)
+    let mixed = g.matmul(weights, v)
+    let ordered = g.permute(mixed, [0, 2, 1, 3])
+    g.reshape(ordered, [shape[0], shape[2], shape[1] * shape[3]])
+}
+
+/// The additive mask for padded batches: `keep` holds `batch` rows of 1 (a real
+/// token) or 0 (padding). The result is `[batch, 1, 1, time]`.
+pub fn padding_mask(keep: [u64], batch: u64) -> Tensor {
+    assert batch > 0 && keep.len() % batch == 0
+    let out = Tensor.zeros([batch, 1, 1, keep.len() / batch])
+    for i in 0..keep.len() {
+        if keep[i] == 0 { out.data[i] = -1000000000.0 }
+    }
+    out
+}
+
+/// One layer of `torch.nn.TransformerEncoderLayer` (`batch_first`), with its
+/// parameter names.
+@derive(Copy)
+pub struct EncoderLayer {
+    /// `[3 * width, width]`: queries, keys and values stacked.
+    pub in_weight: u64
+    pub in_bias: u64
+    pub out_proj: DenseLayer
+    pub linear1: DenseLayer
+    pub linear2: DenseLayer
+    pub norm1: LayerNorm
+    pub norm2: LayerNorm
+    pub heads: u64
+    pub activation: Unary
+    pub norm_first: bool
+}
+
+/// The shape of a [[TransformerEncoder]].
+@derive(Copy)
+pub struct EncoderConfig {
+    pub width: u64
+    pub heads: u64
+    /// Width of the feed-forward layer.
+    pub hidden: u64
+    pub layers: u64
+    pub activation: Unary = .Relu
+    /// Normalize before each sublayer instead of after.
+    pub norm_first: bool = false
+}
+
+fn encoder_layer(mut p: Params, name: str, c: EncoderConfig, mut rng: Rng) -> EncoderLayer {
+    let spread = fan_in_std(c.width)
+    let in_weight = p.add("$name.self_attn.in_proj_weight", Tensor.randn([3 * c.width, c.width], spread, mut rng))
+    let in_bias = p.add("$name.self_attn.in_proj_bias", Tensor.zeros([3 * c.width]))
+    let out_proj = DenseLayer.new(mut p, "$name.self_attn.out_proj", c.width, c.width, spread, mut rng)
+    let linear1 = DenseLayer.new(mut p, "$name.linear1", c.width, c.hidden, spread, mut rng)
+    let linear2 = DenseLayer.new(mut p, "$name.linear2", c.hidden, c.width, fan_in_std(c.hidden), mut rng)
+    let norm1 = LayerNorm.new(mut p, "$name.norm1", c.width)
+    let norm2 = LayerNorm.new(mut p, "$name.norm2", c.width)
+    EncoderLayer {
+        in_weight, in_bias, out_proj, linear1, linear2, norm1, norm2
+        heads: c.heads, activation: c.activation, norm_first: c.norm_first
+    }
+}
+
+/// Third `which` of the joined projection applied to `x`.
+fn encoder_projection(l: EncoderLayer, mut g: Graph, vars: [Var], x: Var, which: u64) -> Var
+    needs { std.tasks.Tasks } {
+    let width = g.values[x.id].shape[2]
+    let rows = g.narrow(vars[l.in_weight], 0, which * width, (which + 1) * width)
+    let weight = g.permute(rows, [1, 0])
+    let product = g.matmul(x, weight)
+    let bias = g.narrow(vars[l.in_bias], 0, which * width, (which + 1) * width)
+    let projected = g.add(product, bias)
+    g.split_heads(projected, l.heads)
+}
+
+fn encoder_attention(l: EncoderLayer, mut g: Graph, vars: [Var], x: Var, mask: Option<Var>) -> Var
+    needs { std.tasks.Tasks } {
+    let q = encoder_projection(l, mut g, vars, x, 0)
+    let k = encoder_projection(l, mut g, vars, x, 1)
+    let v = encoder_projection(l, mut g, vars, x, 2)
+    let mixed = attend_all(mut g, q, k, v, mask)
+    l.out_proj.forward(mut g, vars, mixed)
+}
+
+fn encoder_feed(l: EncoderLayer, mut g: Graph, vars: [Var], x: Var) -> Var needs { std.tasks.Tasks } {
+    let wide = l.linear1.forward(mut g, vars, x)
+    let active = g.map(wide, l.activation)
+    l.linear2.forward(mut g, vars, active)
+}
+
+/// `x` is `[batch, time, width]`.
+pub fn EncoderLayer.forward(l: EncoderLayer, mut g: Graph, vars: [Var], x: Var, mask: Option<Var>) -> Var
+    needs { std.tasks.Tasks } {
+    if l.norm_first {
+        let first = l.norm1.forward(mut g, vars, x)
+        let attended = encoder_attention(l, mut g, vars, first, mask)
+        let mid = g.add(x, attended)
+        let second = l.norm2.forward(mut g, vars, mid)
+        let fed = encoder_feed(l, mut g, vars, second)
+        return g.add(mid, fed)
+    }
+    let attended = encoder_attention(l, mut g, vars, x, mask)
+    let summed = g.add(x, attended)
+    let mid = l.norm1.forward(mut g, vars, summed)
+    let fed = encoder_feed(l, mut g, vars, mid)
+    let total = g.add(mid, fed)
+    l.norm2.forward(mut g, vars, total)
+}
+
+/// A stack of encoder layers, `torch.nn.TransformerEncoder` without a final norm.
+pub struct TransformerEncoder {
+    pub layers: Vec<EncoderLayer>
+}
+
+pub fn TransformerEncoder.new(mut p: Params, name: str, config: EncoderConfig, mut rng: Rng) -> TransformerEncoder {
+    assert config.heads > 0 && config.width % config.heads == 0
+    let layers: Vec<EncoderLayer> = []
+    for i in 0..config.layers { layers.push(encoder_layer(mut p, "$name.layers.$i", config, mut rng)) }
+    TransformerEncoder { layers }
+}
+
+/// `x` is `[batch, time, width]`; `mask` comes from [[padding_mask]].
+pub fn TransformerEncoder.forward(e: TransformerEncoder, mut g: Graph, vars: [Var], x: Var, mask: Option<Var>) -> Var
+    needs { std.tasks.Tasks } {
+    let y = x
+    for i in 0..e.layers.len() { y = e.layers[i].forward(mut g, vars, y, mask) }
+    y
+}

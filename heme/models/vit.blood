@@ -1,0 +1,160 @@
+namespace heme
+
+/// The Vision Transformer, with Hugging Face's parameter names (without the
+/// `vit.` prefix that task checkpoints add).
+@derive(Copy)
+pub struct VitConfig {
+    /// Height and width of the square input images.
+    pub image: u64
+    /// Side of the square patches.
+    pub patch: u64
+    pub channels: u64 = 3
+    pub width: u64
+    pub heads: u64
+    /// Width of the feed-forward layer.
+    pub hidden: u64
+    pub layers: u64
+    /// Classes of the classifier, or 0 for none.
+    pub classes: u64 = 0
+    pub norm_eps: f32 = 0.000000000001
+}
+
+@derive(Copy)
+pub struct VitLayer {
+    pub norm_before: LayerNorm
+    pub attention: HfAttention
+    pub norm_after: LayerNorm
+    pub intermediate: DenseLayer
+    pub output: DenseLayer
+}
+
+pub struct Vit {
+    pub config: VitConfig
+    pub params: Params
+    pub class_token: u64
+    pub positions: u64
+    pub projection_weight: u64
+    pub projection_bias: u64
+    pub layers: Vec<VitLayer>
+    pub norm: LayerNorm
+    pub classifier: Option<DenseLayer>
+}
+
+/// What [[Vit.forward]] returns.
+@derive(Copy)
+pub struct VitOutput {
+    /// `[batch, 1 + patches, width]`, the class token first.
+    pub hidden: Var
+    /// `[batch, classes]`, if the model has a classifier.
+    pub logits: Option<Var>
+}
+
+/// A randomly initialised model.
+pub fn Vit.new(config: VitConfig, seed: u64) -> Vit {
+    assert config.patch > 0 && config.image >= config.patch && config.image % config.patch == 0
+    let rng = Rng.new(seed)
+    let p = Params.new()
+    let w = config.width
+    let side = config.image / config.patch
+    let class_token = p.add("embeddings.cls_token", Tensor.randn([1, 1, w], 0.02, mut rng))
+    let positions = p.add("embeddings.position_embeddings", Tensor.randn([1, side * side + 1, w], 0.02, mut rng))
+    let projection_weight = p.add("embeddings.patch_embeddings.projection.weight",
+        Tensor.randn([w, config.channels, config.patch, config.patch], 0.02, mut rng))
+    let projection_bias = p.add("embeddings.patch_embeddings.projection.bias", Tensor.zeros([w]))
+    let layers: Vec<VitLayer> = []
+    for i in 0..config.layers {
+        let name = "encoder.layer.$i"
+        let norm_before = LayerNorm.new(mut p, "$name.layernorm_before", w)
+        let attention = hf_attention(mut p, "$name.attention", "attention", w, config.heads, mut rng)
+        let norm_after = LayerNorm.new(mut p, "$name.layernorm_after", w)
+        let intermediate = DenseLayer.new(mut p, "$name.intermediate.dense", w, config.hidden, 0.02, mut rng)
+        let output = DenseLayer.new(mut p, "$name.output.dense", config.hidden, w, 0.02, mut rng)
+        layers.push(VitLayer { norm_before, attention, norm_after, intermediate, output })
+    }
+    let norm = LayerNorm.new(mut p, "layernorm", w)
+    let classifier: Option<DenseLayer> = if config.classes > 0 {
+        .Some(DenseLayer.new(mut p, "classifier", w, config.classes, 0.02, mut rng))
+    } else {
+        .None
+    }
+    Vit { config, params: p, class_token, positions, projection_weight, projection_bias, layers, norm, classifier }
+}
+
+/// `images` is `[batch, channels, image, image]`.
+pub fn Vit.forward(m: Vit, mut g: Graph, vars: [Var], images: Var) -> VitOutput needs { std.tasks.Tasks } {
+    let shape = g.values[images.id].shape.clone()
+    let c = m.config
+    assert shape.len() == 4 && shape[1] == c.channels && shape[2] == c.image && shape[3] == c.image
+    let batch = shape[0]
+    let side = c.image / c.patch
+    let window = Window { kernel_h: c.patch, kernel_w: c.patch, stride_h: c.patch, stride_w: c.patch }
+    let convolved = g.conv2d(images, vars[m.projection_weight], window, 1)
+    let bias = g.reshape(vars[m.projection_bias], [c.width, 1, 1])
+    let shifted = g.add(convolved, bias)
+    let flat = g.reshape(shifted, [batch, c.width, side * side])
+    let patches = g.permute(flat, [0, 2, 1])
+    let firsts: Vec<Var> = []
+    for _i in 0..batch { firsts.push(vars[m.class_token]) }
+    let tokens = g.concat(firsts.view_of(), 0)
+    let joined = g.concat([tokens, patches], 1)
+    let x = g.add(joined, vars[m.positions])
+
+    for i in 0..m.layers.len() {
+        let layer = m.layers[i]
+        let first = g.layer_norm(x, vars[layer.norm_before.weight], vars[layer.norm_before.bias], c.norm_eps)
+        let attended = layer.attention.forward(mut g, vars, first, .None)
+        let mid = g.add(x, attended)
+        let second = g.layer_norm(mid, vars[layer.norm_after.weight], vars[layer.norm_after.bias], c.norm_eps)
+        let wide = layer.intermediate.forward(mut g, vars, second)
+        let active = g.gelu(wide)
+        let narrowed = layer.output.forward(mut g, vars, active)
+        x = g.add(mid, narrowed)
+    }
+    let hidden = g.layer_norm(x, vars[m.norm.weight], vars[m.norm.bias], c.norm_eps)
+
+    let logits = Option<Var>.None
+    if m.classifier is .Some(classifier) {
+        let first = g.narrow(hidden, 1, 0, 1)
+        let pooled = g.reshape(first, [batch, c.width])
+        logits = .Some(classifier.forward(mut g, vars, pooled))
+    }
+    VitOutput { hidden, logits }
+}
+
+/// Loads a ViT directory (`config.json` and safetensors weights): `ViTModel` or
+/// `ViTForImageClassification`. A pooler, if present, is ignored.
+pub fn load_vit(dir: str) -> Vit needs { std.sys.Fs } fails { std.sys.IoError, FormatError, ModelError } {
+    let root = parse_config(std.sys.decode_utf8_lossy(std.sys.Fs.read("$dir/config.json")?))?
+    if text_of(root, "model_type") != "vit" { fail ModelError { message: "model_type is not vit" } }
+    let act = text_of(root, "hidden_act")
+    if !(act.is_empty() || act == "gelu") { fail ModelError { message: "hidden_act `$act` is not supported" } }
+    if !flag(root, "qkv_bias", true) { fail ModelError { message: "ViT without qkv_bias is not supported" } }
+    let config = VitConfig {
+        image: whole(root, "image_size")?
+        patch: whole(root, "patch_size")?
+        channels: whole(root, "num_channels")?
+        width: whole(root, "hidden_size")?
+        heads: whole(root, "num_attention_heads")?
+        hidden: whole(root, "intermediate_size")?
+        layers: whole(root, "num_hidden_layers")?
+        norm_eps: real(root, "layer_norm_eps", 0.000000000001)
+    }
+    if config.width % config.heads != 0 || config.image % config.patch != 0 {
+        fail ModelError { message: "config.json describes impossible heads or patches" }
+    }
+    let weights = load_checkpoint(dir)?
+
+    // Refuse sizes the weights cannot back before allocating them.
+    let row = weights.count() / config.width
+    let side = config.image / config.patch
+    if config.layers > weights.names.len() || side > row || side * side > row || config.patch > row
+        || config.channels > row / config.patch / config.patch
+        || config.width > row / config.layers || config.hidden > row / config.layers {
+        fail ModelError { message: "config.json describes a larger model than the weights" }
+    }
+    config.classes = class_count(weights, "vit.")?
+    if config.classes > row { fail ModelError { message: "classifier.weight has an impossible shape" } }
+    let model = Vit.new(config, 0)
+    model.params.load_from(weights, "vit.")?
+    model
+}

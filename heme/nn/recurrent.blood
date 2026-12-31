@@ -1,0 +1,230 @@
+namespace heme
+
+// Recurrent layers with the parameter names, layouts and equations of
+// `torch.nn.RNN`, `GRU` and `LSTM` (`batch_first`, one direction, no dropout).
+
+/// The weights of one layer. `ih` is `[gates * hidden, inputs]`, `hh` is
+/// `[gates * hidden, hidden]`, both biases are `[gates * hidden]`.
+@derive(Copy)
+pub struct CellWeights {
+    pub weight_ih: u64
+    pub weight_hh: u64
+    pub bias_ih: u64
+    pub bias_hh: u64
+}
+
+fn cell_weights(mut p: Params, name: str, layer: u64, inputs: u64, hidden: u64, gates: u64, mut rng: Rng)
+    -> CellWeights {
+    let spread = fan_in_std(hidden)
+    let weight_ih = p.add("$name.weight_ih_l$layer", Tensor.randn([gates * hidden, inputs], spread, mut rng))
+    let weight_hh = p.add("$name.weight_hh_l$layer", Tensor.randn([gates * hidden, hidden], spread, mut rng))
+    let bias_ih = p.add("$name.bias_ih_l$layer", Tensor.zeros([gates * hidden]))
+    let bias_hh = p.add("$name.bias_hh_l$layer", Tensor.zeros([gates * hidden]))
+    CellWeights { weight_ih, weight_hh, bias_ih, bias_hh }
+}
+
+fn stack_weights(mut p: Params, name: str, inputs: u64, hidden: u64, layers: u64, gates: u64, mut rng: Rng)
+    -> Vec<CellWeights> {
+    assert inputs > 0 && hidden > 0 && layers > 0
+    let out: Vec<CellWeights> = []
+    for i in 0..layers {
+        out.push(cell_weights(mut p, name, i, if i == 0 { inputs } else { hidden }, hidden, gates, mut rng))
+    }
+    out
+}
+
+/// A layer's weights ready to multiply: transposed once per sequence.
+@derive(Copy)
+struct Cell {
+    from_input: Var
+    from_hidden: Var
+    bias_input: Var
+    bias_hidden: Var
+}
+
+fn prepare(mut g: Graph, vars: [Var], w: CellWeights) -> Cell {
+    Cell {
+        from_input: g.permute(vars[w.weight_ih], [1, 0])
+        from_hidden: g.permute(vars[w.weight_hh], [1, 0])
+        bias_input: vars[w.bias_ih]
+        bias_hidden: vars[w.bias_hh]
+    }
+}
+
+/// `x @ W_ih^T + b_ih` and `h @ W_hh^T + b_hh`, both `[batch, gates * hidden]`.
+fn projections(mut g: Graph, c: Cell, x: Var, h: Var) -> (Var, Var) needs { std.tasks.Tasks } {
+    let xw = g.matmul(x, c.from_input)
+    let from_input = g.add(xw, c.bias_input)
+    let hw = g.matmul(h, c.from_hidden)
+    let from_hidden = g.add(hw, c.bias_hidden)
+    (from_input, from_hidden)
+}
+
+/// Gate `which` of `[batch, gates * hidden]`.
+fn gate(mut g: Graph, joined: Var, which: u64, hidden: u64) -> Var {
+    g.narrow(joined, 1, which * hidden, (which + 1) * hidden)
+}
+
+/// Time step `t` of `[batch, time, width]` as `[batch, width]`.
+fn step_of(mut g: Graph, x: Var, t: u64) -> Var {
+    let batch = g.values[x.id].shape[0]
+    let width = g.values[x.id].shape[2]
+    let slice = g.narrow(x, 1, t, t + 1)
+    g.reshape(slice, [batch, width])
+}
+
+/// Stacks `[batch, hidden]` steps into `[batch, time, hidden]`.
+fn stack_steps(mut g: Graph, steps: [Var]) -> Var {
+    let batch = g.values[steps[0].id].shape[0]
+    let hidden = g.values[steps[0].id].shape[1]
+    let parts: Vec<Var> = []
+    for s in steps { parts.push(g.reshape(s, [batch, 1, hidden])) }
+    g.concat(parts.view_of(), 1)
+}
+
+/// What a recurrent layer returns. The initial state is zero.
+pub struct RecurrentOutput {
+    /// The top layer's hidden state at every step, `[batch, time, hidden]`.
+    pub output: Var
+    /// The last hidden state of each layer, `[batch, hidden]`.
+    pub hidden: Vec<Var>
+    /// The last cell state of each layer; empty except for [[Lstm]].
+    pub cell: Vec<Var>
+}
+
+/// An Elman network: `h' = f(x W_ih^T + b_ih + h W_hh^T + b_hh)`.
+pub struct Rnn {
+    pub cells: Vec<CellWeights>
+    pub hidden: u64
+    /// `.Tanh` (PyTorch's default) or `.Relu`.
+    pub activation: Unary
+}
+
+pub fn Rnn.new(mut p: Params, name: str, inputs: u64, hidden: u64, layers: u64, mut rng: Rng) -> Rnn {
+    let cells = stack_weights(mut p, name, inputs, hidden, layers, 1, mut rng)
+    Rnn { cells, hidden, activation: .Tanh }
+}
+
+/// `x` is `[batch, time, inputs]` with at least one time step.
+pub fn Rnn.forward(r: Rnn, mut g: Graph, vars: [Var], x: Var) -> RecurrentOutput needs { std.tasks.Tasks } {
+    let batch = g.values[x.id].shape[0]
+    let time = g.values[x.id].shape[1]
+    assert time > 0
+    let output = x
+    let last: Vec<Var> = []
+    for layer in 0..r.cells.len() {
+        let c = prepare(mut g, vars, r.cells[layer])
+        let h = g.input(Tensor.zeros([batch, r.hidden]))
+        let steps: Vec<Var> = []
+        for t in 0..time {
+            let now = step_of(mut g, output, t)
+            let (a, b) = projections(mut g, c, now, h)
+            let sum = g.add(a, b)
+            h = g.map(sum, r.activation)
+            steps.push(h)
+        }
+        last.push(h)
+        output = stack_steps(mut g, steps.view_of())
+    }
+    RecurrentOutput { output, hidden: last, cell: [] }
+}
+
+/// Gated recurrent units, gates in PyTorch's order: reset, update, new.
+pub struct Gru {
+    pub cells: Vec<CellWeights>
+    pub hidden: u64
+}
+
+pub fn Gru.new(mut p: Params, name: str, inputs: u64, hidden: u64, layers: u64, mut rng: Rng) -> Gru {
+    let cells = stack_weights(mut p, name, inputs, hidden, layers, 3, mut rng)
+    Gru { cells, hidden }
+}
+
+/// `x` is `[batch, time, inputs]` with at least one time step.
+pub fn Gru.forward(r: Gru, mut g: Graph, vars: [Var], x: Var) -> RecurrentOutput needs { std.tasks.Tasks } {
+    let batch = g.values[x.id].shape[0]
+    let time = g.values[x.id].shape[1]
+    assert time > 0
+    let n = r.hidden
+    let output = x
+    let last: Vec<Var> = []
+    for layer in 0..r.cells.len() {
+        let c = prepare(mut g, vars, r.cells[layer])
+        let h = g.input(Tensor.zeros([batch, n]))
+        let steps: Vec<Var> = []
+        for t in 0..time {
+            let now = step_of(mut g, output, t)
+            let (a, b) = projections(mut g, c, now, h)
+            let gates_input = g.narrow(a, 1, 0, 2 * n)
+            let gates_hidden = g.narrow(b, 1, 0, 2 * n)
+            let gates_sum = g.add(gates_input, gates_hidden)
+            let gates = g.sigmoid(gates_sum)
+            let reset = gate(mut g, gates, 0, n)
+            let update = gate(mut g, gates, 1, n)
+            let new_input = gate(mut g, a, 2, n)
+            let new_hidden = gate(mut g, b, 2, n)
+            let gated = g.mul(reset, new_hidden)
+            let candidate_sum = g.add(new_input, gated)
+            let candidate = g.tanh(candidate_sum)
+            // (1 - z) * candidate + z * h
+            let change = g.sub(h, candidate)
+            let kept = g.mul(update, change)
+            h = g.add(candidate, kept)
+            steps.push(h)
+        }
+        last.push(h)
+        output = stack_steps(mut g, steps.view_of())
+    }
+    RecurrentOutput { output, hidden: last, cell: [] }
+}
+
+/// Long short-term memory, gates in PyTorch's order: input, forget, new, output.
+pub struct Lstm {
+    pub cells: Vec<CellWeights>
+    pub hidden: u64
+}
+
+pub fn Lstm.new(mut p: Params, name: str, inputs: u64, hidden: u64, layers: u64, mut rng: Rng) -> Lstm {
+    let cells = stack_weights(mut p, name, inputs, hidden, layers, 4, mut rng)
+    Lstm { cells, hidden }
+}
+
+/// `x` is `[batch, time, inputs]` with at least one time step.
+pub fn Lstm.forward(r: Lstm, mut g: Graph, vars: [Var], x: Var) -> RecurrentOutput needs { std.tasks.Tasks } {
+    let batch = g.values[x.id].shape[0]
+    let time = g.values[x.id].shape[1]
+    assert time > 0
+    let n = r.hidden
+    let output = x
+    let last: Vec<Var> = []
+    let memories: Vec<Var> = []
+    for layer in 0..r.cells.len() {
+        let c = prepare(mut g, vars, r.cells[layer])
+        let h = g.input(Tensor.zeros([batch, n]))
+        let memory = g.input(Tensor.zeros([batch, n]))
+        let steps: Vec<Var> = []
+        for t in 0..time {
+            let now = step_of(mut g, output, t)
+            let (a, b) = projections(mut g, c, now, h)
+            let joined = g.add(a, b)
+            let input_raw = gate(mut g, joined, 0, n)
+            let forget_raw = gate(mut g, joined, 1, n)
+            let new_raw = gate(mut g, joined, 2, n)
+            let output_raw = gate(mut g, joined, 3, n)
+            let admit = g.sigmoid(input_raw)
+            let forget = g.sigmoid(forget_raw)
+            let candidate = g.tanh(new_raw)
+            let expose = g.sigmoid(output_raw)
+            let retained = g.mul(forget, memory)
+            let added = g.mul(admit, candidate)
+            memory = g.add(retained, added)
+            let squashed = g.tanh(memory)
+            h = g.mul(expose, squashed)
+            steps.push(h)
+        }
+        last.push(h)
+        memories.push(memory)
+        output = stack_steps(mut g, steps.view_of())
+    }
+    RecurrentOutput { output, hidden: last, cell: memories }
+}

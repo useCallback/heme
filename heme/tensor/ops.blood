@@ -4,7 +4,7 @@ namespace heme
 pub enum Binary { Add, Sub, Mul, Div, Pow, Max, Min }
 
 @derive(Copy, Eq)
-pub enum Unary { Neg, Exp, Ln, Sqrt, Abs, Relu, Gelu, Tanh, Sigmoid, Silu }
+pub enum Unary { Neg, Exp, Ln, Sqrt, Abs, Relu, Gelu, Tanh, Sigmoid, Silu, Softplus }
 
 @inline(always)
 pub fn apply_binary(op: Binary, a: f32, b: f32) -> f32 {
@@ -33,6 +33,11 @@ pub fn gelu_tanh_f32(x: f32) -> f32 {
 
 pub fn sigmoid_f32(x: f32) -> f32 { 1.0 / (1.0 + std.f32.exp(0.0 - x)) }
 
+/// `ln(1 + e^x)`, without overflow for large `x`.
+pub fn softplus_f32(x: f32) -> f32 {
+    std.f32.max(x, 0.0) + std.f32.ln(1.0 + std.f32.exp(if x < 0.0 { x } else { 0.0 - x }))
+}
+
 @inline(always)
 pub fn apply_unary(op: Unary, x: f32) -> f32 {
     match op {
@@ -46,6 +51,7 @@ pub fn apply_unary(op: Unary, x: f32) -> f32 {
         .Tanh => std.f32.tanh(x)
         .Sigmoid => sigmoid_f32(x)
         .Silu => x * sigmoid_f32(x)
+        .Softplus => softplus_f32(x)
     }
 }
 

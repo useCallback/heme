@@ -71,9 +71,10 @@ optimizer.step(mut params, g.grads_of(vars.view_of()).view_of())
 
 | Area | Contents |
 |---|---|
-| Tensors | f32; broadcasting, reductions, matmul (AVX2/FMA, threaded), 2-D conv and pooling |
-| Autograd | arithmetic, activations, matmul, shape ops, softmax, layer and RMS norm, cross entropy |
-| Models | GPT-2 and LLaMA / Mistral / Qwen2, KV cache, temperature and top-k sampling |
+| Tensors | f32; broadcasting, reductions, matmul (AVX2/FMA, threaded), conv and pooling |
+| Autograd | arithmetic, activations, matmul, shape ops, softmax, layer, batch and RMS norm, convolution, pooling, dropout, losses |
+| Layers | MLP, convolution, batch norm, RNN / GRU / LSTM, transformer encoder |
+| Models | BERT, ViT, a small CNN; GPT-2 and LLaMA / Mistral / Qwen2 with KV cache, temperature and top-k sampling |
 | Training | AdamW, SGD with momentum, gradient clipping, cosine schedule, resume |
 | Files | safetensors (sharded too), npy/npz, PyTorch `.pt`, GGUF, ONNX |
 | Tokenizer | byte-level BPE: train, encode, decode, `tokenizer.json`, special tokens |
@@ -89,6 +90,7 @@ corrupt files are reported as errors.
 | Check | Compares |
 |---|---|
 | parity | GPT-2, LLaMA, Qwen2 logits, loss, every gradient, cached generation with Transformers |
+| layers | every layer above, BERT and ViT: outputs and gradients with PyTorch and Transformers |
 | real model | SmolLM2-135M logits and greedy generation with Transformers |
 | compat | weight files read and written both ways by the official libraries |
 | onnx | PyTorch exports run by Heme; Heme's export run by ONNX Runtime |

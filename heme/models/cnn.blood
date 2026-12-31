@@ -1,0 +1,60 @@
+namespace heme
+
+/// A small image classifier: two blocks of 3x3 convolution, batch norm, ReLU
+/// and 2x2 max pooling, then a linear layer.
+@derive(Copy)
+pub struct CnnConfig {
+    pub channels: u64 = 1
+    pub height: u64
+    pub width: u64
+    pub classes: u64
+    /// Channels of the first convolution; the second has twice as many.
+    pub filters: u64 = 8
+}
+
+pub struct Cnn {
+    pub config: CnnConfig
+    pub params: Params
+    /// The batch norms' running statistics. Save them with the parameters.
+    pub buffers: Params
+    pub conv1: Conv2d
+    pub bn1: BatchNorm
+    pub conv2: Conv2d
+    pub bn2: BatchNorm
+    pub fc: DenseLayer
+}
+
+pub fn Cnn.new(config: CnnConfig, seed: u64) -> Cnn {
+    assert config.height >= 4 && config.width >= 4
+    let rng = Rng.new(seed)
+    let params = Params.new()
+    let buffers = Params.new()
+    let window = Window { kernel_h: 3, kernel_w: 3, pad_h: 1, pad_w: 1 }
+    let n = config.filters
+    let conv1 = Conv2d.new(mut params, "conv1", config.channels, n, window, 1, mut rng)
+    let bn1 = BatchNorm.new(mut params, mut buffers, "bn1", n)
+    let conv2 = Conv2d.new(mut params, "conv2", n, 2 * n, window, 1, mut rng)
+    let bn2 = BatchNorm.new(mut params, mut buffers, "bn2", 2 * n)
+    let features = 2 * n * (config.height / 4) * (config.width / 4)
+    let fc = DenseLayer.new(mut params, "fc", features, config.classes, fan_in_std(features), mut rng)
+    Cnn { config, params, buffers, conv1, bn1, conv2, bn2, fc }
+}
+
+/// Logits `[n, classes]` for `[n, channels, height, width]` images. With
+/// `train`, batch norm uses the batch and updates the running statistics.
+pub fn Cnn.forward(mut m: Cnn, mut g: Graph, vars: [Var], images: Var, train: bool) -> Var
+    needs { std.tasks.Tasks } {
+    let half = Window { kernel_h: 2, kernel_w: 2, stride_h: 2, stride_w: 2 }
+    let first = m.conv1.forward(mut g, vars, images)
+    let first_norm = m.bn1.forward(mut g, vars, first, mut m.buffers, train)
+    let first_active = g.relu(first_norm)
+    let small = g.pool2d(first_active, half, .Max)
+    let second = m.conv2.forward(mut g, vars, small)
+    let second_norm = m.bn2.forward(mut g, vars, second, mut m.buffers, train)
+    let second_active = g.relu(second_norm)
+    let smaller = g.pool2d(second_active, half, .Max)
+    let n = g.values[smaller.id].shape[0]
+    let features = g.values[smaller.id].len() / n
+    let flat = g.reshape(smaller, [n, features])
+    m.fc.forward(mut g, vars, flat)
+}

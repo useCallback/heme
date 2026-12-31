@@ -377,6 +377,7 @@ fn evaluate(n: Node, env: Map<str, Value>) -> Vec<Value> needs { std.tasks.Tasks
         "Relu" => Value.from_floats(input(env, n, 0)?.tensor.map(.Relu))
         "Tanh" => Value.from_floats(input(env, n, 0)?.tensor.map(.Tanh))
         "Sigmoid" => Value.from_floats(input(env, n, 0)?.tensor.map(.Sigmoid))
+        "Softplus" => Value.from_floats(input(env, n, 0)?.tensor.map(.Softplus))
         "Erf" => {
             let t = input(env, n, 0)?.tensor.dup()
             for i in 0..t.len() { t.data[i] = std.f32.erf(t.data[i]) }

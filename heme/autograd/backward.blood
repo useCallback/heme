@@ -46,6 +46,7 @@ fn unary_slope(op: Unary, x: f32, y: f32) -> f32 {
         .Gelu => 0.5 * (1.0 + std.f32.erf(x * 0.70710677)) + x * 0.3989423 * std.f32.exp(-0.5 * x * x)
         .Tanh => 1.0 - y * y
         .Sigmoid => y * (1.0 - y)
+        .Softplus => sigmoid_f32(x)
         .Silu => {
             let s = sigmoid_f32(x)
             s + x * s * (1.0 - s)
@@ -241,6 +242,23 @@ fn propagate(values: [Tensor], op: Op, i: u64, grad: Tensor, needs_grad: [bool],
             }
             accumulate(needs_grad, mut grads, x, dx)
             accumulate(needs_grad, mut grads, weight, dw)
+        }
+        .Conv2d(win, groups, x, weight) => {
+            if needs_grad[x] {
+                let shape = values[x].shape.view_of()
+                accumulate(needs_grad, mut grads, x, grad.conv2d_input_grad(values[weight], shape, win, groups))
+            }
+            if needs_grad[weight] {
+                let shape = values[weight].shape.view_of()
+                accumulate(needs_grad, mut grads, weight, grad.conv2d_weight_grad(values[x], shape, win, groups))
+            }
+        }
+        .Pool2d(win, how, x) => accumulate(needs_grad, mut grads, x, grad.pool2d_grad(values[x], win, how))
+        .BatchNorm(eps, x, weight, bias) => {
+            let (dx, dw, db) = batch_norm_grads(values[x], values[weight], grad, eps)
+            accumulate(needs_grad, mut grads, x, dx)
+            accumulate(needs_grad, mut grads, weight, dw)
+            accumulate(needs_grad, mut grads, bias, db)
         }
         .LayerNorm(eps, x, weight, bias) => {
             let width = values[weight].len()

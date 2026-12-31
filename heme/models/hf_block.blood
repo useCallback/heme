@@ -1,0 +1,36 @@
+namespace heme
+
+// The attention block BERT and ViT share, under Hugging Face's names.
+
+/// Separate query, key and value projections and the output projection.
+@derive(Copy)
+pub struct HfAttention {
+    pub query: DenseLayer
+    pub key: DenseLayer
+    pub value: DenseLayer
+    pub output: DenseLayer
+    pub heads: u64
+}
+
+/// Parameters are `$name.$inner.query` and so on, and `$name.output.dense`.
+fn hf_attention(mut p: Params, name: str, inner: str, width: u64, heads: u64, mut rng: Rng) -> HfAttention {
+    assert heads > 0 && width % heads == 0
+    let query = DenseLayer.new(mut p, "$name.$inner.query", width, width, 0.02, mut rng)
+    let key = DenseLayer.new(mut p, "$name.$inner.key", width, width, 0.02, mut rng)
+    let value = DenseLayer.new(mut p, "$name.$inner.value", width, width, 0.02, mut rng)
+    let output = DenseLayer.new(mut p, "$name.output.dense", width, width, 0.02, mut rng)
+    HfAttention { query, key, value, output, heads }
+}
+
+/// `x` is `[batch, time, width]`.
+pub fn HfAttention.forward(a: HfAttention, mut g: Graph, vars: [Var], x: Var, mask: Option<Var>) -> Var
+    needs { std.tasks.Tasks } {
+    let queries = a.query.forward(mut g, vars, x)
+    let keys = a.key.forward(mut g, vars, x)
+    let values = a.value.forward(mut g, vars, x)
+    let q = g.split_heads(queries, a.heads)
+    let k = g.split_heads(keys, a.heads)
+    let v = g.split_heads(values, a.heads)
+    let mixed = attend_all(mut g, q, k, v, mask)
+    a.output.forward(mut g, vars, mixed)
+}

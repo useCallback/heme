@@ -1,0 +1,109 @@
+namespace heme_examples.models
+
+// Trains two models from scratch on synthetic data: a CNN that tells vertical
+// bars from horizontal ones, and an LSTM that adds up a sequence.
+
+/// `count` noisy 8x8 images, each with one bright bar: class 0 vertical, 1 horizontal.
+fn bars(count: u64, mut rng: heme.Rng) -> (heme.Tensor, Vec<u64>) {
+    let images = heme.Tensor.randn([count, 1, 8, 8], 0.4, mut rng)
+    let labels: Vec<u64> = []
+    for n in 0..count {
+        let label = rng.below(2)
+        let at = rng.below(8)
+        labels.push(label)
+        for k in 0..8u64 {
+            let pixel = if label == 0 { k * 8 + at } else { at * 8 + k }
+            images.data[n * 64 + pixel] += 1.5
+        }
+    }
+    (images, labels)
+}
+
+/// The share of `logits` rows whose largest value is at the label.
+fn accuracy(logits: heme.Tensor, labels: [u64]) -> f32 {
+    let guesses = logits.argmax()
+    let right: u64 = 0
+    for i in 0..labels.len() {
+        if guesses[i] == labels[i] { right += 1 }
+    }
+    right.to_f32() / labels.len().to_f32()
+}
+
+fn train_cnn() needs { std.tasks.Tasks, std.sys.Stdio } fails { std.sys.IoError } {
+    let rng = heme.Rng.new(1)
+    let model = heme.Cnn.new(.{ height: 8, width: 8, classes: 2, filters: 4 }, 2)
+    let optimizer = heme.AdamW.new(model.params, 0.01)
+    std.sys.Stdio.write_out("CNN, ${model.params.count()} weights\n")?
+    for step in 0..60u64 {
+        let (images, labels) = bars(32, mut rng)
+        let g = heme.Graph.new()
+        let vars = model.params.bind(mut g)
+        let x = g.input(images)
+        let logits = model.forward(mut g, vars.view_of(), x, true)
+        let loss = g.cross_entropy(logits, labels.view_of())
+        g.backward(loss)
+        let grads = g.grads_of(vars.view_of())
+        optimizer.step(mut model.params, grads.view_of())
+        if step % 20 == 0 || step == 59 {
+            let value = g.value(loss).item()
+            std.sys.Stdio.write_out("  step $step, loss $value\n")?
+        }
+    }
+
+    // Fresh images, with batch norm in evaluation mode.
+    let (images, labels) = bars(200, mut rng)
+    let g = heme.Graph.new()
+    let vars = model.params.freeze(mut g)
+    let x = g.input(images)
+    let logits = model.forward(mut g, vars.view_of(), x, false)
+    let score = accuracy(g.value(logits).dup(), labels.view_of())
+    std.sys.Stdio.write_out("  accuracy on new images $score\n")?
+}
+
+/// `batch` sequences of numbers in `[-0.5, 0.5]` and their sums.
+fn sequences(batch: u64, time: u64, mut rng: heme.Rng) -> (heme.Tensor, heme.Tensor) {
+    let inputs = heme.Tensor.zeros([batch, time, 1])
+    let sums = heme.Tensor.zeros([batch, 1])
+    for b in 0..batch {
+        for t in 0..time {
+            let value = rng.uniform() - 0.5
+            inputs.data[b * time + t] = value
+            sums.data[b] += value
+        }
+    }
+    (inputs, sums)
+}
+
+fn train_lstm() needs { std.tasks.Tasks, std.sys.Stdio } fails { std.sys.IoError } {
+    let rng = heme.Rng.new(3)
+    let params = heme.Params.new()
+    let lstm = heme.Lstm.new(mut params, "lstm", 1, 16, 1, mut rng)
+    let head = heme.DenseLayer.new(mut params, "head", 16, 1, 0.25, mut rng)
+    let optimizer = heme.AdamW.new(params, 0.02)
+    std.sys.Stdio.write_out("LSTM, ${params.count()} weights\n")?
+    for step in 0..150u64 {
+        let (inputs, sums) = sequences(32, 8, mut rng)
+        let g = heme.Graph.new()
+        let vars = params.bind(mut g)
+        let x = g.input(inputs)
+        let target = g.input(sums)
+        let states = lstm.forward(mut g, vars.view_of(), x)
+        let predicted = head.forward(mut g, vars.view_of(), states.hidden[0])
+        let loss = g.mse(predicted, target)
+        g.backward(loss)
+        let grads = g.grads_of(vars.view_of())
+        let _norm = heme.clip_grad_norm(mut grads, 1.0)
+        optimizer.step(mut params, grads.view_of())
+        if step % 30 == 0 || step == 149 {
+            let value = g.value(loss).item()
+            std.sys.Stdio.write_out("  step $step, loss $value\n")?
+        }
+    }
+}
+
+pub fn main() needs { std.sys.Stdio } fails { std.sys.IoError } {
+    provide { std.tasks.PoolTasks } {
+        train_cnn()?
+        train_lstm()?
+    }
+}

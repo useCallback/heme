@@ -82,12 +82,12 @@ optimizer.step(mut params, g.grads_of(vars.view_of()).view_of())
 | Layers | MLP, convolution, batch norm, RNN / GRU / LSTM, transformer encoder |
 | Models | BERT, ViT, a small CNN; GPT-2 and LLaMA / Mistral / Qwen2 |
 | Training | AdamW, SGD, RMSprop, Adagrad; schedules, checkpoints, fine-tuning, LoRA (PEFT format), data loader |
-| Files | safetensors (sharded too), npy/npz, PyTorch `.pt`, GGUF, ONNX |
+| Files | safetensors (sharded too), npy/npz, PyTorch `.pt`, GGUF (with llama.cpp K-quantized LLaMA and Qwen2 models), ONNX |
 | Tokenizer | byte-level BPE (also training), WordPiece, Unigram, Metaspace; common chat templates |
 | Generation | KV cache, int8 weights, continuous batching, prefix reuse, top-k / top-p / min-p, completion and chat server |
 | Reinforcement learning | REINFORCE, DQN, PPO; cart-pole and grid world |
-| Data | CSV DataFrame: filter, sort, group-by, merge, describe, to tensor |
-| Maths | solve, inverse, determinant, Cholesky, symmetric eigen, FFT, quantile, variance |
+| Data | CSV DataFrame: filter, sort, group-by, merge, pivot, concat, missing values, datetimes, resample, rolling windows |
+| Maths | solve, inverse, Cholesky, SVD, QR, eigenvalues, pseudo-inverse, least squares, statistics, FFT |
 | GPU | matrix multiply only: OpenCL (tested) and CUDA (**never run**), Windows |
 
 Model files are treated as untrusted input: `.pt` pickles are never executed, and

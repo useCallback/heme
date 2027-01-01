@@ -9,6 +9,10 @@ Read `AGENTS.md` first; `docs/architecture.md` maps the code. Verify each change
 in this order: `blood check`, `blood test`, `blood lint`, then the comparison in
 `docs/testing.md`. Update the docs and `CHANGELOG.md` for user-visible changes.
 
+Planned work with IDs and starting points is in `docs/roadmap.md`. Code samples
+in docs must compile, and README section headings feed the website
+(`website/scripts/sync.mjs`).
+
 ## Recipes
 
 **Autograd op.** `Op` variant and method in `heme/autograd/graph.blood`; gradient
@@ -24,6 +28,10 @@ names; a variant of `CausalLm`; config reading and writing in
 branch in `tools/parity.py` and the name in `checks/parity.blood`. The compiler
 points out the other `CausalLm` matches. Done means logits, every gradient and
 cached generation match, and Transformers loads what Heme saves.
+
+**Environment or RL algorithm.** `heme/rl/`; implement the `Environment` trait,
+keep `terminated` and `truncated` distinct, and add a seeded test in
+`heme/tests/rl_tests.blood`.
 
 **ONNX operator.** A branch in `evaluate` (`heme/onnx/run.blood`), covered by an
 export in `tools/onnx_check.py`.

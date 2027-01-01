@@ -6,7 +6,8 @@ description: Use the Heme machine learning library or `heme` command (Blood lang
 # Using Heme
 
 Paths below are in the Heme repository (https://github.com/useCallback/heme).
-Check `docs/roadmap.md` before promising a feature.
+Check `docs/roadmap.md` before promising a feature: only its "What exists today"
+section describes working code. Website: https://usecallback.github.io/heme/
 
 ## Command
 
@@ -79,14 +80,18 @@ and `blood check` after.
   `Engine.new`).
 - `test`, `region` and `recur` are keywords.
 
+Reinforcement learning (partial: discrete actions, CPU): `heme.Ppo`,
+`heme.Dqn`, `heme.Reinforce` over the `heme.Environment` trait.
+
 Where to look: `docs/custom-model.md` (layers, training), `docs/training.md`
 (LoRA, RL), `docs/serving.md`, `docs/library.md`; or `blood show heme.<name>`.
 
 ## Limits to tell the user about
 
 - CPU training only; GPU does matrix multiply only; CUDA has never run.
-- Slower than PyTorch.
+- Speed against PyTorch depends on the workload; do not promise it is faster.
 - f32 in memory (int8 only for generation).
+- No constrained output, distributed training or prebuilt binaries.
 - Tokenizers and chat templates: only those in `docs/formats.md`; others are
   refused.
 - LLaMA rotary scaling (Llama 3.1+) and sliding windows are refused.

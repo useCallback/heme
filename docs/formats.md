@@ -1,5 +1,13 @@
 # Model and file formats
 
+What Heme reads and writes, and what it refuses. A file that uses something not
+listed here gets an error with a message, never an approximation.
+
+```sh
+heme info model.safetensors        # what is inside
+heme convert model.pt model.gguf   # the extension picks the output format
+```
+
 | Format | Read | Write | Notes |
 |---|---|---|---|
 | safetensors | yes, sharded too | yes | F32 written |

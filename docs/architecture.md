@@ -1,5 +1,17 @@
 # Architecture
 
+How the code is organised and why. Read this before changing Heme; the
+[roadmap](roadmap.md) says what is wanted next.
+
+```mermaid
+flowchart TD
+    CLI[cli: heme command and server] --> LIB
+    CAPI[capi: C ABI] --> LIB
+    CHECKS[checks and examples] --> LIB
+    BIND[bindings: Python, Node.js, C#, R] --> CAPI
+    GPU[gpu: OpenCL, CUDA] --> LIB[heme: the library]
+```
+
 ## Packages
 
 | Folder | Package | Contents |
@@ -7,6 +19,9 @@
 | `heme/` | `heme` | the library; no `main`, no FFI |
 | `cli/` | `heme_cli` | the `heme` command |
 | `gpu/` | `heme_gpu` | OpenCL and CUDA through runtime loading (FFI) |
+| `capi/` | `heme_capi` | the C ABI, built as a shared library |
+| `bindings/` | | wrappers over the C ABI |
+| `tools/` | | the Python half of the comparisons |
 | `checks/` | `heme_checks` | cross-checks and benchmarks |
 | `gpu-check/` | `heme_gpu_check` | GPU against CPU |
 | `examples/` | `heme_examples` | small programs |
@@ -29,6 +44,11 @@ frame/     DataFrame
 math/      linear algebra, decompositions, statistics, FFT
 tests/     tests
 ```
+
+Two paths run a language model. Training builds a `Graph` through
+`models/`; generation compiles the weights into an `infer.Engine`, which has no
+graph. A new architecture needs both, and the parity check holds them to the
+same answers.
 
 ## Decisions
 

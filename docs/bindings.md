@@ -12,6 +12,21 @@
 
 Nothing here has run on macOS.
 
+## In Python
+
+After building the library (below):
+
+```python
+import heme
+
+with heme.Model("path/to/model") as m:
+    print(m.generate("The ", max_tokens=20, temperature=0.8, top_k=40))
+```
+
+Set `PYTHONPATH` to `bindings/python` or `pip install ./bindings/python`. Outside
+a repository checkout, set `HEME_LIB` to the built library. Failures raise
+`heme.HemeError`.
+
 ## Build
 
 ```sh

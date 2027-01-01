@@ -1,0 +1,178 @@
+namespace heme_capi
+
+// Named f32 tensors: weight files in, safetensors out.
+
+const MAX_RANK: u64 = 16
+
+fn read_params(path: str) -> heme.Params needs { std.sys.Fs } fails { ApiError } {
+    let directory = present("$path/config.json")? || present("$path/model.safetensors.index.json")?
+    let found = try {
+        if directory { heme.load_checkpoint(path)? } else { heme.load_weights(path)? }
+    } catch {
+        heme.FormatError { message } => { fail ApiError { message } }
+        heme.ModelError { message } => { fail ApiError { message } }
+        std.sys.IoError { .. } => { fail ApiError { message: "cannot read $path" } }
+    }
+    found
+}
+
+fn open_params(path: [u8]) -> u64 needs { std.sys.Fs } fails { ApiError } {
+    store(read_params(text(path, "path")?)?)?
+}
+
+/// A `.safetensors`, `.pt`, `.bin`, `.gguf` or `.npz` file, or a model directory.
+/// Every dtype is converted to f32.
+@export("heme_tensors_load")
+pub fn heme_tensors_load(path: [u8], mut err: [u8]) -> u64 {
+    provide { std.sys.Host } {
+        open_params(path) catch {
+            ApiError { message } => {
+                set_error(mut err, message)
+                0
+            }
+        }
+    }
+}
+
+@export("heme_tensors_new")
+pub fn heme_tensors_new() -> u64 {
+    store(heme.Params.new()) catch { ApiError { .. } => 0 }
+}
+
+@export("heme_tensors_count")
+pub fn heme_tensors_count(tensors: u64, mut count: u64) -> i32 {
+    let .Some(p) = std.hot.try_box_take<heme.Params>(tensors) else { return 0 }
+    count = p.names.len()
+    let _ = std.hot.try_box_put<heme.Params>(tensors, move p)
+    1
+}
+
+fn check_index(p: heme.Params, index: u64) fails { ApiError } {
+    if index >= p.names.len() { fail ApiError { message: "there is no tensor $index" } }
+}
+
+fn name_of(p: heme.Params, index: u64) -> u64 fails { ApiError } {
+    check_index(p, index)?
+    give_bytes(p.names[index])?
+}
+
+fn shape_of(p: heme.Params, index: u64) -> u64 fails { ApiError } {
+    check_index(p, index)?
+    give_ids(p.tensors[index].shape.clone())?
+}
+
+fn data_of(p: heme.Params, index: u64) -> u64 fails { ApiError } {
+    check_index(p, index)?
+    give_floats(p.tensors[index].data.clone())?
+}
+
+fn part(handle: u64, index: u64, which: u32) -> u64 fails { ApiError } {
+    let .Some(p) = std.hot.try_box_take<heme.Params>(handle) else { fail wrong_handle("tensors") }
+    let out = try {
+        match which {
+            0 => name_of(p, index)?
+            1 => shape_of(p, index)?
+            _ => data_of(p, index)?
+        }
+    }
+    let _ = std.hot.try_box_put<heme.Params>(handle, move p)
+    out?
+}
+
+/// A bytes buffer holding the name of tensor `index`.
+@export("heme_tensors_name")
+pub fn heme_tensors_name(tensors: u64, index: u64, mut err: [u8]) -> u64 {
+    part(tensors, index, 0) catch {
+        ApiError { message } => {
+            set_error(mut err, message)
+            0
+        }
+    }
+}
+
+/// An ids buffer holding the shape of tensor `index`.
+@export("heme_tensors_shape")
+pub fn heme_tensors_shape(tensors: u64, index: u64, mut err: [u8]) -> u64 {
+    part(tensors, index, 1) catch {
+        ApiError { message } => {
+            set_error(mut err, message)
+            0
+        }
+    }
+}
+
+/// A float buffer holding a row-major copy of tensor `index`.
+@export("heme_tensors_data")
+pub fn heme_tensors_data(tensors: u64, index: u64, mut err: [u8]) -> u64 {
+    part(tensors, index, 2) catch {
+        ApiError { message } => {
+            set_error(mut err, message)
+            0
+        }
+    }
+}
+
+fn add_to(mut p: heme.Params, name: str, shape: [u64], data: [f32]) fails { ApiError } {
+    let size = try { heme.checked_numel(shape)? } catch {
+        heme.FormatError { message } => { fail ApiError { message } }
+    }
+    if size != data.len() {
+        fail ApiError { message: "the shape holds $size elements but ${data.len()} were given" }
+    }
+    if p.find(name) is .Some(_) { fail ApiError { message: "there is already a tensor named $name" } }
+    let _ = p.add(name.clone(), heme.Tensor { shape: shape.to_vec(), data: data.to_vec() })
+}
+
+fn add_on(handle: u64, name: [u8], shape: [u64], data: [f32]) -> i32 fails { ApiError } {
+    let label = text(name, "name")?
+    if shape.len() > MAX_RANK { fail ApiError { message: "a tensor has at most $MAX_RANK dimensions" } }
+    let .Some(p) = std.hot.try_box_take<heme.Params>(handle) else { fail wrong_handle("tensors") }
+    let added = try add_to(mut p, label, shape, data)
+    let _ = std.hot.try_box_put<heme.Params>(handle, move p)
+    added?
+    1
+}
+
+/// Copies `data` in under a new name.
+@export("heme_tensors_add")
+pub fn heme_tensors_add(tensors: u64, name: [u8], shape: [u64], data: [f32], mut err: [u8]) -> i32 {
+    add_on(tensors, name, shape, data) catch {
+        ApiError { message } => {
+            set_error(mut err, message)
+            0
+        }
+    }
+}
+
+fn write_params(path: str, p: heme.Params) needs { std.sys.Fs } fails { ApiError } {
+    let _ = try { heme.save_safetensors(path, p)? } catch {
+        std.sys.IoError { .. } => { fail ApiError { message: "cannot write $path" } }
+    }
+}
+
+fn save_on(handle: u64, path: [u8]) -> i32 needs { std.sys.Fs } fails { ApiError } {
+    let target = text(path, "path")?
+    let .Some(p) = std.hot.try_box_take<heme.Params>(handle) else { fail wrong_handle("tensors") }
+    let written = try write_params(target, p)
+    let _ = std.hot.try_box_put<heme.Params>(handle, move p)
+    written?
+    1
+}
+
+/// Writes F32 safetensors.
+@export("heme_tensors_save")
+pub fn heme_tensors_save(tensors: u64, path: [u8], mut err: [u8]) -> i32 {
+    provide { std.sys.Host } {
+        save_on(tensors, path) catch {
+            ApiError { message } => {
+                set_error(mut err, message)
+                0
+            }
+        }
+    }
+}
+
+@export("heme_tensors_free")
+pub fn heme_tensors_free(tensors: u64) -> i32 {
+    if std.hot.try_box_drop<heme.Params>(tensors) { 1 } else { 0 }
+}

@@ -1,0 +1,98 @@
+namespace heme_capi
+
+// BERT encoders: one embedding for one text.
+
+pub struct Embedder {
+    pub model: heme.Bert
+    pub tokenizer: heme.Tokenizer
+}
+
+fn read_bert(dir: str) -> heme.Bert needs { std.sys.Fs } fails { ApiError } {
+    let model = try { heme.load_bert(dir)? } catch {
+        heme.FormatError { message } => { fail ApiError { message } }
+        heme.ModelError { message } => { fail ApiError { message } }
+        std.sys.IoError { .. } => { fail ApiError { message: "cannot read the model at $dir" } }
+    }
+    model
+}
+
+fn open_embedder(path: [u8]) -> u64 needs { std.sys.Fs } fails { ApiError } {
+    let dir = text(path, "path")?
+    let model = read_bert(dir)?
+    let tokenizer = read_tokenizer("$dir/tokenizer.json")?
+    store(Embedder { model, tokenizer })?
+}
+
+@export("heme_embedder_load")
+pub fn heme_embedder_load(path: [u8], mut err: [u8]) -> u64 {
+    provide { std.sys.Host } {
+        open_embedder(path) catch {
+            ApiError { message } => {
+                set_error(mut err, message)
+                0
+            }
+        }
+    }
+}
+
+const MEAN: u32 = 0
+const FIRST: u32 = 1
+const POOLED: u32 = 2
+
+fn embed_with(e: Embedder, source: str, pooling: u32) -> u64 needs { std.tasks.Tasks } fails { ApiError } {
+    let ids = e.tokenizer.encode(source)
+    let config = e.model.config
+    if ids.len() == 0 || ids.len() > config.context {
+        fail ApiError { message: "the text gives ${ids.len()} tokens; the model takes 1 to ${config.context}" }
+    }
+    for id in ids {
+        if id >= config.vocab { fail ApiError { message: "the tokenizer does not match the model" } }
+    }
+    let g = heme.Graph.new()
+    let vars = e.model.params.freeze(mut g)
+    let types: Vec<u64> = []
+    let keep: Vec<u64> = []
+    let out = e.model.forward(mut g, vars.view_of(), ids.view_of(), types.view_of(), keep.view_of(), 1)
+    let width = config.width
+    let vector: Vec<f32> = Vec.filled(width, 0.0)
+    if pooling == POOLED {
+        let .Some(pooled) = out.pooled else { fail ApiError { message: "this model has no pooler" } }
+        let value = g.value(pooled)
+        for j in 0..width { vector[j] = value.data[j] }
+    } else {
+        let value = g.value(out.hidden)
+        let rows = if pooling == FIRST { 1 } else { ids.len() }
+        for t in 0..rows {
+            for j in 0..width { vector[j] += value.data[t * width + j] }
+        }
+        for j in 0..width { vector[j] /= rows.to_f32() }
+    }
+    give_floats(move vector)?
+}
+
+fn embed_on(handle: u64, source: [u8], pooling: u32) -> u64 needs { std.tasks.Tasks } fails { ApiError } {
+    if pooling > POOLED { fail ApiError { message: "pooling is 0 (mean), 1 (first token) or 2 (pooler)" } }
+    let words = text(source, "text")?
+    let .Some(e) = std.hot.try_box_take<Embedder>(handle) else { fail wrong_handle("embedder") }
+    let out = try embed_with(e, words, pooling)
+    let _ = std.hot.try_box_put<Embedder>(handle, move e)
+    out?
+}
+
+/// A float buffer of the hidden size. Not normalised.
+@export("heme_embed")
+pub fn heme_embed(embedder: u64, source: [u8], pooling: u32, mut err: [u8]) -> u64 {
+    provide { std.tasks.PoolTasks } {
+        embed_on(embedder, source, pooling) catch {
+            ApiError { message } => {
+                set_error(mut err, message)
+                0
+            }
+        }
+    }
+}
+
+@export("heme_embedder_free")
+pub fn heme_embedder_free(embedder: u64) -> i32 {
+    if std.hot.try_box_drop<Embedder>(embedder) { 1 } else { 0 }
+}

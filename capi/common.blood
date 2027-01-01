@@ -1,0 +1,132 @@
+namespace heme_capi
+
+// Shared by every export: errors, strings, handles and result buffers.
+//
+// Conventions of the C ABI:
+// - Nothing is returned through globals. A fallible function takes `err`, a
+//   caller-owned buffer that receives a NUL-terminated message.
+// - 0 means failure (a handle of 0, or a status of 0). This also covers traps,
+//   after which a Blood export returns 0.
+// - Handles are owned by the caller and freed with the matching `*_free`.
+// - A handle serves one call at a time. A second call meanwhile fails.
+
+const ABI_VERSION: u32 = 1
+
+pub struct ApiError {
+    pub message: str
+}
+
+/// A result owned by the caller: bytes, token ids or floats.
+pub struct Buffer {
+    pub kind: u32
+    pub bytes: Vec<u8>
+    pub ids: Vec<u64>
+    pub floats: Vec<f32>
+}
+
+const BYTES: u32 = 1
+const IDS: u32 = 2
+const FLOATS: u32 = 3
+
+fn set_error(mut err: [u8], message: str) {
+    if err.len() == 0 { return }
+    let n = if message.len() < err.len() - 1 { message.len() } else { err.len() - 1 }
+    for i in 0..n { err[i] = message.byte(i) }
+    err[n] = 0
+}
+
+fn wrong_handle(kind: str) -> ApiError {
+    ApiError { message: "the $kind handle is invalid, freed, of another type, or in use" }
+}
+
+fn text(bytes: [u8], what: str) -> str fails { ApiError } {
+    let found = std.text.from_utf8_slice(bytes) catch {
+        std.Malformed { .. } => { fail ApiError { message: "$what is not valid UTF-8" } }
+    }
+    found
+}
+
+fn io_error(e: std.sys.IoError) -> ApiError {
+    match e {
+        std.sys.IoError { path, kind } => ApiError { message: "cannot access $path: $kind" }
+    }
+}
+
+fn store<T: std.Portable + std.Storable>(move value: T) -> u64 fails { ApiError } {
+    match std.hot.try_box_new_shared<T>(move value) {
+        .Ok(handle) => handle
+        .Err(_) => fail ApiError { message: "out of handles" }
+    }
+}
+
+fn give_bytes(source: str) -> u64 fails { ApiError } {
+    let bytes: [u8] = source
+    store(Buffer { kind: BYTES, bytes: bytes.to_vec(), ids: [], floats: [] })?
+}
+
+fn give_ids(move ids: Vec<u64>) -> u64 fails { ApiError } {
+    store(Buffer { kind: IDS, bytes: [], ids, floats: [] })?
+}
+
+fn give_floats(move floats: Vec<f32>) -> u64 fails { ApiError } {
+    store(Buffer { kind: FLOATS, bytes: [], ids: [], floats })?
+}
+
+@export("heme_abi_version")
+pub fn heme_abi_version() -> u32 { ABI_VERSION }
+
+/// Kind (1 bytes, 2 u64 ids, 3 f32) and element count of a buffer.
+@export("heme_buffer_info")
+pub fn heme_buffer_info(buffer: u64, mut kind: u32, mut length: u64) -> i32 {
+    let found = std.hot.try_with_box<Buffer, (u32, u64)>(buffer, |b: Buffer| -> (u32, u64) {
+        (b.kind, b.bytes.len() + b.ids.len() + b.floats.len())
+    })
+    match found {
+        .Some(info) => {
+            let (k, n) = info
+            kind = k
+            length = n
+            1
+        }
+        .None => 0
+    }
+}
+
+/// Copies a byte buffer into `out`, which must hold all of it.
+@export("heme_buffer_read_bytes")
+pub fn heme_buffer_read_bytes(buffer: u64, mut out: [u8]) -> i32 {
+    let .Some(b) = std.hot.try_box_take<Buffer>(buffer) else { return 0 }
+    let fits = b.kind == BYTES && out.len() >= b.bytes.len()
+    if fits {
+        for i in 0..b.bytes.len() { out[i] = b.bytes[i] }
+    }
+    let _ = std.hot.try_box_put<Buffer>(buffer, move b)
+    if fits { 1 } else { 0 }
+}
+
+@export("heme_buffer_read_ids")
+pub fn heme_buffer_read_ids(buffer: u64, mut out: [u64]) -> i32 {
+    let .Some(b) = std.hot.try_box_take<Buffer>(buffer) else { return 0 }
+    let fits = b.kind == IDS && out.len() >= b.ids.len()
+    if fits {
+        for i in 0..b.ids.len() { out[i] = b.ids[i] }
+    }
+    let _ = std.hot.try_box_put<Buffer>(buffer, move b)
+    if fits { 1 } else { 0 }
+}
+
+@export("heme_buffer_read_floats")
+pub fn heme_buffer_read_floats(buffer: u64, mut out: [f32]) -> i32 {
+    let .Some(b) = std.hot.try_box_take<Buffer>(buffer) else { return 0 }
+    let fits = b.kind == FLOATS && out.len() >= b.floats.len()
+    if fits {
+        for i in 0..b.floats.len() { out[i] = b.floats[i] }
+    }
+    let _ = std.hot.try_box_put<Buffer>(buffer, move b)
+    if fits { 1 } else { 0 }
+}
+
+@export("heme_buffer_free")
+pub fn heme_buffer_free(buffer: u64) -> i32 {
+    if std.hot.try_box_drop<Buffer>(buffer) { 1 } else { 0 }
+}

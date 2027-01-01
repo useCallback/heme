@@ -1,0 +1,388 @@
+namespace heme_capi
+
+// Causal language models: loading, tokenizing, sessions, logits and generation.
+
+pub struct Model {
+    pub engine: heme.Engine
+    pub tokenizer: Option<heme.Tokenizer>
+    pub template: Option<heme.ChatTemplate>
+    pub stop: Vec<u64>
+}
+
+fn no_tokenizer() -> ApiError { ApiError { message: "this model has no tokenizer.json" } }
+
+/// A sequence being generated, tied to the model that holds its cache.
+pub struct Chat {
+    pub model: u64
+    pub session: heme.Session
+    pub rng: heme.Rng
+}
+
+/// `heme_sampling_t`: how tokens are chosen. Temperature 0 is greedy.
+@repr(C)
+@derive(Copy)
+pub struct Sampling {
+    pub temperature: f32
+    pub top_p: f32
+    pub min_p: f32
+    pub repetition_penalty: f32
+    pub top_k: u64
+}
+
+fn sampling(s: Sampling) -> heme.Sampling fails { ApiError } {
+    // The comparisons are false for NaN.
+    let valid = s.temperature >= 0.0 && s.temperature <= 1000.0 && s.top_p >= 0.0 && s.top_p <= 1.0
+        && s.min_p >= 0.0 && s.min_p <= 1.0 && s.repetition_penalty > 0.0 && s.repetition_penalty <= 1000.0
+    if !valid {
+        fail ApiError { message: "sampling needs temperature in 0..1000, top_p and min_p in 0..1, repetition_penalty in 0..1000" }
+    }
+    heme.Sampling {
+        temperature: s.temperature, top_k: s.top_k, top_p: s.top_p, min_p: s.min_p,
+        repetition_penalty: s.repetition_penalty,
+    }
+}
+
+fn read_model(path: str) -> heme.CausalLm needs { std.sys.Fs } fails { ApiError } {
+    let model = try { heme.load_model(path)? } catch {
+        heme.FormatError { message } => { fail ApiError { message } }
+        heme.ModelError { message } => { fail ApiError { message } }
+        std.sys.IoError { .. } => { fail ApiError { message: "cannot read the model at $path" } }
+    }
+    model
+}
+
+fn present(path: str) -> bool needs { std.sys.Fs } fails { ApiError } {
+    let found = try { std.sys.Fs.exists(path)? } catch {
+        std.sys.IoError { .. } => { fail ApiError { message: "cannot access $path" } }
+    }
+    found
+}
+
+fn read_stop(dir: str) -> Vec<u64> needs { std.sys.Fs } fails { ApiError } {
+    let stop = try { heme.load_stop_tokens(dir)? } catch {
+        heme.ModelError { message } => { fail ApiError { message } }
+        std.sys.IoError { .. } => { fail ApiError { message: "cannot read the settings in $dir" } }
+    }
+    stop
+}
+
+/// The chat template, if the model has one that Heme knows.
+fn read_template(dir: str) -> Option<heme.ChatTemplate> needs { std.sys.Fs } {
+    let path = "$dir/tokenizer_config.json"
+    let found = try {
+        if !std.sys.Fs.exists(path)? {
+            Option<heme.ChatTemplate>.None
+        } else {
+            let source = std.sys.decode_utf8_lossy(std.sys.Fs.read(path)?)
+            .Some(heme.ChatTemplate.from_config(source)?)
+        }
+    } catch {
+        heme.FormatError { .. } => Option<heme.ChatTemplate>.None
+        std.sys.IoError { .. } => Option<heme.ChatTemplate>.None
+    }
+    found
+}
+
+fn open_model(path: [u8], int8: u32) -> u64 needs { std.sys.Fs } fails { ApiError } {
+    let dir = text(path, "path")?
+    let engine = heme.Engine.new(read_model(dir)?)
+    if int8 != 0 { engine.quantize() }
+    let tokenizer = Option<heme.Tokenizer>.None
+    let template = Option<heme.ChatTemplate>.None
+    let stop: Vec<u64> = []
+    // A GGUF file is weights only here; load its tokenizer separately.
+    if !dir.ends_with(".gguf") {
+        stop = read_stop(dir)?
+        template = read_template(dir)
+        let file = "$dir/tokenizer.json"
+        if present(file)? { tokenizer = .Some(read_tokenizer(file)?) }
+    }
+    store(Model { engine, tokenizer, template, stop })?
+}
+
+/// `path` is a model directory or a `.gguf` file. `int8` quantizes the weights.
+@export("heme_model_load")
+pub fn heme_model_load(path: [u8], int8: u32, mut err: [u8]) -> u64 {
+    provide { std.sys.Host } {
+        open_model(path, int8) catch {
+            ApiError { message } => {
+                set_error(mut err, message)
+                0
+            }
+        }
+    }
+}
+
+@export("heme_model_free")
+pub fn heme_model_free(model: u64) -> i32 {
+    if std.hot.try_box_drop<Model>(model) { 1 } else { 0 }
+}
+
+@export("heme_model_info")
+pub fn heme_model_info(model: u64, mut vocab: u64, mut context: u64, mut width: u64, mut layers: u64) -> i32 {
+    let .Some(m) = std.hot.try_box_take<Model>(model) else { return 0 }
+    vocab = m.engine.vocab
+    context = m.engine.context
+    width = m.engine.width
+    layers = m.engine.layers.len()
+    let _ = std.hot.try_box_put<Model>(model, move m)
+    1
+}
+
+fn check_ids(m: Model, ids: [u64]) fails { ApiError } {
+    if ids.len() == 0 { fail ApiError { message: "there are no tokens" } }
+    if ids.len() > m.engine.context {
+        fail ApiError { message: "${ids.len()} tokens are longer than the model context of ${m.engine.context}" }
+    }
+    for id in ids {
+        if id >= m.engine.vocab { fail ApiError { message: "token id $id is outside the vocabulary" } }
+    }
+}
+
+fn model_encode(m: Model, source: str, add_special: u32) -> u64 fails { ApiError } {
+    match m.tokenizer {
+        .Some(t) => encode_with(t, source, add_special)?
+        .None => fail no_tokenizer()
+    }
+}
+
+fn encode_on(handle: u64, source: [u8], add_special: u32) -> u64 fails { ApiError } {
+    let words = text(source, "text")?
+    let .Some(m) = std.hot.try_box_take<Model>(handle) else { fail wrong_handle("model") }
+    let out = try model_encode(m, words, add_special)
+    let _ = std.hot.try_box_put<Model>(handle, move m)
+    out?
+}
+
+/// [[heme_tokenizer_encode]] with the model's own tokenizer.
+@export("heme_model_encode")
+pub fn heme_model_encode(model: u64, source: [u8], add_special: u32, mut err: [u8]) -> u64 {
+    encode_on(model, source, add_special) catch {
+        ApiError { message } => {
+            set_error(mut err, message)
+            0
+        }
+    }
+}
+
+fn model_decode(m: Model, ids: [u64], skip_special: u32) -> u64 fails { ApiError } {
+    match m.tokenizer {
+        .Some(t) => decode_with(t, ids, skip_special)?
+        .None => fail no_tokenizer()
+    }
+}
+
+fn decode_on(handle: u64, ids: [u64], skip_special: u32) -> u64 fails { ApiError } {
+    let .Some(m) = std.hot.try_box_take<Model>(handle) else { fail wrong_handle("model") }
+    let out = try model_decode(m, ids, skip_special)
+    let _ = std.hot.try_box_put<Model>(handle, move m)
+    out?
+}
+
+@export("heme_model_decode")
+pub fn heme_model_decode(model: u64, ids: [u64], skip_special: u32, mut err: [u8]) -> u64 {
+    decode_on(model, ids, skip_special) catch {
+        ApiError { message } => {
+            set_error(mut err, message)
+            0
+        }
+    }
+}
+
+fn json_text(item: std.json.Value, key: str) -> str fails { ApiError } {
+    let .Some(value) = item.get_view(key) else { fail ApiError { message: "a message lacks $key" } }
+    let .Some(found) = value.as_str() else { fail ApiError { message: "a message's $key is not a string" } }
+    found.clone()
+}
+
+fn parse_messages(source: str) -> Vec<heme.ChatMessage> fails { ApiError } {
+    let root = std.json.Value.parse(source) catch {
+        std.json.Bad { .. } => { fail ApiError { message: "the messages are not valid JSON" } }
+    }
+    let out: Vec<heme.ChatMessage> = []
+    match root {
+        .List { items } => {
+            for i in 0..items.len() {
+                let role = json_text(items[i], "role")?
+                let content = json_text(items[i], "content")?
+                out.push(heme.ChatMessage { role, content })
+            }
+        }
+        _ => fail ApiError { message: "the messages must be a JSON array" }
+    }
+    out
+}
+
+fn render_template(t: heme.ChatTemplate, messages: [heme.ChatMessage], prompt: u32) -> u64 fails { ApiError } {
+    let rendered = try { t.render(messages, prompt != 0)? } catch {
+        heme.FormatError { message } => { fail ApiError { message } }
+    }
+    give_bytes(rendered)?
+}
+
+fn render_with(m: Model, messages: [heme.ChatMessage], prompt: u32) -> u64 fails { ApiError } {
+    match m.template {
+        .Some(t) => render_template(t, messages, prompt)?
+        .None => fail ApiError { message: "this model has no chat template that Heme recognises" }
+    }
+}
+
+fn chat_render(handle: u64, messages: [u8], prompt: u32) -> u64 fails { ApiError } {
+    let parsed = parse_messages(text(messages, "messages")?)?
+    let .Some(m) = std.hot.try_box_take<Model>(handle) else { fail wrong_handle("model") }
+    let out = try render_with(m, parsed.view_of(), prompt)
+    let _ = std.hot.try_box_put<Model>(handle, move m)
+    out?
+}
+
+/// Renders `[{"role": .., "content": ..}, ..]` with the model's chat template.
+/// Encode the result with `add_special` 0.
+@export("heme_chat_render")
+pub fn heme_chat_render(model: u64, messages_json: [u8], add_generation_prompt: u32, mut err: [u8]) -> u64 {
+    chat_render(model, messages_json, add_generation_prompt) catch {
+        ApiError { message } => {
+            set_error(mut err, message)
+            0
+        }
+    }
+}
+
+fn logits_with(m: Model, ids: [u64], all_positions: u32) -> u64 needs { std.tasks.Tasks } fails { ApiError } {
+    check_ids(m, ids)?
+    let batch: Vec<heme.Session> = [heme.Session.new(ids)]
+    let wanted: Vec<u64> = [if all_positions != 0 { ids.len() } else { 1 }]
+    give_floats(m.engine.forward_rows(mut batch, wanted.view_of()))?
+}
+
+fn logits_on(handle: u64, ids: [u64], all_positions: u32) -> u64 needs { std.tasks.Tasks } fails { ApiError } {
+    let .Some(m) = std.hot.try_box_take<Model>(handle) else { fail wrong_handle("model") }
+    let out = try logits_with(m, ids, all_positions)
+    let _ = std.hot.try_box_put<Model>(handle, move m)
+    out?
+}
+
+/// A float buffer: `[vocab]` after the last token, or `[tokens, vocab]`.
+@export("heme_logits")
+pub fn heme_logits(model: u64, ids: [u64], all_positions: u32, mut err: [u8]) -> u64 {
+    provide { std.tasks.PoolTasks } {
+        logits_on(model, ids, all_positions) catch {
+            ApiError { message } => {
+                set_error(mut err, message)
+                0
+            }
+        }
+    }
+}
+
+fn start(handle: u64, ids: [u64], seed: u64) -> u64 fails { ApiError } {
+    let .Some(m) = std.hot.try_box_take<Model>(handle) else { fail wrong_handle("model") }
+    let checked = try check_ids(m, ids)
+    let _ = std.hot.try_box_put<Model>(handle, move m)
+    checked?
+    store(Chat { model: handle, session: heme.Session.new(ids), rng: heme.Rng.new(seed) })?
+}
+
+/// A session starting from a prompt. Free it before or after its model.
+@export("heme_session_new")
+pub fn heme_session_new(model: u64, ids: [u64], seed: u64, mut err: [u8]) -> u64 {
+    start(model, ids, seed) catch {
+        ApiError { message } => {
+            set_error(mut err, message)
+            0
+        }
+    }
+}
+
+/// Appends up to `count` tokens and returns the new ones.
+fn advance(m: Model, mut chat: Chat, count: u64, options: heme.Sampling, speculate: u32, mut stopped: u32) -> Vec<u64>
+    needs { std.tasks.Tasks } {
+    let before = chat.session.tokens.len()
+    let done = if speculate != 0 {
+        m.engine.generate_speculative(mut chat.session, count, options, m.stop.view_of(), mut chat.rng)
+    } else {
+        m.engine.generate(mut chat.session, count, options, m.stop.view_of(), mut chat.rng)
+    }
+    stopped = if done { 1 } else { 0 }
+    let out: Vec<u64> = []
+    for i in before..chat.session.tokens.len() { out.push(chat.session.tokens[i]) }
+    out
+}
+
+fn step(handle: u64, count: u64, options: Sampling, speculate: u32, mut stopped: u32) -> u64
+    needs { std.tasks.Tasks } fails { ApiError } {
+    let chosen = sampling(options)?
+    let .Some(chat) = std.hot.try_box_take<Chat>(handle) else { fail wrong_handle("session") }
+    let model = chat.model
+    let .Some(m) = std.hot.try_box_take<Model>(model) else {
+        let _ = std.hot.try_box_put<Chat>(handle, move chat)
+        fail wrong_handle("session's model")
+    }
+    let made = advance(m, mut chat, count, chosen, speculate, mut stopped)
+    let _ = std.hot.try_box_put<Model>(model, move m)
+    let _ = std.hot.try_box_put<Chat>(handle, move chat)
+    give_ids(move made)?
+}
+
+/// Returns an ids buffer of the new tokens (empty once the context is full).
+/// `stopped` becomes 1 if a stop token ended it.
+@export("heme_session_generate")
+pub fn heme_session_generate(session: u64, count: u64, options: Sampling, speculate: u32, mut stopped: u32,
+    mut err: [u8]) -> u64 {
+    provide { std.tasks.PoolTasks } {
+        step(session, count, options, speculate, mut stopped) catch {
+            ApiError { message } => {
+                set_error(mut err, message)
+                0
+            }
+        }
+    }
+}
+
+@export("heme_session_free")
+pub fn heme_session_free(session: u64) -> i32 {
+    if std.hot.try_box_drop<Chat>(session) { 1 } else { 0 }
+}
+
+fn continue_text(m: Model, t: heme.Tokenizer, prompt: str, count: u64, options: heme.Sampling, seed: u64) -> u64
+    needs { std.tasks.Tasks } fails { ApiError } {
+    let ids = t.encode(prompt)
+    check_ids(m, ids.view_of())?
+    let session = heme.Session.new(ids.view_of())
+    let rng = heme.Rng.new(seed)
+    let _stopped = m.engine.generate(mut session, count, options, m.stop.view_of(), mut rng)
+    let made: Vec<u64> = []
+    for i in ids.len()..session.tokens.len() { made.push(session.tokens[i]) }
+    give_bytes(t.decode_text(made.view_of()))?
+}
+
+fn complete(m: Model, prompt: str, count: u64, options: heme.Sampling, seed: u64) -> u64
+    needs { std.tasks.Tasks } fails { ApiError } {
+    match m.tokenizer {
+        .Some(t) => continue_text(m, t, prompt, count, options, seed)?
+        .None => fail no_tokenizer()
+    }
+}
+
+fn generate_on(handle: u64, prompt: [u8], count: u64, options: Sampling, seed: u64) -> u64
+    needs { std.tasks.Tasks } fails { ApiError } {
+    let chosen = sampling(options)?
+    let words = text(prompt, "prompt")?
+    let .Some(m) = std.hot.try_box_take<Model>(handle) else { fail wrong_handle("model") }
+    let out = try complete(m, words, count, chosen, seed)
+    let _ = std.hot.try_box_put<Model>(handle, move m)
+    out?
+}
+
+/// Text in, continuation out (a bytes buffer, without the prompt).
+@export("heme_generate_text")
+pub fn heme_generate_text(model: u64, prompt: [u8], count: u64, options: Sampling, seed: u64, mut err: [u8])
+    -> u64 {
+    provide { std.tasks.PoolTasks } {
+        generate_on(model, prompt, count, options, seed) catch {
+            ApiError { message } => {
+                set_error(mut err, message)
+                0
+            }
+        }
+    }
+}

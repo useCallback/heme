@@ -1,0 +1,64 @@
+name: bindings
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+permissions:
+  contents: read
+
+env:
+  BLOOD_VERSION: "0.0.28"
+
+jobs:
+  linux:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v5
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+      - uses: actions/setup-dotnet@v4
+        with:
+          dotnet-version: "8.0.x"
+      - uses: r-lib/actions/setup-r@v2
+        with:
+          use-public-rspm: true
+      - name: Install Blood
+        run: |
+          file="blood-${BLOOD_VERSION}-linux-x86_64.tar.gz"
+          curl -fsSLO "https://github.com/anomalyco/blood/releases/download/v${BLOOD_VERSION}/${file}"
+          echo "6722f48ec0407017595c0539682077132385607710f1657e3766884a6483365b  ${file}" | sha256sum -c
+          mkdir -p "$RUNNER_TEMP/blood"
+          tar -xzf "$file" -C "$RUNNER_TEMP/blood"
+          blood="$(find "$RUNNER_TEMP/blood" -type f -name blood | head -1)"
+          dirname "$blood" >> "$GITHUB_PATH"
+          rm "$file"
+      - name: Build the library and a tiny model
+        run: |
+          blood build heme_capi --emit cdylib --emit-header build/heme.h -o build/libheme_c.so
+          diff --strip-trailing-cr capi/heme.h build/heme.h
+          blood build heme_cli.main -o build/heme
+          ./build/heme train README.md build/tiny 20
+          echo "HEME_LIB=$PWD/build/libheme_c.so" >> "$GITHUB_ENV"
+          echo "HEME_MODEL=$PWD/build/tiny" >> "$GITHUB_ENV"
+      - name: C
+        run: |
+          cc -Wall -Wextra capi/example.c -Icapi -Lbuild -lheme_c -Wl,-rpath,'$ORIGIN' -o build/example
+          ./build/example build/tiny "The "
+      - name: Python
+        run: python3 bindings/python/tests/test_heme.py
+      - name: Node.js
+        working-directory: bindings/node
+        run: |
+          npm ci
+          npm test
+      - name: C#
+        run: LD_LIBRARY_PATH="$PWD/build" dotnet run --project bindings/csharp/Heme.Tests -- "$HEME_MODEL"
+      - name: R
+        run: |
+          Rscript -e 'install.packages("jsonlite")'
+          R CMD INSTALL bindings/r/heme
+          Rscript bindings/r/heme/tests/heme.R

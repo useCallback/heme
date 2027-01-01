@@ -1,0 +1,123 @@
+namespace heme_capi
+
+// Fine-tuning a model directory on a text or .jsonl file, in one call.
+
+const MODEL_FILES: [str; 8] = ["config.json", "generation_config.json", "tokenizer.json", "tokenizer_config.json",
+    "special_tokens_map.json", "vocab.json", "merges.txt", "tokenizer.model"]
+
+/// `heme_finetune_t`.
+@repr(C)
+@derive(Copy)
+pub struct Finetune {
+    pub steps: u64
+    pub batch_size: u64
+    /// 0 trains every weight; otherwise writes a PEFT LoRA adapter.
+    pub lora_rank: u64
+    pub seed: u64
+    pub learning_rate: f32
+}
+
+fn read_data(path: str, tokenizer: heme.Tokenizer, length: u64, eos: Option<u64>) -> heme.Dataset
+    needs { std.sys.Fs } fails { ApiError } {
+    let data = try {
+        let source = std.sys.decode_utf8_lossy(std.sys.Fs.read(path)?)
+        if path.ends_with(".jsonl") {
+            heme.Dataset.from_jsonl(source, tokenizer, length, eos)?
+        } else {
+            let tokens = tokenizer.encode(source)
+            heme.Dataset.from_tokens(tokens.view_of(), length)
+        }
+    } catch {
+        heme.FormatError { message } => { fail ApiError { message } }
+        std.sys.IoError { .. } => { fail ApiError { message: "cannot read $path" } }
+    }
+    data
+}
+
+fn write_trained(out: str, source: str, model: heme.CausalLm) needs { std.sys.Fs } fails { ApiError } {
+    let _ = try {
+        heme.save_model(out, model)?
+        // The original files keep what the weights do not say.
+        for name in MODEL_FILES {
+            if std.sys.Fs.exists("$source/$name")? {
+                let _ = std.sys.Fs.copy_file("$source/$name", "$out/$name")?
+            }
+        }
+    } catch {
+        std.sys.IoError { .. } => { fail ApiError { message: "cannot write the model to $out" } }
+    }
+}
+
+fn build_trainer(move model: heme.CausalLm, rank: u64, config: heme.TrainConfig) -> heme.Trainer fails { ApiError } {
+    if rank == 0 { return heme.Trainer.full(move model, config) }
+    let targets = heme.default_lora_targets(model)
+    let trainer = try {
+        heme.Trainer.adapters(move model, heme.LoraConfig { rank, alpha: rank.to_f32(), targets }, config)?
+    } catch {
+        heme.ModelError { message } => { fail ApiError { message } }
+    }
+    trainer
+}
+
+fn train(source: str, data_path: str, out: str, o: Finetune) -> f32
+    needs { std.tasks.Tasks, std.sys.Fs } fails { ApiError } {
+    if o.steps == 0 || o.batch_size == 0 || o.batch_size > 1024 || o.lora_rank > 4096
+        || !(o.learning_rate > 0.0 && o.learning_rate <= 10.0) {
+        fail ApiError { message: "finetune needs steps > 0, batch_size 1..1024, lora_rank <= 4096, learning_rate in 0..10" }
+    }
+    if std.path.normalize(out) == std.path.normalize(source) || present("$out/config.json")?
+        || present("$out/adapter_config.json")? {
+        fail ApiError { message: "the output directory must not already hold a model" }
+    }
+    let model = read_model(source)?
+    let vocab = model.vocab()
+    let context = model.context()
+    let length = if context < 256 { context } else { 256 }
+    let tokenizer = read_tokenizer("$source/tokenizer.json")?
+    if tokenizer.tokens.len() > vocab { fail ApiError { message: "the tokenizer does not match the model" } }
+    let stop = read_stop(source)?
+    let eos: Option<u64> = if stop.len() > 0 && stop[0] < vocab { .Some(stop[0]) } else { .None }
+    let data = read_data(data_path, tokenizer, length, eos)?
+    if data.len() == 0 { fail ApiError { message: "the data holds nothing to learn from" } }
+
+    let config = heme.TrainConfig {
+        steps: o.steps, batch_size: o.batch_size, seed: o.seed, lr: o.learning_rate, warmup: o.steps / 20,
+    }
+    let trainer = build_trainer(move model, o.lora_rank, config)?
+    let _ = try { std.sys.Fs.make_dir_all(out)? } catch {
+        std.sys.IoError { .. } => { fail ApiError { message: "cannot create $out" } }
+    }
+    let loss: f32 = 0.0
+    while trainer.step < o.steps { loss = trainer.train_step(data) }
+    if trainer.lora is .Some(lora) {
+        let _ = try { lora.save(trainer.weights, out, source)? } catch {
+            std.sys.IoError { .. } => { fail ApiError { message: "cannot write the adapter to $out" } }
+        }
+    } else {
+        write_trained(out, source, trainer.into_model())?
+    }
+    loss
+}
+
+fn finetune_on(model_dir: [u8], data: [u8], out_dir: [u8], options: Finetune, mut loss: f32) -> i32
+    needs { std.tasks.Tasks, std.sys.Fs } fails { ApiError } {
+    let source = text(model_dir, "model directory")?
+    let corpus = text(data, "data path")?
+    let out = text(out_dir, "output directory")?
+    loss = train(source, corpus, out, options)?
+    1
+}
+
+/// Runs the whole training inside the call. `loss` receives the last loss.
+@export("heme_finetune")
+pub fn heme_finetune(model_dir: [u8], data_path: [u8], out_dir: [u8], options: Finetune, mut loss: f32,
+    mut err: [u8]) -> i32 {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        finetune_on(model_dir, data_path, out_dir, options, mut loss) catch {
+            ApiError { message } => {
+                set_error(mut err, message)
+                0
+            }
+        }
+    }
+}

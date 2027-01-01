@@ -1,0 +1,10 @@
+{
+  "name": "heme",
+  "version": "0.1.0",
+  "description": "Node.js binding for the Heme machine learning library",
+  "main": "index.js",
+  "files": ["index.js"],
+  "engines": { "node": ">=18" },
+  "scripts": { "test": "node --test" },
+  "dependencies": { "koffi": "^2.9.0" }
+}

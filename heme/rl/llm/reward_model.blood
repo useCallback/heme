@@ -1,0 +1,119 @@
+namespace heme
+
+// A reward model learned from preference pairs (Bradley-Terry). The score of a
+// sequence is a learned linear function of the language model's logits at its
+// last token, so the backbone may be fine-tuned whole or through LoRA.
+
+/// The mean of `-ln sigmoid(chosen - rejected)`. Both are `[rows, 1]`.
+pub fn preference_loss(mut g: Graph, better: Var, worse: Var) -> Var needs { std.tasks.Tasks } {
+    let margin = g.sub(better, worse)
+    let turned = g.scale(margin, -1.0)
+    let losses = g.map(turned, .Softplus)
+    g.mean(losses)
+}
+
+@derive(Copy)
+pub struct RewardModelConfig {
+    /// Learning rate of the backbone or its adapters.
+    pub lr: f32 = 0.0001
+    pub head_lr: f32 = 0.01
+    pub weight_decay: f32 = 0.01
+    /// Pairs per update.
+    pub batch_size: u64 = 4
+    /// Largest norm of each gradient; 0 does not clip.
+    pub clip: f32 = 1.0
+    pub seed: u64 = 0
+}
+
+pub struct RewardModel {
+    pub backbone: LmPolicy
+    /// One `[vocabulary, 1]` tensor.
+    pub head: Params
+    pub optimizer: Optimizer
+    pub head_optimizer: Optimizer
+    pub config: RewardModelConfig
+    pub step: u64
+}
+
+pub fn RewardModel.new(move backbone: LmPolicy, config: RewardModelConfig) -> RewardModel {
+    assert config.batch_size > 0
+    let head = Params.new()
+    let _ = head.add("score.weight", Tensor.zeros([backbone.model.vocab(), 1]))
+    let optimizer = Optimizer.new(.AdamW, backbone.weights, config.lr, config.weight_decay)
+    let head_optimizer = Optimizer.new(.AdamW, head, config.head_lr, config.weight_decay)
+    RewardModel { backbone, head, optimizer, head_optimizer, config, step: 0 }
+}
+
+/// Records the scores of `batch`, `[rows, 1]`.
+fn RewardModel.forward(m: RewardModel, mut g: Graph, vars: [Var], head: Var, batch: [Continuation]) -> Var
+    needs { std.tasks.Tasks } {
+    let rows = batch.len()
+    let time: u64 = 0
+    for i in 0..rows { time = std.num.max(time, batch[i].prompt.len() + batch[i].tokens.len()) }
+    let inputs: Vec<u64> = Vec.filled(rows * time, 0)
+    let last = Tensor.zeros([rows, time])
+    for i in 0..rows {
+        let at = i * time
+        for t in 0..batch[i].prompt.len() { inputs[at + t] = batch[i].prompt[t] }
+        let before = at + batch[i].prompt.len()
+        for t in 0..batch[i].tokens.len() { inputs[before + t] = batch[i].tokens[t] }
+        last.data[before + batch[i].tokens.len() - 1] = 1.0
+    }
+    let logits = m.backbone.model.logits(mut g, vars, inputs.view_of(), rows)
+    let every = g.matmul(logits, head)
+    let table = g.reshape(every, [rows, time])
+    masked_row_sums(mut g, table, last)
+}
+
+/// The score of each completion.
+pub fn RewardModel.scores(m: RewardModel, batch: [Continuation]) -> Vec<f32>
+    needs { std.tasks.Tasks } fails { ModelError } {
+    if batch.len() == 0 { return [] }
+    for i in 0..batch.len() { check_completion(m.backbone.model, batch[i], 0)? }
+    let g = Graph.new()
+    let (vars, _) = m.backbone.variables(mut g, false)
+    let head = m.head.freeze(mut g)
+    let out = m.forward(mut g, vars.view_of(), head[0], batch)
+    g.value(out).data.clone()
+}
+
+/// Share of pairs whose preferred side scores higher.
+pub fn RewardModel.accuracy(m: RewardModel, pairs: [PreferencePair]) -> f32
+    needs { std.tasks.Tasks } fails { ModelError } {
+    if pairs.len() == 0 { return 0.0 }
+    let right: u64 = 0
+    for i in 0..pairs.len() {
+        let (better, worse) = pairs[i].sides()
+        let s = m.scores([better, worse])?
+        if s[0] > s[1] { right += 1 }
+    }
+    right.to_f32() / pairs.len().to_f32()
+}
+
+/// One update on the next batch of `pairs`. Returns the loss before it.
+pub fn RewardModel.train_step(mut m: RewardModel, pairs: [PreferencePair]) -> f32
+    needs { std.tasks.Tasks } fails { ModelError } {
+    if pairs.len() == 0 { fail ModelError { message: "no preference pairs" } }
+    let c = m.config
+    let batch = preference_batch(pairs, c.batch_size, c.seed, m.step)
+    for i in 0..batch.len() { check_completion(m.backbone.model, batch[i], 0)? }
+    let rows = batch.len() / 2
+    let g = Graph.new()
+    let (vars, trained) = m.backbone.variables(mut g, true)
+    let head = m.head.bind(mut g)
+    let scores = m.forward(mut g, vars.view_of(), head[0], batch.view_of())
+    let better = g.narrow(scores, 0, 0, rows)
+    let worse = g.narrow(scores, 0, rows, 2 * rows)
+    let loss = preference_loss(mut g, better, worse)
+    g.backward(loss)
+    let grads = g.grads_of(trained.view_of())
+    let head_grads = g.grads_of(head.view_of())
+    if c.clip > 0.0 {
+        let _ = clip_grad_norm(mut grads, c.clip)
+        let _ = clip_grad_norm(mut head_grads, c.clip)
+    }
+    m.optimizer.step(mut m.backbone.weights, grads.view_of())
+    m.head_optimizer.step(mut m.head, head_grads.view_of())
+    m.step += 1
+    g.value(loss).item()
+}

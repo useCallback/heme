@@ -1,0 +1,222 @@
+namespace heme
+
+// Monte Carlo tree search with the PUCT rule of AlphaZero. The tree is an arena
+// of nodes; [[Mcts.select]] walks to a leaf, and the caller judges it.
+
+@derive(Copy)
+pub struct MctsNode {
+    pub parent: u64
+    /// The action that leads here from the parent.
+    pub action: u64
+    pub prior: f32
+    pub visits: u64
+    /// Sum of results, for the player who moved into this node.
+    pub total: f32
+    pub first_child: u64
+    /// 0 for a leaf.
+    pub children: u64
+}
+
+/// One search tree. Node 0 is the position searched from.
+pub struct Mcts {
+    pub nodes: Vec<MctsNode>
+    /// How strongly priors steer exploration.
+    pub c_puct: f32
+}
+
+pub fn Mcts.new(c_puct: f32) -> Mcts {
+    let root = MctsNode { parent: 0, action: 0, prior: 1.0, visits: 0, total: 0.0, first_child: 0, children: 0 }
+    Mcts { nodes: [root], c_puct }
+}
+
+/// Follows the most promising moves from the root, playing them on `game`, which
+/// must be a copy of the root position. Returns the leaf reached.
+pub fn Mcts.select<G: BoardGame + std.Storable>(t: Mcts, mut game: G) -> u64 {
+    let at: u64 = 0
+    while t.nodes[at].children > 0 {
+        let parent = t.nodes[at]
+        let reach = t.c_puct * std.num.max(parent.visits, 1).to_f32().sqrt()
+        let best = parent.first_child
+        let score: f32 = -1000000000.0
+        for i in parent.first_child..(parent.first_child + parent.children) {
+            let n = t.nodes[i]
+            let mean: f32 = if n.visits == 0 { 0.0 } else { n.total / n.visits.to_f32() }
+            let value = mean + reach * n.prior / (1 + n.visits).to_f32()
+            if value > score {
+                score = value
+                best = i
+            }
+        }
+        at = best
+        game.play(t.nodes[at].action)
+    }
+    at
+}
+
+/// Adds a child of `leaf` for every legal move of `game`, the leaf's position.
+pub fn Mcts.expand<G: BoardGame + std.Storable>(mut t: Mcts, leaf: u64, game: G, priors: [f32]) {
+    assert t.nodes[leaf].children == 0
+    let first = t.nodes.len()
+    let count: u64 = 0
+    for a in 0..game.action_count() {
+        if game.legal(a) {
+            t.nodes.push(MctsNode {
+                parent: leaf, action: a, prior: priors[a], visits: 0, total: 0.0, first_child: 0, children: 0,
+            })
+            count += 1
+        }
+    }
+    t.nodes[leaf].first_child = first
+    t.nodes[leaf].children = count
+}
+
+/// Records `value`, the result for the side to move at `leaf`, up to the root.
+pub fn Mcts.backup(mut t: Mcts, leaf: u64, value: f32) {
+    let at = leaf
+    // The player who moved into a node is the opponent of the side to move there.
+    let gain = 0.0 - value
+    while true {
+        t.nodes[at].visits += 1
+        t.nodes[at].total += gain
+        if at == 0 { break }
+        at = t.nodes[at].parent
+        gain = 0.0 - gain
+    }
+}
+
+/// How often each action of the root was tried.
+pub fn Mcts.visits(t: Mcts, actions: u64) -> Vec<u64> {
+    let out: Vec<u64> = Vec.filled(actions, 0)
+    let root = t.nodes[0]
+    for i in root.first_child..(root.first_child + root.children) { out[t.nodes[i].action] = t.nodes[i].visits }
+    out
+}
+
+/// The visit counts as probabilities.
+pub fn Mcts.policy(t: Mcts, actions: u64) -> Vec<f32> {
+    let counts = t.visits(actions)
+    let total: u64 = 0
+    for i in 0..actions { total += counts[i] }
+    let out: Vec<f32> = Vec.filled(actions, 0.0)
+    if total > 0 {
+        for i in 0..actions { out[i] = counts[i].to_f32() / total.to_f32() }
+    }
+    out
+}
+
+fn finished_value(status: GameStatus) -> f32 { if status == .Lost { -1.0 } else { 0.0 } }
+
+/// Gamma(`alpha`, 1), by Marsaglia and Tsang's method.
+fn gamma_draw(alpha: f32, mut rng: Rng) -> f32 {
+    let shape = if alpha < 1.0 { alpha + 1.0 } else { alpha }
+    let d = shape - 1.0 / 3.0
+    let c = 1.0 / (9.0 * d).sqrt()
+    let out: f32 = 0.0
+    while true {
+        let x = rng.normal()
+        let v = 1.0 + c * x
+        if v <= 0.0 { continue }
+        let cube = v * v * v
+        let u = 1.0 - rng.uniform()
+        if std.f32.ln(u) < 0.5 * x * x + d * (1.0 - cube + std.f32.ln(cube)) {
+            out = d * cube
+            break
+        }
+    }
+    if alpha < 1.0 { out *= std.f32.exp(std.f32.ln(1.0 - rng.uniform()) / alpha) }
+    out
+}
+
+/// Mixes Dirichlet(`alpha`) noise into the priors of the root's moves.
+pub fn Mcts.add_noise(mut t: Mcts, alpha: f32, weight: f32, mut rng: Rng) {
+    assert alpha > 0.0
+    let root = t.nodes[0]
+    let noise: Vec<f32> = []
+    let total: f32 = 0.0
+    for _i in 0..root.children {
+        let x = gamma_draw(alpha, mut rng)
+        noise.push(x)
+        total += x
+    }
+    if total <= 0.0 { return }
+    for i in 0..root.children {
+        let at = root.first_child + i
+        t.nodes[at].prior = (1.0 - weight) * t.nodes[at].prior + weight * noise[i] / total
+    }
+}
+
+/// `simulations` rounds of search from `game`, leaves judged by `net`.
+/// `noise` above 0 mixes that share of Dirichlet noise into the root's priors.
+pub fn search_with_net<G: BoardGame + std.Storable>(game: G, net: AzNet, simulations: u64, c_puct: f32, noise: f32, alpha: f32,
+    mut rng: Rng) -> Mcts needs { std.tasks.Tasks } {
+    assert game.status() == .Ongoing
+    let tree = Mcts.new(c_puct)
+    let first = net.judge(game)
+    tree.expand(0, game, first.priors.view_of())
+    if noise > 0.0 { tree.add_noise(alpha, noise, mut rng) }
+    for _s in 0..simulations {
+        let position = game.dup()
+        let leaf = tree.select(mut position)
+        let status = position.status()
+        if status != .Ongoing {
+            tree.backup(leaf, finished_value(status))
+            continue
+        }
+        let judged = net.judge(position)
+        tree.expand(leaf, position, judged.priors.view_of())
+        tree.backup(leaf, judged.value)
+    }
+    tree
+}
+
+/// Search without a network: uniform priors, and a leaf is judged by playing
+/// random moves to the end of the game.
+pub fn search_with_rollouts<G: BoardGame + std.Storable>(game: G, simulations: u64, c_puct: f32, mut rng: Rng) -> Mcts {
+    assert game.status() == .Ongoing
+    let tree = Mcts.new(c_puct)
+    let uniform: Vec<f32> = Vec.filled(game.action_count(), 0.0)
+    for _s in 0..simulations {
+        let position = game.dup()
+        let leaf = tree.select(mut position)
+        let status = position.status()
+        if status != .Ongoing {
+            tree.backup(leaf, finished_value(status))
+            continue
+        }
+        let moves: u64 = 0
+        for a in 0..position.action_count() {
+            if position.legal(a) { moves += 1 }
+        }
+        for a in 0..position.action_count() { uniform[a] = 1.0 / moves.to_f32() }
+        tree.expand(leaf, position, uniform.view_of())
+        // +1 while the side to move is the leaf's.
+        let sign: f32 = 1.0
+        let outcome = status
+        while outcome == .Ongoing {
+            position.play(random_move(position, mut rng))
+            sign = 0.0 - sign
+            outcome = position.status()
+        }
+        tree.backup(leaf, sign * finished_value(outcome))
+    }
+    tree
+}
+
+/// A legal move drawn uniformly.
+pub fn random_move<G: BoardGame + std.Storable>(game: G, mut rng: Rng) -> u64 {
+    let moves: Vec<u64> = []
+    for a in 0..game.action_count() {
+        if game.legal(a) { moves.push(a) }
+    }
+    assert moves.len() > 0
+    moves[rng.below(moves.len())]
+}
+
+/// The first action with the largest count.
+fn most_visited(counts: [u64]) -> u64 {
+    let best: u64 = 0
+    for i in 1..counts.len() {
+        if counts[i] > counts[best] { best = i }
+    }
+    best
+}

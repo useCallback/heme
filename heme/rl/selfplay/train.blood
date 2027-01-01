@@ -1,0 +1,228 @@
+namespace heme
+
+// AlphaZero (Silver et al. 2018): play games against oneself with tree search,
+// then fit the network to the moves the search chose and to who won.
+
+@derive(Copy)
+pub struct AlphaZeroConfig {
+    pub simulations: u64 = 32
+    /// Games generated per iteration, in parallel.
+    pub games: u64 = 16
+    /// Of those, games against a member of the league once it has one.
+    pub league_games: u64 = 0
+    /// Gradient steps per iteration.
+    pub steps: u64 = 32
+    pub batch_size: u64 = 32
+    pub lr: f32 = 0.005
+    pub weight_decay: f32 = 0.0001
+    /// Positions kept for training; the oldest are replaced.
+    pub buffer: u64 = 4000
+    pub c_puct: f32 = 1.5
+    /// Share of Dirichlet noise in the root's priors.
+    pub noise: f32 = 0.25
+    pub noise_alpha: f32 = 1.0
+    /// Moves drawn from the visit counts; later ones take the most visited.
+    pub sampled_moves: u64 = 4
+}
+
+/// One searched position.
+pub struct GameSample {
+    pub features: Vec<f32>
+    /// The search's move distribution.
+    pub policy: Vec<f32>
+    /// 1 for legal moves.
+    pub legal: Vec<f32>
+    /// The game's result for the side to move here.
+    pub outcome: f32
+}
+
+/// One game's positions and the learner's score in it.
+pub struct GameRecord {
+    pub samples: Vec<GameSample>
+    /// 1, 0.5 or 0 for the learner.
+    pub score: f32
+}
+
+/// Plays one game with search. Against an `opponent` the learner takes side
+/// `side` (0 moves first) and only its positions are kept; without one it plays
+/// both sides.
+pub fn self_play_game<G: BoardGame + std.Storable>(start: G, net: AzNet, opponent: Option<view Agent>, side: u64,
+    config: AlphaZeroConfig, mut rng: Rng) -> GameRecord needs { std.tasks.Tasks } {
+    let game = start.dup()
+    let samples: Vec<GameSample> = []
+    let movers: Vec<u64> = []
+    let turn: u64 = 0
+    let actions = game.action_count()
+    while game.status() == .Ongoing {
+        let learner = opponent.is_none() || turn % 2 == side
+        let chosen: u64 = 0
+        if learner {
+            let tree = search_with_net(game, net, config.simulations, config.c_puct, config.noise,
+                config.noise_alpha, mut rng)
+            let policy = tree.policy(actions)
+            if turn < config.sampled_moves {
+                let target = rng.uniform()
+                let seen: f32 = 0.0
+                for a in 0..actions {
+                    if policy[a] > 0.0 {
+                        chosen = a
+                        seen += policy[a]
+                        if seen > target { break }
+                    }
+                }
+            } else {
+                chosen = most_visited(tree.visits(actions).view_of())
+            }
+            let features: Vec<f32> = []
+            game.features(mut features)
+            let legal: Vec<f32> = Vec.filled(actions, 0.0)
+            for a in 0..actions {
+                if game.legal(a) { legal[a] = 1.0 }
+            }
+            samples.push(GameSample { features, policy, legal, outcome: 0.0 })
+            movers.push(turn % 2)
+        } else {
+            if opponent is .Some(other) { chosen = other.choose(game, mut rng) }
+        }
+        game.play(chosen)
+        turn += 1
+    }
+    // The side to move at the end lost, unless it is a draw.
+    let drawn = game.status() == .Drawn
+    let loser = turn % 2
+    for i in 0..samples.len() {
+        samples[i].outcome = if drawn { 0.0 } else if movers[i] == loser { -1.0 } else { 1.0 }
+    }
+    let score: f32 = if drawn { 0.5 } else if side == loser { 0.0 } else { 1.0 }
+    GameRecord { samples, score }
+}
+
+pub struct AlphaZero {
+    pub net: AzNet
+    pub optimizer: Optimizer
+    pub config: AlphaZeroConfig
+    pub league: League
+    pub buffer: Vec<GameSample>
+    /// Where the next position goes once the buffer is full.
+    pub next: u64
+    pub iteration: u64
+    pub rng: Rng
+}
+
+pub fn AlphaZero.new(move net: AzNet, config: AlphaZeroConfig, seed: u64) -> AlphaZero {
+    assert config.games > 0 && config.league_games <= config.games
+    assert config.batch_size > 0 && config.buffer > 0 && config.simulations > 0
+    let optimizer = Optimizer.new(.AdamW, net.params, config.lr, config.weight_decay)
+    AlphaZero {
+        net, optimizer, config, league: League.new(16), buffer: [], next: 0, iteration: 0, rng: Rng.new(seed),
+    }
+}
+
+/// Adds the current network to the league as a past opponent.
+pub fn AlphaZero.snapshot(mut a: AlphaZero, simulations: u64) {
+    a.league.add(.Network(a.net.dup(), simulations))
+}
+
+/// What one iteration did.
+@derive(Copy)
+pub struct AlphaZeroReport {
+    /// Mean loss of the gradient steps.
+    pub loss: f32
+    /// Positions generated.
+    pub positions: u64
+    /// Results of the league games.
+    pub league: MatchResult
+}
+
+/// A planned game: its seed, the league member faced and the learner's side.
+@derive(Copy)
+struct Fixture {
+    seed: u64
+    opponent: Option<u64>
+    side: u64
+}
+
+/// Generates games in parallel from `start`, rates the league games and fits the
+/// network to the positions in the buffer.
+pub fn AlphaZero.train_iteration<G: BoardGame + std.Storable>(mut a: AlphaZero, start: G) -> AlphaZeroReport
+    needs { std.tasks.Tasks } {
+    let config = a.config
+    let plan: Vec<Fixture> = []
+    for i in 0..config.games {
+        let opponent: Option<u64> = .None
+        if i < config.league_games && a.league.members.len() > 0 { opponent = .Some(a.league.pick(mut a.rng)) }
+        let high = a.rng.next_u32().to_u64() << 32
+        plan.push(Fixture { seed: high | a.rng.next_u32().to_u64(), opponent, side: i % 2 })
+    }
+    // The tasks read the network and the league and change nothing.
+    let records = {
+        let net: view AzNet = a.net
+        let members: [LeagueMember] = a.league.members.view_of()
+        std.tasks.par_map(plan.view_of(), |f: Fixture| -> GameRecord {
+            let rng = Rng.new(f.seed)
+            match f.opponent {
+                .Some(at) => self_play_game(start, net, .Some(members[at].agent), f.side, config, mut rng)
+                .None => self_play_game(start, net, .None, f.side, config, mut rng)
+            }
+        })
+    }
+
+    let league = MatchResult { wins: 0, draws: 0, losses: 0 }
+    let positions: u64 = 0
+    let i: u64 = 0
+    for record in move records {
+        let GameRecord { samples, score } = move record
+        if plan[i].opponent is .Some(at) {
+            a.league.record(at, score)
+            if score > 0.75 { league.wins += 1 } else if score < 0.25 { league.losses += 1 } else { league.draws += 1 }
+        }
+        i += 1
+        for sample in move samples {
+            positions += 1
+            if a.buffer.len() < config.buffer {
+                a.buffer.push(sample)
+            } else {
+                a.buffer[a.next] = sample
+                a.next = (a.next + 1) % config.buffer
+            }
+        }
+    }
+
+    let total: f64 = 0.0
+    for _s in 0..config.steps { total += a.fit_batch().to_f64() }
+    a.iteration += 1
+    let loss = if config.steps == 0 { 0.0 } else { (total / config.steps.to_f64()).to_f32() }
+    AlphaZeroReport { loss, positions, league }
+}
+
+/// One gradient step on positions drawn from the buffer.
+fn AlphaZero.fit_batch(mut a: AlphaZero) -> f32 needs { std.tasks.Tasks } {
+    assert a.buffer.len() > 0
+    let rows = a.config.batch_size
+    let features: Vec<f32> = []
+    let policy: Vec<f32> = []
+    let legal: Vec<f32> = []
+    let outcomes: Vec<f32> = []
+    for _r in 0..rows {
+        let at = a.rng.below(a.buffer.len())
+        for k in 0..a.buffer[at].features.len() { features.push(a.buffer[at].features[k]) }
+        for k in 0..a.buffer[at].policy.len() {
+            policy.push(a.buffer[at].policy[k])
+            legal.push(a.buffer[at].legal[k])
+        }
+        outcomes.push(a.buffer[at].outcome)
+    }
+    let width = features.len() / rows
+    let actions = policy.len() / rows
+    let g = Graph.new()
+    let vars = a.net.params.bind(mut g)
+    let x = g.input(Tensor.from_vec([rows, width], features))
+    let (logits, values) = a.net.forward(mut g, vars.view_of(), x)
+    let loss = alphazero_loss(mut g, logits, values, Tensor.from_vec([rows, actions], policy),
+        Tensor.from_vec([rows, actions], legal), Tensor.from_vec([rows, 1], outcomes))
+    g.backward(loss)
+    let grads = g.grads_of(vars.view_of())
+    let _ = clip_grad_norm(mut grads, 5.0)
+    a.optimizer.step(mut a.net.params, grads.view_of())
+    g.value(loss).item()
+}

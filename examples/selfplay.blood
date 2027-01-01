@@ -1,0 +1,47 @@
+namespace heme_examples.selfplay
+
+// AlphaZero learns a board game from self-play.
+//
+//     blood run heme_examples.selfplay.main
+//
+// Tic-tac-toe, then a short run of Connect Four against a pool of its own past
+// networks. Each line reports the training loss and the learner's Elo rating in
+// that pool; the last lines are matches against a random player.
+
+pub fn main() -> u8 needs { std.sys.Stdio } {
+    provide { std.tasks.PoolTasks } { run() }
+}
+
+fn run() -> u8 needs { std.tasks.Tasks, std.sys.Stdio } {
+    try {
+        std.sys.Stdio.write_out("tic-tac-toe\n")?
+        train(heme.TicTacToe.new(), [64, 64], 40, 16)?
+        std.sys.Stdio.write_out("connect four\n")?
+        train(heme.ConnectFour.new(), [128, 128], 30, 16)?
+    } catch {
+        std.sys.IoError { .. } => return 1
+    }
+    0
+}
+
+fn train<G: heme.BoardGame + std.Storable>(start: G, hidden: [u64], iterations: u64, games: u64)
+    needs { std.tasks.Tasks, std.sys.Stdio } fails { std.sys.IoError } {
+    let net = heme.AzNet.for_game(start, hidden, 1)
+    let trainer = heme.AlphaZero.new(move net,
+        .{ simulations: 48, games, league_games: games / 4, steps: 60, lr: 0.01, buffer: 8000 }, 7)
+    trainer.snapshot(0)
+    for i in 0..iterations {
+        let report = trainer.train_iteration(start)
+        if i % 5 == 4 {
+            trainer.snapshot(0)
+            std.sys.Stdio.write_out("iteration ${i + 1} loss ${report.loss} rating ${trainer.league.rating}\n")?
+        }
+    }
+    let policy: heme.Agent = .Network(trainer.net.dup(), 0)
+    let searching: heme.Agent = .Network(trainer.net.dup(), 100)
+    let alone = heme.play_series(start, policy, .Random, 200, 11)
+    let with_search = heme.play_series(start, searching, .Random, 100, 12)
+    std.sys.Stdio.write_out("policy alone against random: ${alone.wins} won ${alone.draws} drawn ${alone.losses} lost\n")?
+    std.sys.Stdio.write_out(
+        "with search against random: ${with_search.wins} won ${with_search.draws} drawn ${with_search.losses} lost\n")?
+}

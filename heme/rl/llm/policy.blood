@@ -1,0 +1,186 @@
+namespace heme
+
+// A causal language model as a reinforcement learning policy: all of its weights
+// or LoRA adapters are trained, and the log probabilities of given completions
+// can be recorded with gradients.
+
+/// A prompt and a continuation of it.
+pub struct Continuation {
+    pub prompt: Vec<u64>
+    pub tokens: Vec<u64>
+}
+
+pub fn Continuation.dup(c: Continuation) -> Continuation {
+    Continuation { prompt: c.prompt.clone(), tokens: c.tokens.clone() }
+}
+
+/// With LoRA, `frozen` holds the model's weights and `weights` the adapters;
+/// without, `weights` holds the model's and `frozen` is empty. `model` keeps the
+/// architecture only.
+pub struct LmPolicy {
+    pub model: CausalLm
+    pub frozen: Params
+    pub weights: Params
+    pub lora: Option<Lora>
+}
+
+/// Trains every weight of `model`.
+pub fn LmPolicy.full(move model: CausalLm) -> LmPolicy {
+    let (shell, weights) = model.take_params()
+    LmPolicy { model: shell, frozen: Params.new(), weights, lora: .None }
+}
+
+/// Trains new adapters on `model`, leaving its weights as they are.
+pub fn LmPolicy.adapters(move model: CausalLm, move config: LoraConfig, seed: u64) -> LmPolicy
+    fails { ModelError } {
+    let (shell, frozen) = model.take_params()
+    let (lora, weights) = Lora.inject(shell, frozen, move config, seed)?
+    LmPolicy { model: shell, frozen, weights, lora: .Some(lora) }
+}
+
+fn copy_params(p: Params) -> Params {
+    let out = Params.new()
+    for i in 0..p.tensors.len() { let _ = out.add(p.names[i].clone(), p.tensors[i].dup()) }
+    out
+}
+
+/// A copy of the model as it is now, with any adapters merged into its weights.
+pub fn LmPolicy.snapshot(p: LmPolicy) -> CausalLm needs { std.tasks.Tasks } {
+    let weights = match p.lora {
+        .Some(lora) => {
+            let merged = copy_params(p.frozen)
+            lora.merge(p.weights, mut merged)
+            merged
+        }
+        .None => copy_params(p.weights)
+    }
+    p.model.dup().with_params(weights)
+}
+
+/// Records the model's weights in `g`. Returns the variables the forward pass
+/// uses and, among them or beside them, the trained ones.
+fn LmPolicy.variables(p: LmPolicy, mut g: Graph, train: bool) -> (Vec<Var>, Vec<Var>) needs { std.tasks.Tasks } {
+    let trained = if train { p.weights.bind(mut g) } else { p.weights.freeze(mut g) }
+    let vars = match p.lora {
+        .Some(lora) => {
+            let base = p.frozen.freeze(mut g)
+            lora.apply(mut g, mut base, trained.view_of())
+            base
+        }
+        .None => trained.clone()
+    }
+    (vars, trained)
+}
+
+/// Refuses sequences the model cannot take. `extra` is how many tokens of the
+/// sequence are never fed to the model.
+fn check_completion(model: CausalLm, c: Continuation, extra: u64) fails { ModelError } {
+    if c.prompt.len() == 0 || c.tokens.len() == 0 {
+        fail ModelError { message: "a prompt and a completion need at least one token each" }
+    }
+    let length = c.prompt.len() + c.tokens.len()
+    if length - extra > model.context() {
+        fail ModelError { message: "a sequence of $length tokens is longer than the model's context" }
+    }
+    let vocab = model.vocab()
+    for i in 0..c.prompt.len() {
+        if c.prompt[i] >= vocab { fail ModelError { message: "a token id is outside the vocabulary" } }
+    }
+    for i in 0..c.tokens.len() {
+        if c.tokens[i] >= vocab { fail ModelError { message: "a token id is outside the vocabulary" } }
+    }
+}
+
+/// Log probabilities of completion tokens: `values` is `[rows, time]`, and
+/// `mask`, of the same shape, holds 1 where a completion token is predicted.
+pub struct TokenLogProbs {
+    pub values: Var
+    pub mask: Tensor
+}
+
+/// Records the forward pass over `batch` and picks the log probability of every
+/// completion token. The completions must pass [[check_completion]].
+fn completion_log_probs(model: CausalLm, mut g: Graph, vars: [Var], batch: [Continuation]) -> TokenLogProbs
+    needs { std.tasks.Tasks } {
+    let rows = batch.len()
+    assert rows > 0
+    let time: u64 = 0
+    for i in 0..rows { time = std.num.max(time, batch[i].prompt.len() + batch[i].tokens.len() - 1) }
+    let inputs: Vec<u64> = Vec.filled(rows * time, 0)
+    let targets: Vec<u64> = Vec.filled(rows * time, 0)
+    let mask = Tensor.zeros([rows, time])
+    for i in 0..rows {
+        let before = batch[i].prompt.len()
+        let length = before + batch[i].tokens.len()
+        for t in 0..(length - 1) {
+            let here = if t < before { batch[i].prompt[t] } else { batch[i].tokens[t - before] }
+            let next = if t + 1 < before { batch[i].prompt[t + 1] } else { batch[i].tokens[t + 1 - before] }
+            inputs[i * time + t] = here
+            targets[i * time + t] = next
+            if t + 1 >= before { mask.data[i * time + t] = 1.0 }
+        }
+    }
+    let logits = model.logits(mut g, vars, inputs.view_of(), rows)
+    let log_probs = g.log_softmax(logits)
+    let picked = chosen(mut g, log_probs, targets.view_of())
+    TokenLogProbs { values: g.reshape(picked, [rows, time]), mask }
+}
+
+/// The sum of each row of `x` where `mask` is 1, as `[rows, 1]`.
+pub fn masked_row_sums(mut g: Graph, x: Var, mask: Tensor) -> Var needs { std.tasks.Tasks } {
+    let keep = g.input(mask.dup())
+    let kept = g.mul(x, keep)
+    let ones = g.input(Tensor.ones([mask.shape[1], 1]))
+    g.matmul(kept, ones)
+}
+
+/// The summed log probability of each completion under the policy.
+pub fn LmPolicy.log_likelihoods(p: LmPolicy, batch: [Continuation]) -> Vec<f32>
+    needs { std.tasks.Tasks } fails { ModelError } {
+    if batch.len() == 0 { return [] }
+    for i in 0..batch.len() { check_completion(p.model, batch[i], 1)? }
+    let g = Graph.new()
+    let (vars, _) = p.variables(mut g, false)
+    let found = completion_log_probs(p.model, mut g, vars.view_of(), batch)
+    let sums = masked_row_sums(mut g, found.values, found.mask)
+    g.value(sums).data.clone()
+}
+
+/// How completions are drawn.
+@derive(Copy)
+pub struct CompletionOptions {
+    pub max_tokens: u64 = 8
+    pub temperature: f32 = 1.0
+    /// A completion ends after this token.
+    pub eos: Option<u64> = Option.None
+}
+
+/// `count` completions for every prompt, in parallel, prompt by prompt. The
+/// result depends only on the arguments.
+pub fn LmPolicy.sample_completions(p: LmPolicy, prompts: [LmTask], count: u64, options: CompletionOptions,
+    seed: u64) -> Vec<Continuation> needs { std.tasks.Tasks } fails { ModelError } {
+    for i in 0..prompts.len() {
+        let probe = Continuation { prompt: prompts[i].prompt.clone(), tokens: [0] }
+        check_completion(p.model, probe, 1)?
+        if prompts[i].prompt.len() + options.max_tokens > p.model.context() + 1 {
+            fail ModelError { message: "a prompt and `max_tokens` exceed the model's context" }
+        }
+    }
+    let model = p.snapshot()
+    let jobs: Vec<u64> = []
+    for i in 0..(prompts.len() * count) { jobs.push(i) }
+    std.tasks.par_map(jobs.view_of(), |job: u64| -> Continuation {
+        let rng = Rng.new(seed.wrapping_add((job + 1).wrapping_mul(0x9e3779b97f4a7c15)))
+        let at = job / count
+        let all = model.generate(prompts[at].prompt.view_of(), options.max_tokens,
+            Sampling { temperature: options.temperature }, mut rng)
+        let tokens: Vec<u64> = []
+        for t in prompts[at].prompt.len()..all.len() {
+            tokens.push(all[t])
+            if options.eos is .Some(end) {
+                if all[t] == end { break }
+            }
+        }
+        Continuation { prompt: prompts[at].prompt.clone(), tokens }
+    })
+}

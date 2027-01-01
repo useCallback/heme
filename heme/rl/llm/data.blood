@@ -1,0 +1,125 @@
+namespace heme
+
+// Preference pairs and prompts from JSON lines. The files are outside input:
+// anything wrong with them is a [[FormatError]] that names the line.
+
+/// Two completions of one prompt, the first preferred.
+pub struct PreferencePair {
+    pub prompt: Vec<u64>
+    pub chosen: Vec<u64>
+    pub rejected: Vec<u64>
+}
+
+fn required_string(root: std.json.Value, key: str, line: u64) -> str fails { FormatError } {
+    let .Some(text) = string_field(root, key) else {
+        fail FormatError { message: "line $line has no string `$key`" }
+    }
+    text
+}
+
+/// The ids of a completion: `text` without the special tokens a prompt gets,
+/// then `eos`.
+fn completion_ids(tokenizer: Tokenizer, text: str, eos: Option<u64>, line: u64) -> Vec<u64> fails { FormatError } {
+    let ids = tokenizer.encode_raw(text)
+    if eos is .Some(id) { ids.push(id) }
+    if ids.len() == 0 { fail FormatError { message: "line $line has an empty completion" } }
+    ids
+}
+
+fn parse_line(text: str, line: u64) -> std.json.Value fails { FormatError } {
+    std.json.Value.parse(text) catch {
+        std.json.Bad { .. } => { fail FormatError { message: "line $line is not valid JSON" } }
+    }
+}
+
+fn prompt_ids(root: std.json.Value, tokenizer: Tokenizer, line: u64) -> Vec<u64> fails { FormatError } {
+    let text = required_string(root, "prompt", line)?
+    let ids = tokenizer.encode(text)
+    if ids.len() == 0 { fail FormatError { message: "line $line has an empty prompt" } }
+    ids
+}
+
+fn check_length(length: u64, context: u64, line: u64) fails { FormatError } {
+    // Cutting one side of a pair would bias the comparison, so nothing is cut.
+    if length > context {
+        fail FormatError { message: "line $line has $length tokens, more than the context of $context" }
+    }
+}
+
+/// Reads `{"prompt": ..., "chosen": ..., "rejected": ...}` lines. `eos`, if
+/// given, ends each completion. Blank lines are skipped.
+pub fn parse_preferences(text: str, tokenizer: Tokenizer, context: u64, eos: Option<u64>) -> Vec<PreferencePair>
+    fails { FormatError } {
+    let out: Vec<PreferencePair> = []
+    let lines = text.lines()
+    for n in 0..lines.len() {
+        if lines[n].trim().is_empty() { continue }
+        let at = n + 1
+        let root = parse_line(lines[n].clone(), at)?
+        let prompt = prompt_ids(root, tokenizer, at)?
+        let chosen_text = required_string(root, "chosen", at)?
+        let rejected_text = required_string(root, "rejected", at)?
+        let better = completion_ids(tokenizer, chosen_text, eos, at)?
+        let worse = completion_ids(tokenizer, rejected_text, eos, at)?
+        check_length(prompt.len() + std.num.max(better.len(), worse.len()), context, at)?
+        out.push(PreferencePair { prompt, chosen: better, rejected: worse })
+    }
+    if out.len() == 0 { fail FormatError { message: "no preference pairs" } }
+    out
+}
+
+/// Reads `{"prompt": ...}` lines, each with an optional `"answer"`.
+pub fn parse_tasks(text: str, tokenizer: Tokenizer, context: u64) -> Vec<LmTask> fails { FormatError } {
+    let out: Vec<LmTask> = []
+    let lines = text.lines()
+    for n in 0..lines.len() {
+        if lines[n].trim().is_empty() { continue }
+        let at = n + 1
+        let root = parse_line(lines[n].clone(), at)?
+        let prompt = prompt_ids(root, tokenizer, at)?
+        check_length(prompt.len(), context, at)?
+        let answer: Vec<u64> = []
+        let present = try { let _ = root.get("answer")?; true } catch { NotFound { .. } => false }
+        if present {
+            let given = required_string(root, "answer", at)?
+            answer = tokenizer.encode_raw(given)
+        }
+        out.push(LmTask { prompt, answer })
+    }
+    if out.len() == 0 { fail FormatError { message: "no prompts" } }
+    out
+}
+
+/// [[parse_preferences]] on a file, which must be UTF-8.
+pub fn load_preferences(path: str, tokenizer: Tokenizer, context: u64, eos: Option<u64>) -> Vec<PreferencePair>
+    needs { std.sys.Fs } fails { std.sys.IoError, FormatError } {
+    let text = std.sys.Fs.read_text(path) catch {
+        std.Malformed { at } => { fail FormatError { message: "$path is not UTF-8 at byte $at" } }
+        _ => ?
+    }
+    parse_preferences(text, tokenizer, context, eos)?
+}
+
+/// The prompt with its preferred completion, and with the other one.
+fn PreferencePair.sides(p: PreferencePair) -> (Continuation, Continuation) {
+    (Continuation { prompt: p.prompt.clone(), tokens: p.chosen.clone() },
+        Continuation { prompt: p.prompt.clone(), tokens: p.rejected.clone() })
+}
+
+/// The preferred sides of batch number `step`, then the other sides. Pairs are
+/// drawn in an order fixed by the seed, reshuffled every epoch.
+fn preference_batch(pairs: [PreferencePair], size: u64, seed: u64, step: u64) -> Vec<Continuation> {
+    let count = std.num.min(size, pairs.len())
+    let per_epoch = pairs.len() / count
+    let order = epoch_order(pairs.len(), seed, step / per_epoch)
+    let start = (step % per_epoch) * count
+    let better: Vec<Continuation> = []
+    let worse: Vec<Continuation> = []
+    for i in start..(start + count) {
+        let (a, b) = pairs[order[i]].sides()
+        better.push(a)
+        worse.push(b)
+    }
+    for c in move worse { better.push(c) }
+    better
+}

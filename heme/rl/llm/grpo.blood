@@ -1,0 +1,177 @@
+namespace heme
+
+// Group relative policy optimization (Shao et al. 2024): several completions per
+// prompt, each judged against its group, with a clipped probability ratio and a
+// penalty for leaving the reference model. The loss is TRL's `GRPOTrainer`'s.
+
+/// `(r - mean) / (std + eps)` within each group of `size` consecutive rewards,
+/// with the sample standard deviation, as `torch.std` computes it.
+pub fn group_advantages(rewards: [f32], size: u64, eps: f32) -> Vec<f32> {
+    assert size > 1 && rewards.len() % size == 0
+    let out: Vec<f32> = Vec.filled(rewards.len(), 0.0)
+    for group in 0..(rewards.len() / size) {
+        let at = group * size
+        let mean: f64 = 0.0
+        for i in 0..size { mean += rewards[at + i].to_f64() }
+        mean /= size.to_f64()
+        let spread: f64 = 0.0
+        for i in 0..size {
+            let d = rewards[at + i].to_f64() - mean
+            spread += d * d
+        }
+        let deviation = (spread / (size - 1).to_f64()).sqrt()
+        for i in 0..size {
+            out[at + i] = ((rewards[at + i].to_f64() - mean) / (deviation + eps.to_f64())).to_f32()
+        }
+    }
+    out
+}
+
+/// The loss over completions. `log_probs`, `old` and `reference` are per token,
+/// `[rows, time]`; `mask` is 1 on completion tokens, at least one in every row;
+/// `advantages` holds one value per row. A row's loss is the mean over its
+/// tokens, and the result the mean over rows.
+pub fn grpo_loss(mut g: Graph, log_probs: Var, move old: Tensor, move reference: Tensor, mask: Tensor,
+    move advantages: Vec<f32>, clip: f32, kl_weight: f32) -> Var needs { std.tasks.Tasks } {
+    let rows = mask.shape[0]
+    let time = mask.shape[1]
+    assert advantages.len() == rows
+    let shares = Tensor.zeros([rows, 1])
+    for i in 0..rows {
+        let length: f32 = 0.0
+        for t in 0..time { length += mask.data[i * time + t] }
+        assert length > 0.0
+        shares.data[i] = 1.0 / (length * rows.to_f32())
+    }
+    let before = g.input(old)
+    let difference = g.sub(log_probs, before)
+    // Padding must not overflow the exponential.
+    let keep = g.input(mask.dup())
+    let masked = g.mul(difference, keep)
+    let ratio = g.exp(masked)
+    let low = g.input(Tensor.scalar(1.0 - clip))
+    let high = g.input(Tensor.scalar(1.0 + clip))
+    let floored = g.zip(ratio, low, .Max)
+    let clipped = g.zip(floored, high, .Min)
+    let gain = g.input(column(move advantages))
+    let plain = g.mul(ratio, gain)
+    let bounded = g.mul(clipped, gain)
+    let surrogate = g.zip(plain, bounded, .Min)
+    // An estimate of KL(policy || reference) per token: exp(d) - d - 1.
+    let anchor = g.input(reference)
+    let away = g.sub(anchor, log_probs)
+    let d = g.mul(away, keep)
+    let grown = g.exp(d)
+    let excess = g.sub(grown, d)
+    let one = g.input(Tensor.scalar(1.0))
+    let kl = g.sub(excess, one)
+    let penalty = g.scale(kl, kl_weight)
+    let loss = g.sub(penalty, surrogate)
+    let sums = masked_row_sums(mut g, loss, mask)
+    let weights = g.input(shares)
+    let weighted = g.mul(sums, weights)
+    g.sum(weighted)
+}
+
+@derive(Copy)
+pub struct GrpoConfig {
+    /// Completions per prompt.
+    pub group: u64 = 8
+    pub max_tokens: u64 = 8
+    pub temperature: f32 = 1.0
+    pub eos: Option<u64> = Option.None
+    pub lr: f32 = 0.0001
+    pub weight_decay: f32 = 0.0
+    /// How far the probability ratio may move from 1.
+    pub clip: f32 = 0.2
+    pub kl_weight: f32 = 0.01
+    /// Gradient steps on each set of completions.
+    pub epochs: u64 = 1
+    /// Largest norm of the joint gradient; 0 does not clip.
+    pub max_grad_norm: f32 = 1.0
+    pub eps: f32 = 0.0001
+    pub seed: u64 = 0
+}
+
+pub struct GrpoTrainer {
+    pub policy: LmPolicy
+    /// The model as it was when training started.
+    pub reference: LmPolicy
+    pub optimizer: Optimizer
+    pub config: GrpoConfig
+    pub step: u64
+}
+
+pub fn GrpoTrainer.new(move policy: LmPolicy, config: GrpoConfig) -> GrpoTrainer needs { std.tasks.Tasks } {
+    assert config.group > 1 && config.max_tokens > 0
+    let reference = LmPolicy.full(policy.snapshot())
+    let optimizer = Optimizer.new(.AdamW, policy.weights, config.lr, config.weight_decay)
+    GrpoTrainer { policy, reference, optimizer, config, step: 0 }
+}
+
+/// `group` completions for every task, task by task.
+pub fn GrpoTrainer.sample(t: GrpoTrainer, tasks: [LmTask]) -> Vec<Continuation>
+    needs { std.tasks.Tasks } fails { ModelError } {
+    let c = t.config
+    let options = CompletionOptions { max_tokens: c.max_tokens, temperature: c.temperature, eos: c.eos }
+    let seed = c.seed.wrapping_add(t.step.wrapping_mul(0xd1b54a32d192ed03))
+    t.policy.sample_completions(tasks, c.group, options, seed)?
+}
+
+@derive(Copy)
+pub struct GrpoReport {
+    /// Loss of the last gradient step.
+    pub loss: f32
+    pub mean_reward: f32
+}
+
+/// Learns from completions as [[GrpoTrainer.sample]] returns them and their
+/// rewards, whatever judged them: rules, a reward model or a person.
+pub fn GrpoTrainer.update(mut t: GrpoTrainer, completions: [Continuation], rewards: [f32]) -> GrpoReport
+    needs { std.tasks.Tasks } fails { ModelError } {
+    let c = t.config
+    if completions.len() == 0 || completions.len() % c.group != 0 || rewards.len() != completions.len() {
+        fail ModelError { message: "expected whole groups of completions and one reward for each" }
+    }
+    let mean: f64 = 0.0
+    for i in 0..rewards.len() {
+        if !(rewards[i] - rewards[i] == 0.0) { fail ModelError { message: "a reward is not finite" } }
+        mean += rewards[i].to_f64()
+    }
+    for i in 0..completions.len() { check_completion(t.policy.model, completions[i], 1)? }
+    let advantages = group_advantages(rewards, c.group, c.eps)
+
+    let h = Graph.new()
+    let (fixed, _) = t.reference.variables(mut h, false)
+    let anchored = completion_log_probs(t.reference.model, mut h, fixed.view_of(), completions)
+    let reference = h.value(anchored.values).dup()
+
+    let old = Tensor.zeros([0])
+    let loss_value: f32 = 0.0
+    for epoch in 0..c.epochs {
+        let g = Graph.new()
+        let (vars, trained) = t.policy.variables(mut g, true)
+        let found = completion_log_probs(t.policy.model, mut g, vars.view_of(), completions)
+        if epoch == 0 { old = g.value(found.values).dup() }
+        let loss = grpo_loss(mut g, found.values, old.dup(), reference.dup(), found.mask, advantages.clone(),
+            c.clip, c.kl_weight)
+        loss_value = g.value(loss).item()
+        g.backward(loss)
+        let grads = g.grads_of(trained.view_of())
+        if c.max_grad_norm > 0.0 { let _ = clip_grad_norm(mut grads, c.max_grad_norm) }
+        t.optimizer.step(mut t.policy.weights, grads.view_of())
+    }
+    t.step += 1
+    GrpoReport { loss: loss_value, mean_reward: (mean / rewards.len().to_f64()).to_f32() }
+}
+
+/// Samples, scores with `reward` and updates.
+pub fn GrpoTrainer.train_step<R: Reward>(mut t: GrpoTrainer, tasks: [LmTask], reward: R) -> GrpoReport
+    needs { std.tasks.Tasks } fails { ModelError } {
+    let completions = t.sample(tasks)?
+    let rewards: Vec<f32> = []
+    for i in 0..completions.len() {
+        rewards.push(reward.score(tasks[i / t.config.group], completions[i].tokens.view_of()))
+    }
+    t.update(completions.view_of(), rewards.view_of())?
+}

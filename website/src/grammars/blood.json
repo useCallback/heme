@@ -1,0 +1,30 @@
+{
+  "name": "blood",
+  "scopeName": "source.blood",
+  "patterns": [
+    { "include": "#comments" },
+    { "name": "string.quoted.double.blood", "begin": "\"", "end": "\"", "patterns": [
+      { "name": "constant.character.escape.blood", "match": "\\\\." },
+      { "name": "variable.other.interpolated.blood", "match": "\\$\\{[^}]*\\}|\\$[A-Za-z_]\\w*" }
+    ] },
+    { "name": "string.quoted.single.blood", "match": "'(\\\\.|[^'\\\\])'" },
+    { "name": "meta.attribute.blood", "match": "@[A-Za-z_]\\w*" },
+    { "name": "constant.numeric.blood", "match": "\\b(0x[0-9a-fA-F_]+|\\d[\\d_]*(\\.\\d+)?([eE][+-]?\\d+)?)([uif](8|16|32|64|128))?\\b" },
+    { "match": "\\b(fn)\\s+(?:([A-Z]\\w*)(\\.))?([a-z_]\\w*)", "captures": {
+      "1": { "name": "keyword.declaration.blood" }, "2": { "name": "entity.name.type.blood" }, "4": { "name": "entity.name.function.blood" }
+    } },
+    { "name": "keyword.control.blood", "match": "\\b(if|else|for|while|loop|in|match|break|continue|return|try|catch|perform|resume)\\b" },
+    { "name": "keyword.other.blood", "match": "\\b(fn|let|mut|move|ref|struct|enum|trait|impl|effect|handler|handle|with|provide|needs|fails|pub|use|mod|namespace|const|static|type|where|region|test|recur|extern|unsafe)\\b" },
+    { "name": "constant.language.blood", "match": "\\b(true|false|None|Some|Ok|Err)\\b" },
+    { "name": "support.type.primitive.blood", "match": "\\b(bool|char|str|u8|u16|u32|u64|u128|i8|i16|i32|i64|i128|f32|f64|usize|isize)\\b" },
+    { "name": "entity.name.type.blood", "match": "\\b[A-Z]\\w*\\b" },
+    { "name": "entity.name.function.blood", "match": "\\b[a-z_]\\w*(?=\\()" },
+    { "name": "keyword.operator.blood", "match": "->|=>|\\.\\.=?|[-+*/%=!<>&|^?]+" }
+  ],
+  "repository": {
+    "comments": { "patterns": [
+      { "name": "comment.line.blood", "match": "//.*$" },
+      { "name": "comment.block.blood", "begin": "/\\*", "end": "\\*/" }
+    ] }
+  }
+}

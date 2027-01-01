@@ -51,6 +51,11 @@ the official libraries, data with NumPy and pandas.
 
 ## 🚀 Quick start
 
+**Download** a ready-made `heme` binary for Linux or Windows (x86-64 with AVX2)
+from the [latest release](https://github.com/useCallback/heme/releases/latest).
+Python, Node.js, C# and R packages are there too
+([how to install them](docs/bindings.md)). Or build it yourself:
+
 ```sh
 git clone https://github.com/useCallback/heme && cd heme
 ./scripts/install.sh          # Windows PowerShell: .\scripts\install.ps1

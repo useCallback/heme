@@ -1,0 +1,99 @@
+name: release
+
+# Builds the `heme` command for each platform. A `v*` tag publishes a GitHub
+# release with the archives and their checksums; a manual run only builds them.
+on:
+  push:
+    tags: ["v*"]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+env:
+  BLOOD_VERSION: "0.0.28"
+
+jobs:
+  build:
+    strategy:
+      matrix:
+        include:
+          - os: ubuntu-24.04
+            target: linux-x86_64
+            archive: tar.gz
+            sha: 6722f48ec0407017595c0539682077132385607710f1657e3766884a6483365b
+          - os: windows-2025
+            target: windows-x86_64
+            archive: zip
+            sha: 096ab95093b94792736121437f43f5eed7a240d14030196c126db79dd1f6aa0b
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 30
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - uses: actions/checkout@v5
+      - name: Install Blood
+        env:
+          FILE_SHA: ${{ matrix.sha }}
+          FILE_NAME: blood-0.0.28-${{ matrix.target }}.${{ matrix.archive }}
+        run: |
+          curl -fsSLO "https://github.com/anomalyco/blood/releases/download/v${BLOOD_VERSION}/${FILE_NAME}"
+          echo "${FILE_SHA}  ${FILE_NAME}" | sha256sum -c
+          mkdir -p blood-sdk
+          if [[ "$FILE_NAME" == *.zip ]]; then
+            7z x -bso0 -oblood-sdk "$FILE_NAME"
+            cygpath -w "$PWD/blood-sdk/bin" >> "$GITHUB_PATH"
+            echo 'BLOOD_CC=C:\Program Files\LLVM\bin\clang.exe' >> "$GITHUB_ENV"
+          else
+            tar -xzf "$FILE_NAME" -C blood-sdk
+            dirname "$(find "$PWD/blood-sdk" -type f -name blood | head -1)" >> "$GITHUB_PATH"
+          fi
+          rm "$FILE_NAME"
+      - name: Build, try and package
+        env:
+          TARGET: ${{ matrix.target }}
+        run: |
+          name="heme-${TARGET}"
+          exe=heme
+          [[ "$TARGET" == windows-* ]] && exe=heme.exe
+          mkdir -p "dist/$name"
+          blood build heme_cli.main -o "dist/$name/$exe"
+          "./dist/$name/$exe" version
+          "./dist/$name/$exe" train README.md build/smoke 5
+          "./dist/$name/$exe" generate build/smoke "Heme" 5
+          cp LICENSE README.md CHANGELOG.md "dist/$name/"
+          cd dist
+          if [[ "$TARGET" == windows-* ]]; then
+            7z a -bso0 "$name.zip" "$name"
+          else
+            tar -czf "$name.tar.gz" "$name"
+          fi
+      - uses: actions/upload-artifact@v4
+        with:
+          name: heme-${{ matrix.target }}
+          path: |
+            dist/*.zip
+            dist/*.tar.gz
+
+  publish:
+    if: startsWith(github.ref, 'refs/tags/v')
+    needs: build
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v5
+      - uses: actions/download-artifact@v4
+        with:
+          path: dist
+          merge-multiple: true
+      - name: Create the release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ github.ref_name }}
+        run: |
+          cd dist
+          sha256sum heme-* > SHA256SUMS.txt
+          gh release create "$TAG" heme-* SHA256SUMS.txt --title "Heme ${TAG#v}" \
+            --generate-notes --verify-tag

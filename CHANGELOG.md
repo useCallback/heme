@@ -2,6 +2,11 @@
 
 ## Unreleased
 
+- Reinforcement learning: Pendulum, MountainCar, bandits, vectorized environments
+  and wrappers; A2C, SAC, TD3 and double, n-step and prioritized DQN; behaviour
+  cloning, DAgger, GAIL, CQL and rewards learned from preferences; V-trace
+  actor-learner training on threads or over TCP. `Ppo.collect` and `Ppo.learn`
+  are public and use a new `Rollout` type.
 - Self-play: a `BoardGame` trait, Tic-tac-toe and Connect Four, MCTS, AlphaZero
   training with parallel game generation, an Elo-rated opponent league and
   evolution strategies.

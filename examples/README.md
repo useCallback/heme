@@ -12,6 +12,10 @@ needs a download or Python.
 | `sampling` | tokenizer, inference engine, sampling settings | [sampling.blood](sampling.blood) |
 | `lora` | fine-tune with LoRA, save a PEFT adapter, merge | [lora.blood](lora.blood) |
 | `rl` | PPO on the cart-pole | [rl.blood](rl.blood) |
+| `rl_pendulum` | SAC on the pendulum, with continuous actions | [rl_pendulum.blood](rl_pendulum.blood) |
+| `rl_distributed` | actor-learner training on threads or over TCP | [rl_distributed.blood](rl_distributed.blood) |
+| `selfplay` | AlphaZero on Tic-tac-toe and Connect Four | [selfplay.blood](selfplay.blood) |
+| `llm_rl` | DPO and GRPO on a tiny language model | [llm_rl.blood](llm_rl.blood) |
 | `dataframe` | CSV, group-by, sort, to tensor | [dataframe.blood](dataframe.blood) |
 
 Files that an example writes go to `build/`. A new example is a file here with

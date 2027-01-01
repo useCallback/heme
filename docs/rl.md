@@ -69,7 +69,7 @@ call `check_actions` before learning from it.
 * `Dagger` lets the learner play while the expert labels what it saw.
 * `Gail` trains a discriminator whose logit replaces the environment's reward
   for a `Ppo` learner. Discrete actions only.
-* `RewardModel` learns a reward from `Preference`s between segments.
+* `StepRewardModel` learns a reward from `Preference`s between segments.
   `simulated_preference` stands in for a person by comparing recorded rewards.
 * Offline: `Dqn.load_data`, then `train_offline`, with `conservative > 0` for
   CQL. The penalty pulls action values towards the data's behaviour, so where

@@ -8,7 +8,7 @@ Blood syntax from Rust: run `blood guide`, `blood guide traps`, `blood guide std
 ```sh
 blood check                                   # fast: types and ownership
 blood lint                                    # must stay clean
-blood test                                    # no Python needed
+blood test --timeout 180  # no Python needed
 blood build heme_cli.main -o build/heme       # .exe on Windows
 blood run heme_examples.autograd.main
 ```

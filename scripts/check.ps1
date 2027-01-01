@@ -15,7 +15,7 @@ try {
     Invoke-Blood lint
     Invoke-Blood test
     if (-not $Quick) {
-        foreach ($name in 'autograd', 'dataframe', 'custom_model', 'sampling', 'lora', 'models', 'rl', 'char_gpt') {
+        foreach ($name in 'autograd', 'dataframe', 'custom_model', 'sampling', 'lora', 'models', 'rl', 'rl_pendulum', 'rl_distributed', 'selfplay', 'llm_rl', 'char_gpt') {
             Write-Output "== example: $name"
             Invoke-Blood run "heme_examples.$name.main"
         }

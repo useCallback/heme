@@ -120,7 +120,7 @@ test "a reward learned from preferences trains the right behaviour" {
             let Transition { state: next, .. } = move t
             state = next
         }
-        let model = RewardModel.new(4, 4, 3)
+        let model = StepRewardModel.new(4, 4, 3)
         for _update in 0..200u64 {
             let batch: Vec<Preference> = []
             for _i in 0..16u64 { batch.push(simulated_preference(data, 8, mut rng)) }

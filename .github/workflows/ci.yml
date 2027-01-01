@@ -30,7 +30,7 @@ jobs:
       - run: blood --version
       - run: blood check
       - run: blood lint
-      - run: blood test
+      - run: blood test --timeout 180
       - name: Build the command and examples
         run: |
           ./scripts/install.sh
@@ -39,6 +39,10 @@ jobs:
           blood run heme_examples.dataframe.main
           blood run heme_examples.models.main
           blood run heme_examples.rl.main
+          blood run heme_examples.rl_pendulum.main
+          blood run heme_examples.rl_distributed.main
+          blood run heme_examples.selfplay.main
+          blood run heme_examples.llm_rl.main
           blood run heme_examples.custom_model.main
           blood run heme_examples.sampling.main
           blood run heme_examples.lora.main
@@ -72,7 +76,7 @@ jobs:
           rm "$file"
       - run: blood --version
       - run: blood check
-      - run: blood test
+      - run: blood test --timeout 180
       - name: Build every program
         shell: pwsh
         run: |

@@ -15,28 +15,28 @@ pub struct Preference {
 
 /// A reward `r(state, action)` whose sums over segments explain the preferences:
 /// `P(first preferred) = sigmoid(sum r(first) - sum r(second))`.
-pub struct RewardModel {
+pub struct StepRewardModel {
     pub net: PolicyNet
     pub optimizer: Optimizer
     pub width: u64
     pub actions: u64
 }
 
-pub fn RewardModel.new(observations: u64, actions: u64, seed: u64) -> RewardModel {
+pub fn StepRewardModel.new(observations: u64, actions: u64, seed: u64) -> StepRewardModel {
     let rng = Rng.new(seed)
     let net = PolicyNet.new([observations + actions, 64, 1], 0.1, mut rng)
     let optimizer = Optimizer.new(.AdamW, net.params, 0.01, 0.01)
-    RewardModel { net, optimizer, width: observations, actions }
+    StepRewardModel { net, optimizer, width: observations, actions }
 }
 
 /// The modelled reward of each step.
-pub fn RewardModel.rewards(m: RewardModel, states: [f32], actions: [u64]) -> Vec<f32> needs { std.tasks.Tasks } {
+pub fn StepRewardModel.rewards(m: StepRewardModel, states: [f32], actions: [u64]) -> Vec<f32> needs { std.tasks.Tasks } {
     let rows = state_actions(states, m.width, actions, m.actions)
     m.net.predict(rows.view_of(), m.width + m.actions).data.clone()
 }
 
 /// One step on a batch of preferences. Returns the cross entropy before it.
-pub fn RewardModel.learn(mut m: RewardModel, batch: [Preference]) -> f32 needs { std.tasks.Tasks } {
+pub fn StepRewardModel.learn(mut m: StepRewardModel, batch: [Preference]) -> f32 needs { std.tasks.Tasks } {
     assert batch.len() > 0
     let states: Vec<f32> = []
     let actions: Vec<u64> = []
@@ -77,7 +77,7 @@ pub fn RewardModel.learn(mut m: RewardModel, batch: [Preference]) -> f32 needs {
 }
 
 /// Replaces a rollout's rewards with the model's, to train on what was learned.
-pub fn RewardModel.relabel(m: RewardModel, mut rollout: Rollout) needs { std.tasks.Tasks } {
+pub fn StepRewardModel.relabel(m: StepRewardModel, mut rollout: Rollout) needs { std.tasks.Tasks } {
     let rewards = m.rewards(rollout.states.view_of(), rollout.actions.view_of())
     for i in 0..rollout.len() { rollout.rewards[i] = rewards[i] }
 }

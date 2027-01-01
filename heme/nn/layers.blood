@@ -31,7 +31,7 @@ pub fn LayerNorm.new(mut p: Params, name: str, width: u64) -> LayerNorm {
     LayerNorm { weight, bias }
 }
 
-pub fn LayerNorm.forward(l: LayerNorm, mut g: Graph, vars: [Var], x: Var) -> Var {
+pub fn LayerNorm.forward(l: LayerNorm, mut g: Graph, vars: [Var], x: Var) -> Var needs { std.tasks.Tasks } {
     g.layer_norm(x, vars[l.weight], vars[l.bias], 0.00001)
 }
 

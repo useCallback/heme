@@ -22,7 +22,7 @@ pub fn AdamW.new(params: Params, lr: f32) -> AdamW {
     AdamW { lr, beta1: 0.9, beta2: 0.999, eps: 0.00000001, weight_decay: 0.01, steps: 0, m, v }
 }
 
-pub fn AdamW.step(mut o: AdamW, mut params: Params, grads: [Tensor]) {
+pub fn AdamW.step(mut o: AdamW, mut params: Params, grads: [Tensor]) needs { std.tasks.Tasks } {
     assert grads.len() == params.tensors.len()
     o.steps += 1
     let t = o.steps.to_f64()
@@ -33,7 +33,7 @@ pub fn AdamW.step(mut o: AdamW, mut params: Params, grads: [Tensor]) {
     for i in 0..params.tensors.len() {
         let n = params.tensors[i].data.len()
         assert grads[i].data.len() == n
-        adam_slices(step, grads[i].data.view_of(), mut o.m[i].data.items.slice_mut(0, n),
+        adam_parallel(step, grads[i].data.view_of(), mut o.m[i].data.items.slice_mut(0, n),
             mut o.v[i].data.items.slice_mut(0, n), mut params.tensors[i].data.items.slice_mut(0, n))
     }
 }

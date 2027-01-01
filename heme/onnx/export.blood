@@ -130,7 +130,7 @@ fn parents(op: heme.Op) -> Vec<u64> {
             out.push(a)
             out.push(b)
         }
-        .Map(_, a) | .Scale(_, a) | .Permute(_, a) | .Gather(_, a) | .Nll(_, a) => out.push(a)
+        .Map(_, a) | .Scale(_, a) | .Permute(_, a) | .Gather(_, a) | .Nll(_, a) | .CrossEntropy(_, a) => out.push(a)
         .GeluTanh(a) | .Reshape(a) | .Sum(a) | .Mean(a) | .Softmax(a) | .LogSoftmax(a) | .CausalMask(a) => out.push(a)
         .Narrow(_, _, a) => out.push(a)
         .Concat(ids, _) => {
@@ -313,6 +313,7 @@ pub fn export(g: heme.Graph, output: heme.Var, spec: ExportSpec) -> Vec<u8> fail
                 e.node("LayerNormalization", from.view_of(), out,
                     [int_attribute("axis", -1), float_attribute("epsilon", eps)])
             .Attention(_, _, _) => fail heme.FormatError { message: "export needs a graph with `fused` off" }
+            .CrossEntropy(_, _) => fail heme.FormatError { message: "a loss cannot be exported; pass the logits" }
             .Nll(_, _) => fail heme.FormatError { message: "a loss cannot be exported; pass the logits" }
         }
     }

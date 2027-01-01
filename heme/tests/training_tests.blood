@@ -46,7 +46,7 @@ fn logits_of(t: Trainer, ids: [u64]) -> Tensor needs { std.tasks.Tasks } {
     g.values[logits.id].dup()
 }
 
-fn optimized(kind: OptimizerKind) -> Tensor {
+fn optimized(kind: OptimizerKind) -> Tensor needs { std.tasks.Tasks } {
     let params = Params.new()
     let _ = params.add("p", Tensor.from_vec([2], [1.0, -2.0]))
     let optimizer = Optimizer.new(kind, params, 0.1, 0.1)
@@ -61,13 +61,15 @@ fn optimized(kind: OptimizerKind) -> Tensor {
 }
 
 test "SGD, RMSprop and Adagrad match torch.optim" {
-    // Values from torch 2.14 for the same three gradients.
-    let sgd = optimized(.Sgd)
-    assert close(sgd.data[0], 0.863524, 0.00001) && close(sgd.data[1], -2.049548, 0.00001)
-    let rms = optimized(.RmsProp)
-    assert close(rms.data[0], 0.463627, 0.00001) && close(rms.data[1], -1.986538, 0.00001)
-    let adagrad = optimized(.Adagrad)
-    assert close(adagrad.data[0], 0.930554, 0.00001) && close(adagrad.data[1], -1.997105, 0.00001)
+    provide { std.tasks.PoolTasks } {
+        // Values from torch 2.14 for the same three gradients.
+        let sgd = optimized(.Sgd)
+        assert close(sgd.data[0], 0.863524, 0.00001) && close(sgd.data[1], -2.049548, 0.00001)
+        let rms = optimized(.RmsProp)
+        assert close(rms.data[0], 0.463627, 0.00001) && close(rms.data[1], -1.986538, 0.00001)
+        let adagrad = optimized(.Adagrad)
+        assert close(adagrad.data[0], 0.930554, 0.00001) && close(adagrad.data[1], -1.997105, 0.00001)
+    }
 }
 
 test "schedules warm up and then decay" {

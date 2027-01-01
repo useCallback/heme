@@ -18,14 +18,19 @@ pub fn run() needs { std.tasks.Tasks, std.sys.Stdio, std.sys.Clock } fails { std
     time_matmul(1024, 5)?
     time_matmul(2048, 2)?
 
-    let model = heme.Gpt.new(.{ vocab: 512, context: 128, width: 256, heads: 8, layers: 4 }, 1)
+    time_training(512, 8)?
+    time_training(32000, 4)?
+}
+
+fn time_training(vocab: u64, batch: u64) needs { std.tasks.Tasks, std.sys.Stdio, std.sys.Clock } fails { std.sys.IoError } {
+    let model = heme.Gpt.new(.{ vocab, context: 128, width: 256, heads: 8, layers: 4 }, 1)
     let opt = heme.AdamW.new(model.params, 0.001)
     let rng = heme.Rng.new(2)
     let tokens: Vec<u64> = []
     let targets: Vec<u64> = []
-    for _i in 0..(8 * 128u64) {
-        tokens.push(rng.below(512))
-        targets.push(rng.below(512))
+    for _i in 0..(batch * 128) {
+        tokens.push(rng.below(vocab))
+        targets.push(rng.below(vocab))
     }
     let timer = std.time.Timer.start()
     let forward: u64 = 0
@@ -35,7 +40,7 @@ pub fn run() needs { std.tasks.Tasks, std.sys.Stdio, std.sys.Clock } fails { std
         let phase = std.time.Timer.start()
         g.reset()
         let vars = model.params.bind(mut g)
-        let logits = model.forward(mut g, vars.view_of(), tokens.view_of(), 8)
+        let logits = model.forward(mut g, vars.view_of(), tokens.view_of(), batch)
         let loss = g.cross_entropy(logits, targets.view_of())
         forward += phase.elapsed_ms()
         let back = std.time.Timer.start()
@@ -45,5 +50,5 @@ pub fn run() needs { std.tasks.Tasks, std.sys.Stdio, std.sys.Clock } fails { std
         opt.step(mut model.params, grads.view_of())
     }
     let ms = timer.elapsed_ms() / 10
-    std.sys.Stdio.write_out("train step (${model.params.count()} params, batch 8x128): $ms ms (forward ${forward / 10}, backward ${backward / 10})\n")?
+    std.sys.Stdio.write_out("train step (${model.params.count()} params, batch ${batch}x128, vocab $vocab): $ms ms (forward ${forward / 10}, backward ${backward / 10})\n")?
 }

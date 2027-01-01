@@ -29,6 +29,8 @@ pub enum Op {
     CausalMask(u64),
     /// Fused causal attention over queries, keys and values.
     Attention(u64, u64, u64),
+    /// Mean cross entropy of logits against targets, as one node.
+    CrossEntropy(Vec<u64>, u64),
     /// Geometry, groups, input and weight.
     Conv2d(Window, u64, u64, u64),
     Pool2d(Window, Pooling, u64),
@@ -229,13 +231,18 @@ pub fn Graph.nll(mut g: Graph, log_probs: Var, targets: [u64]) -> Var {
 }
 
 /// `torch.nn.functional.cross_entropy` for `[n, classes]` logits.
-pub fn Graph.cross_entropy(mut g: Graph, logits: Var, targets: [u64]) -> Var {
+pub fn Graph.cross_entropy(mut g: Graph, logits: Var, targets: [u64]) -> Var needs { std.tasks.Tasks } {
+    if g.fused {
+        let out = Tensor.scalar(cross_entropy_value(g.values[logits.id], targets))
+        let needs = g.needs_grad[logits.id]
+        return g.push(out, .CrossEntropy(targets.to_vec(), logits.id), needs)
+    }
     let log_probs = g.log_softmax(logits)
     g.nll(log_probs, targets)
 }
 
 /// Layer normalization over the last dimension, then `* weight + bias`.
-pub fn Graph.layer_norm(mut g: Graph, x: Var, weight: Var, bias: Var, eps: f32) -> Var {
+pub fn Graph.layer_norm(mut g: Graph, x: Var, weight: Var, bias: Var, eps: f32) -> Var needs { std.tasks.Tasks } {
     let shape = g.values[x.id].shape.clone()
     let width = shape[shape.len() - 1]
     assert g.values[weight.id].len() == width && g.values[bias.id].len() == width
@@ -244,31 +251,22 @@ pub fn Graph.layer_norm(mut g: Graph, x: Var, weight: Var, bias: Var, eps: f32) 
         let data: [f32] = g.values[x.id].data.view_of()
         let scales: [f32] = g.values[weight.id].data.view_of()
         let shifts: [f32] = g.values[bias.id].data.view_of()
-        let rows = out.len() / width
-        let target: [f32] = out.data.items.slice_mut(0, out.data.len())
-        for row in 0..rows {
-            let (mean, inv_std) = row_stats(data, row * width, width, eps)
-            layer_norm_row(data, row * width, mean, inv_std, scales, shifts, mut target)
-        }
+        layer_norm_rows(data, scales, shifts, eps, mut out.data.items.slice_mut(0, out.data.len()))
     }
     let needs = g.needs_grad[x.id] || g.needs_grad[weight.id] || g.needs_grad[bias.id]
     g.push(out, .LayerNorm(eps, x.id, weight.id, bias.id), needs)
 }
 
 /// Root mean square normalization over the last dimension, then `* weight`.
-pub fn Graph.rms_norm(mut g: Graph, x: Var, weight: Var, eps: f32) -> Var {
+pub fn Graph.rms_norm(mut g: Graph, x: Var, weight: Var, eps: f32) -> Var needs { std.tasks.Tasks } {
     let shape = g.values[x.id].shape.clone()
     let width = shape[shape.len() - 1]
     assert g.values[weight.id].len() == width
-    let out = Tensor.zeros(shape)
+    let out = take_tensor(mut g.spare, shape.view_of())
     {
         let data: [f32] = g.values[x.id].data.view_of()
         let scales: [f32] = g.values[weight.id].data.view_of()
-        let rows = out.len() / width
-        let target: [f32] = out.data.items.slice_mut(0, out.data.len())
-        for row in 0..rows {
-            rms_norm_row(data, row * width, inverse_rms(data, row * width, width, eps), scales, mut target)
-        }
+        rms_norm_rows(data, scales, eps, mut out.data.items.slice_mut(0, out.data.len()))
     }
     let needs = g.needs_grad[x.id] || g.needs_grad[weight.id]
     g.push(out, .RmsNorm(eps, x.id, weight.id), needs)

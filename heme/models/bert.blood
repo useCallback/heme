@@ -136,7 +136,7 @@ pub fn Bert.forward(m: Bert, mut g: Graph, vars: [Var], tokens: [u64], types: [u
     BertOutput { hidden: x, pooled, logits }
 }
 
-fn bert_norm(mut g: Graph, vars: [Var], norm: LayerNorm, x: Var, eps: f32) -> Var {
+fn bert_norm(mut g: Graph, vars: [Var], norm: LayerNorm, x: Var, eps: f32) -> Var needs { std.tasks.Tasks } {
     g.layer_norm(x, vars[norm.weight], vars[norm.bias], eps)
 }
 

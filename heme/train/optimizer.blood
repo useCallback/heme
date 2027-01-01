@@ -55,7 +55,7 @@ pub fn Optimizer.new(kind: OptimizerKind, params: Params, lr: f32, weight_decay:
     Optimizer { kind, adam, momentum }
 }
 
-pub fn Optimizer.step(mut o: Optimizer, mut params: Params, grads: [Tensor]) {
+pub fn Optimizer.step(mut o: Optimizer, mut params: Params, grads: [Tensor]) needs { std.tasks.Tasks } {
     if o.kind == .AdamW {
         o.adam.step(mut params, grads)
         return

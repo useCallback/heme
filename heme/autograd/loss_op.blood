@@ -1,0 +1,86 @@
+namespace heme
+
+// Cross entropy as one node. Building log probabilities first costs a
+// `[tokens, vocabulary]` table in each direction, which at real vocabulary
+// sizes is hundreds of megabytes a step.
+
+const ROWS_PER_TASK: u64 = 16
+
+/// `log(sum(exp(row))) - row[target]` for the row at `at`.
+fn row_loss(x: [f32], at: u64, width: u64, target: u64) -> f32 {
+    let top = x[at]
+    for j in 1..width { top = std.f32.max(top, x[at + j]) }
+    let shift = std.simd.f32x8.splat(top)
+    let acc = std.simd.f32x8.splat(0.0)
+    let i: u64 = 0
+    while i + 8 <= width {
+        acc = acc + exp8(std.simd.f32x8.load_slice(x, at + i) - shift)
+        i += 8
+    }
+    let total = sum8(acc)
+    while i < width {
+        total += std.f32.exp(x[at + i] - top)
+        i += 1
+    }
+    std.f32.ln(total) + top - x[at + target]
+}
+
+/// Mean cross entropy of `[n, classes]` logits, ignoring [[IGNORE_INDEX]] rows.
+fn cross_entropy_value(logits: Tensor, targets: [u64]) -> f32 needs { std.tasks.Tasks } {
+    assert logits.shape.len() == 2 && logits.shape[0] == targets.len()
+    let classes = logits.shape[1]
+    let used: u64 = 0
+    for t in targets {
+        if t != IGNORE_INDEX {
+            assert t < classes
+            used += 1
+        }
+    }
+    assert used > 0
+    let losses: Vec<f32> = Vec.filled(targets.len(), 0.0)
+    {
+        let x: [f32] = logits.data.view_of()
+        std.tasks.par_for_chunks_mut(mut losses.items.slice_mut(0, losses.len()), ROWS_PER_TASK,
+            |index: u64, mut chunk: [f32]| -> () {
+                for r in 0..chunk.len() {
+                    let row = index * ROWS_PER_TASK + r
+                    if targets[row] != IGNORE_INDEX { chunk[r] = row_loss(x, row * classes, classes, targets[row]) }
+                }
+            })
+    }
+    let total: f64 = 0.0
+    for i in 0..losses.len() { total += losses[i].to_f64() }
+    (total / used.to_f64()).to_f32()
+}
+
+/// `(softmax(row) - one_hot(target)) * weight` for every counted row.
+fn cross_entropy_grad(logits: Tensor, targets: [u64], upstream: f32, mut spare: Vec<Vec<f32>>) -> Tensor
+    needs { std.tasks.Tasks } {
+    let classes = logits.shape[1]
+    let used: u64 = 0
+    for t in targets {
+        if t != IGNORE_INDEX { used += 1 }
+    }
+    let weight = upstream / used.to_f32()
+    let d = take_tensor(mut spare, logits.shape)
+    {
+        let x: [f32] = logits.data.view_of()
+        std.tasks.par_for_chunks_mut(mut d.data.items.slice_mut(0, d.data.len()), ROWS_PER_TASK * classes,
+            |index: u64, mut chunk: [f32]| -> () {
+                let base = index * ROWS_PER_TASK
+                let rows = x[(base * classes)..(base * classes + chunk.len())]
+                for r in 0..(chunk.len() / classes) {
+                    let at = r * classes
+                    let target = targets[base + r]
+                    if target == IGNORE_INDEX {
+                        for j in 0..classes { chunk[at + j] = 0.0 }
+                    } else {
+                        softmax_row(rows, mut chunk, at, classes)
+                        chunk[at + target] -= 1.0
+                        for j in 0..classes { chunk[at + j] *= weight }
+                    }
+                }
+            })
+    }
+    d
+}

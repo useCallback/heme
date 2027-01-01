@@ -243,6 +243,10 @@ fn propagate(values: [Tensor], op: Op, i: u64, grad: Tensor, needs_grad: [bool],
             accumulate(needs_grad, mut grads, k, dk)
             accumulate(needs_grad, mut grads, v, dv)
         }
+        .CrossEntropy(targets, a) => {
+            let d = cross_entropy_grad(values[a], targets.view_of(), grad.data[0], mut spare)
+            accumulate(needs_grad, mut grads, a, d)
+        }
         .CausalMask(a) => {
             let d = take_copy(mut spare, grad, grad.shape)
             mask_future(mut d, 0.0)
@@ -294,15 +298,8 @@ fn propagate(values: [Tensor], op: Op, i: u64, grad: Tensor, needs_grad: [bool],
                 let data: [f32] = values[x].data.view_of()
                 let scales: [f32] = values[weight].data.view_of()
                 let upstream: [f32] = grad.data.view_of()
-                let rows = dx.len() / width
-                let to_x: [f32] = dx.data.items.slice_mut(0, dx.data.len())
-                let to_weight: [f32] = dw.data.items.slice_mut(0, width)
-                let to_bias: [f32] = db.data.items.slice_mut(0, width)
-                for row in 0..rows {
-                    let at = row * width
-                    let (mean, inv_std) = row_stats(data, at, width, eps)
-                    layer_norm_row_grad(data, upstream, at, mean, inv_std, scales, mut to_x, mut to_weight, mut to_bias)
-                }
+                layer_norm_grad_rows(data, upstream, scales, eps, mut dx.data.items.slice_mut(0, dx.data.len()),
+                    mut dw.data.items.slice_mut(0, width), mut db.data.items.slice_mut(0, width))
             }
             accumulate(needs_grad, mut grads, x, dx)
             accumulate(needs_grad, mut grads, weight, dw)

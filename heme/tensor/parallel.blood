@@ -165,3 +165,117 @@ fn narrow_parallel(x: [f32], block: u64, skip: u64, taken: u64, mut out: [f32]) 
         }
     })
 }
+
+/// Rows handed to one task, so that a task has about `CHUNK` elements.
+fn rows_per_task(width: u64) -> u64 { if width < CHUNK { CHUNK / width } else { 1 } }
+
+fn layer_norm_rows(x: [f32], weight: [f32], bias: [f32], eps: f32, mut out: [f32]) needs { std.tasks.Tasks } {
+    let width = weight.len()
+    let per = rows_per_task(width) * width
+    std.tasks.par_for_chunks_mut(mut out, per, |index: u64, mut chunk: [f32]| -> () {
+        let rows = x[(index * per)..(index * per + chunk.len())]
+        for row in 0..(chunk.len() / width) {
+            let (mean, inv_std) = row_stats(rows, row * width, width, eps)
+            layer_norm_row(rows, row * width, mean, inv_std, weight, bias, mut chunk)
+        }
+    })
+}
+
+fn rms_norm_rows(x: [f32], weight: [f32], eps: f32, mut out: [f32]) needs { std.tasks.Tasks } {
+    let width = weight.len()
+    let per = rows_per_task(width) * width
+    std.tasks.par_for_chunks_mut(mut out, per, |index: u64, mut chunk: [f32]| -> () {
+        let rows = x[(index * per)..(index * per + chunk.len())]
+        for row in 0..(chunk.len() / width) {
+            rms_norm_row(rows, row * width, inverse_rms(rows, row * width, width, eps), weight, mut chunk)
+        }
+    })
+}
+
+/// Layer-norm gradients. The rows of `dx` are independent; `dw` and `db` are
+/// sums over rows, so each task adds up its own part and the parts are joined.
+fn layer_norm_grad_rows(x: [f32], grad: [f32], weight: [f32], eps: f32, mut dx: [f32], mut dw: [f32], mut db: [f32])
+    needs { std.tasks.Tasks } {
+    let width = weight.len()
+    let rows = dx.len() / width
+    let per = rows_per_task(width)
+    let parts: Vec<f32> = Vec.filled((rows + per - 1) / per * 2 * width, 0.0)
+    std.tasks.par_for_chunks_mut(mut parts.items.slice_mut(0, parts.len()), 2 * width,
+        |index: u64, mut part: [f32]| -> () {
+            let first = index * per
+            let end = if first + per < rows { first + per } else { rows }
+            let sums_w: Vec<f32> = Vec.filled(width, 0.0)
+            let sums_b: Vec<f32> = Vec.filled(width, 0.0)
+            let to_weight: [f32] = sums_w.items.slice_mut(0, width)
+            let to_bias: [f32] = sums_b.items.slice_mut(0, width)
+            let scratch: Vec<f32> = Vec.filled(width, 0.0)
+            let row_x: [f32] = scratch.items.slice_mut(0, width)
+            for row in first..end {
+                let at = row * width
+                let (mean, inv_std) = row_stats(x, at, width, eps)
+                let from: [f32] = x[at..(at + width)]
+                let up: [f32] = grad[at..(at + width)]
+                layer_norm_row_grad(from, up, 0, mean, inv_std, weight, mut row_x, mut to_weight, mut to_bias)
+            }
+            for j in 0..width {
+                part[j] = to_weight[j]
+                part[width + j] = to_bias[j]
+            }
+        })
+    for p in 0..(parts.len() / (2 * width)) {
+        for j in 0..width {
+            dw[j] += parts[p * 2 * width + j]
+            db[j] += parts[p * 2 * width + width + j]
+        }
+    }
+    std.tasks.par_for_chunks_mut(mut dx, per * width, |index: u64, mut chunk: [f32]| -> () {
+        let unused_w: Vec<f32> = Vec.filled(width, 0.0)
+        let unused_b: Vec<f32> = Vec.filled(width, 0.0)
+        let to_weight: [f32] = unused_w.items.slice_mut(0, width)
+        let to_bias: [f32] = unused_b.items.slice_mut(0, width)
+        let base = index * per * width
+        let from: [f32] = x[base..(base + chunk.len())]
+        let up: [f32] = grad[base..(base + chunk.len())]
+        for row in 0..(chunk.len() / width) {
+            let (mean, inv_std) = row_stats(from, row * width, width, eps)
+            layer_norm_row_grad(from, up, row * width, mean, inv_std, weight, mut chunk, mut to_weight, mut to_bias)
+        }
+    })
+}
+
+/// [[adam_slices]] in three passes, each writing one of `m`, `v` and `p`.
+fn adam_parallel(c: AdamStep, grad: [f32], mut m: [f32], mut v: [f32], mut p: [f32]) needs { std.tasks.Tasks } {
+    std.tasks.par_for_chunks_mut(mut m, CHUNK, |index: u64, mut chunk: [f32]| -> () {
+        let g: [f32] = grad[(index * CHUNK)..(index * CHUNK + chunk.len())]
+        let keep: f32 = 1.0 - c.beta1
+        for i in 0..chunk.len() { chunk[i] = c.beta1 * chunk[i] + keep * g[i] }
+    })
+    std.tasks.par_for_chunks_mut(mut v, CHUNK, |index: u64, mut chunk: [f32]| -> () {
+        let g: [f32] = grad[(index * CHUNK)..(index * CHUNK + chunk.len())]
+        let keep: f32 = 1.0 - c.beta2
+        for i in 0..chunk.len() { chunk[i] = c.beta2 * chunk[i] + keep * g[i] * g[i] }
+    })
+    let first: [f32] = m
+    let second: [f32] = v
+    std.tasks.par_for_chunks_mut(mut p, CHUNK, |index: u64, mut chunk: [f32]| -> () {
+        let base = index * CHUNK
+        let a: [f32] = first[base..(base + chunk.len())]
+        let b: [f32] = second[base..(base + chunk.len())]
+        let inverse: f32 = 1.0 / c.correct2
+        let unbias = std.simd.f32x8.splat(inverse)
+        let eps = std.simd.f32x8.splat(c.eps)
+        let decay = std.simd.f32x8.splat(c.decay)
+        let step = std.simd.f32x8.splat(c.step)
+        let i: u64 = 0
+        while i + 8 <= chunk.len() {
+            let root = std.simd.f32x8.sqrt(std.simd.f32x8.load_slice(b, i) * unbias) + eps
+            let update = std.simd.f32x8.load_slice(a, i) / root
+            std.simd.f32x8.store_slice(std.simd.f32x8.load_slice(chunk, i) * decay - step * update, mut chunk, i)
+            i += 8
+        }
+        while i < chunk.len() {
+            chunk[i] = chunk[i] * c.decay - c.step * (a[i] / ((b[i] * inverse).sqrt() + c.eps))
+            i += 1
+        }
+    })
+}

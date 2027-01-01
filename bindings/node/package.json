@@ -2,9 +2,27 @@
   "name": "heme",
   "version": "0.1.0",
   "description": "Node.js binding for the Heme machine learning library",
+  "license": "MIT",
+  "author": "Heme contributors",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/useCallback/heme.git",
+    "directory": "bindings/node"
+  },
+  "homepage": "https://github.com/useCallback/heme#readme",
+  "bugs": "https://github.com/useCallback/heme/issues",
   "main": "index.js",
-  "files": ["index.js"],
-  "engines": { "node": ">=18" },
-  "scripts": { "test": "node --test" },
-  "dependencies": { "koffi": "^2.9.0" }
+  "files": [
+    "index.js",
+    "prebuilds"
+  ],
+  "engines": {
+    "node": ">=18"
+  },
+  "scripts": {
+    "test": "node --test"
+  },
+  "dependencies": {
+    "koffi": "^2.9.0"
+  }
 }

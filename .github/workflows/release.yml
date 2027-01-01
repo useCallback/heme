@@ -1,27 +1,380 @@
 name: release
+
+# Builds the `heme` command, the native library and the language packages.
+# A `v*` tag publishes a GitHub release with all of them and their checksums; a
+# manual run builds and tests them only. Registry publishing is off unless a
+# repository variable turns it on (docs/bindings.md).
 on:
   push:
     tags: ["v*"]
   workflow_dispatch:
+
 permissions:
   contents: read
+
+env:
+  BLOOD_VERSION: "0.0.28"
+
 jobs:
-  probe:
-    runs-on: ubuntu-24.04
+  build:
+    strategy:
+      matrix:
+        include:
+          - os: ubuntu-24.04
+            target: linux-x86_64
+            archive: tar.gz
+            sha: 6722f48ec0407017595c0539682077132385607710f1657e3766884a6483365b
+          - os: windows-2025
+            target: windows-x86_64
+            archive: zip
+            sha: 096ab95093b94792736121437f43f5eed7a240d14030196c126db79dd1f6aa0b
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 30
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - uses: actions/checkout@v5
+      - name: Install Blood
+        env:
+          FILE_SHA: ${{ matrix.sha }}
+          FILE_NAME: blood-0.0.28-${{ matrix.target }}.${{ matrix.archive }}
+        run: |
+          curl -fsSLO "https://github.com/anomalyco/blood/releases/download/v${BLOOD_VERSION}/${FILE_NAME}"
+          echo "${FILE_SHA}  ${FILE_NAME}" | sha256sum -c
+          mkdir -p blood-sdk
+          if [[ "$FILE_NAME" == *.zip ]]; then
+            7z x -bso0 -oblood-sdk "$FILE_NAME"
+            cygpath -w "$PWD/blood-sdk/bin" >> "$GITHUB_PATH"
+            echo 'BLOOD_CC=C:\Program Files\LLVM\bin\clang.exe' >> "$GITHUB_ENV"
+          else
+            tar -xzf "$FILE_NAME" -C blood-sdk
+            dirname "$(find "$PWD/blood-sdk" -type f -name blood | head -1)" >> "$GITHUB_PATH"
+          fi
+          rm "$FILE_NAME"
+      - name: Build, try and package
+        env:
+          TARGET: ${{ matrix.target }}
+        run: |
+          name="heme-${TARGET}"
+          exe=heme
+          [[ "$TARGET" == windows-* ]] && exe=heme.exe
+          mkdir -p "dist/$name"
+          blood build heme_cli.main -o "dist/$name/$exe"
+          "./dist/$name/$exe" version
+          "./dist/$name/$exe" train README.md build/smoke 5
+          "./dist/$name/$exe" generate build/smoke "Heme" 5
+          cp LICENSE README.md CHANGELOG.md "dist/$name/"
+          cd dist
+          if [[ "$TARGET" == windows-* ]]; then
+            7z a -bso0 "$name.zip" "$name"
+          else
+            tar -czf "$name.tar.gz" "$name"
+          fi
+      - uses: actions/upload-artifact@v4
+        with:
+          name: cli-${{ matrix.target }}
+          path: |
+            dist/*.zip
+            dist/*.tar.gz
+
+  # The shared library, one per platform. Linux builds inside manylinux_2_28 so
+  # that it runs on glibc 2.28 and later.
+  native:
     strategy:
       fail-fast: false
       matrix:
-        image: ["ubuntu:24.04", "ubuntu:22.04", "quay.io/pypa/manylinux_2_28_x86_64"]
+        include:
+          - rid: linux-x64
+            os: ubuntu-24.04
+            blood: linux-x86_64
+            image: quay.io/pypa/manylinux_2_28_x86_64
+            sha: 6722f48ec0407017595c0539682077132385607710f1657e3766884a6483365b
+          - rid: linux-arm64
+            os: ubuntu-24.04-arm
+            blood: linux-arm64
+            image: quay.io/pypa/manylinux_2_28_aarch64
+            sha: 657610f36a2c0b04148a651f2f1308f58ef304e11f2991a4b7e0ad2207db1bce
+          - rid: win-x64
+            os: windows-2025
+            blood: windows-x86_64
+            sha: 096ab95093b94792736121437f43f5eed7a240d14030196c126db79dd1f6aa0b
+          - rid: osx-arm64
+            os: macos-15
+            blood: macos-arm64
+            sha: 67037f4b13d6e8eacfd9f320dac2a02f9f6fe393263bed06d02ba281db2d9ee1
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 30
+    defaults:
+      run:
+        shell: bash
     steps:
       - uses: actions/checkout@v5
-      - run: |
-          curl -fsSLO https://github.com/anomalyco/blood/releases/download/v0.0.28/blood-0.0.28-linux-x86_64.tar.gz
-          mkdir sdk && tar -xzf blood-0.0.28-linux-x86_64.tar.gz -C sdk && rm *.tar.gz
-          docker run --rm -v "$PWD:/w" -w /w ${{ matrix.image }} bash -c '
-            if command -v apt-get >/dev/null; then apt-get update -qq && apt-get install -qqy clang lld binutils >/dev/null; else dnf install -qy clang lld binutils >/dev/null; fi
-            clang --version; ldd --version | head -1
-            B=$(find /w/sdk -type f -name blood | head -1); echo $B
-            $B --version
-            objdump -T $B | grep -o "GLIBC_[0-9.]*" | sort -Vu | tail -3
-            $B build heme_capi --emit cdylib -o build/libheme_c.so
-            ls -l build; objdump -T build/libheme_c.so | grep -o "GLIBC_[0-9.]*" | sort -Vu; ldd build/libheme_c.so'
+      - name: Download Blood
+        env:
+          TARGET: ${{ matrix.blood }}
+          FILE_SHA: ${{ matrix.sha }}
+        run: |
+          ext=tar.gz
+          [[ "$TARGET" == windows-* ]] && ext=zip
+          file="blood-${BLOOD_VERSION}-${TARGET}.${ext}"
+          curl -fsSLO "https://github.com/anomalyco/blood/releases/download/v${BLOOD_VERSION}/${file}"
+          if command -v sha256sum >/dev/null; then sum=sha256sum; else sum="shasum -a 256"; fi
+          echo "${FILE_SHA}  ${file}" | $sum -c
+          mkdir blood-sdk
+          if [[ "$ext" == zip ]]; then
+            7z x -bso0 -oblood-sdk "$file"
+          else
+            tar -xzf "$file" -C blood-sdk
+          fi
+          rm "$file"
+      - name: Build the library and a tiny model
+        env:
+          RID: ${{ matrix.rid }}
+          IMAGE: ${{ matrix.image }}
+        run: |
+          cat > build-native.sh <<'SCRIPT'
+          set -euo pipefail
+          blood="$(find "$PWD/blood-sdk" -type f \( -name blood -o -name blood.exe \) | head -1)"
+          export PATH="$(dirname "$blood"):$PATH"
+          case "$RID" in
+            win-*) lib=heme_c.dll exe=build/heme.exe
+              export BLOOD_CC='C:\Program Files\LLVM\bin\clang.exe' ;;
+            osx-*) lib=libheme_c.dylib exe=build/heme ;;
+            *) lib=libheme_c.so exe=build/heme ;;
+          esac
+          mkdir -p "native/$RID"
+          blood build heme_capi --emit cdylib --emit-header build/heme.h -o "build/$lib"
+          diff --strip-trailing-cr capi/heme.h build/heme.h
+          cp "build/$lib" "native/$RID/"
+          blood build heme_cli.main -o "$exe"
+          "$exe" train README.md tiny-model 20
+          SCRIPT
+          if [[ -n "$IMAGE" ]]; then
+            docker run --rm -e RID -v "$PWD:/work" -w /work "$IMAGE" bash -c '
+              set -e
+              dnf install -y -q clang lld >/dev/null
+              bash build-native.sh
+              # The wheel tag promises nothing newer than glibc 2.28.
+              newest=$(objdump -T "native/$RID/libheme_c.so" | grep -o "GLIBC_[0-9.]*" | cut -d_ -f2 | sort -V | tail -1)
+              echo "newest glibc symbol version: $newest"
+              [[ "$(printf "%s\n2.28\n" "$newest" | sort -V | tail -1)" == 2.28 ]]
+              chown -R '"$(id -u):$(id -g)"' native tiny-model'
+          else
+            bash build-native.sh
+          fi
+          if [[ "$RID" == osx-* ]]; then
+            otool -l "native/$RID/libheme_c.dylib" | awk '/minos/ {print $2; exit}' > "native/$RID/minos"
+            echo "minimum macOS: $(cat "native/$RID/minos")"
+          fi
+      - uses: actions/upload-artifact@v4
+        with:
+          name: native-${{ matrix.rid }}
+          path: native
+      - uses: actions/upload-artifact@v4
+        if: matrix.rid == 'linux-x64'
+        with:
+          name: tiny-model
+          path: tiny-model
+
+  package:
+    needs: native
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v5
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+      - uses: actions/setup-dotnet@v4
+        with:
+          dotnet-version: "8.0.x"
+      - uses: r-lib/actions/setup-r@v2
+        with:
+          use-public-rspm: true
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: native-*
+          path: natives
+          merge-multiple: true
+      - name: Build the packages
+        run: |
+          if [[ "$GITHUB_REF" == refs/tags/v* ]]; then
+            version="${GITHUB_REF_NAME#v}"
+          else
+            version="$(sed -n 's/^version = "\(.*\)"/\1/p' bindings/python/pyproject.toml)"
+          fi
+          bindings/package.sh "$version" natives packages
+      - name: Check the manylinux tag
+        run: |
+          pip install --quiet auditwheel
+          auditwheel show packages/*manylinux*x86_64.whl | tee audit.txt
+          grep -E 'manylinux_2_(5|12|17|2[4-8])_x86_64' audit.txt
+      - uses: actions/upload-artifact@v4
+        with:
+          name: packages
+          path: packages
+
+  # Linux: each language's own container, with no Blood and no compiler beyond
+  # what the image brings. Python and Node run on glibc 2.28, the oldest claimed.
+  test-linux:
+    needs: package
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-24.04, ubuntu-24.04-arm]
+        kind: [python, node, nuget, r]
+        include:
+          - kind: python
+            image: python:3.9-slim-buster
+          - kind: node
+            image: node:18-buster-slim
+          - kind: nuget
+            image: mcr.microsoft.com/dotnet/sdk:8.0
+          - kind: r
+            image: rocker/r-ver:4.4
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v5
+      - uses: actions/download-artifact@v4
+        with:
+          name: packages
+          path: packages
+      - uses: actions/download-artifact@v4
+        with:
+          name: tiny-model
+          path: tiny-model
+      - name: Install and try
+        env:
+          KIND: ${{ matrix.kind }}
+          IMAGE: ${{ matrix.image }}
+        run: |
+          docker run --rm -e CRAN=https://cloud.r-project.org -v "$PWD:/work:ro" "$IMAGE" \
+            bash /work/bindings/smoke/run.sh "$KIND" /work/packages /work/tiny-model
+
+  # Windows and macOS: fresh runners that never had Blood.
+  test-desktop:
+    needs: package
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [windows-2025, macos-15]
+        kind: [python, node, nuget, r]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v5
+      - uses: actions/setup-python@v5
+        if: matrix.kind == 'python'
+        with:
+          python-version: "3.12"
+      - uses: actions/setup-node@v4
+        if: matrix.kind == 'node'
+        with:
+          node-version: 22
+      - uses: actions/setup-dotnet@v4
+        if: matrix.kind == 'nuget'
+        with:
+          dotnet-version: "8.0.x"
+      - uses: r-lib/actions/setup-r@v2
+        if: matrix.kind == 'r'
+        with:
+          use-public-rspm: true
+      - uses: actions/download-artifact@v4
+        with:
+          name: packages
+          path: packages
+      - uses: actions/download-artifact@v4
+        with:
+          name: tiny-model
+          path: tiny-model
+      - name: Install and try
+        shell: bash
+        env:
+          KIND: ${{ matrix.kind }}
+        run: bindings/smoke/run.sh "$KIND" packages tiny-model
+
+  publish:
+    if: startsWith(github.ref, 'refs/tags/v')
+    needs: [build, test-linux, test-desktop]
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v5
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: cli-*
+          path: dist
+          merge-multiple: true
+      - uses: actions/download-artifact@v4
+        with:
+          name: packages
+          path: dist
+      - name: Create the release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ github.ref_name }}
+        run: |
+          cd dist
+          sha256sum -- * > ../SHA256SUMS.txt
+          gh release create "$TAG" -- * ../SHA256SUMS.txt --title "Heme ${TAG#v}" \
+            --generate-notes --verify-tag
+
+  pypi:
+    if: startsWith(github.ref, 'refs/tags/v') && vars.PUBLISH_PYPI == 'true'
+    needs: publish
+    runs-on: ubuntu-24.04
+    environment: pypi
+    permissions:
+      id-token: write
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          name: packages
+          path: packages
+      - run: mkdir wheels && cp packages/*.whl wheels/
+      - uses: pypa/gh-action-pypi-publish@release/v1
+        with:
+          packages-dir: wheels
+
+  npm:
+    if: startsWith(github.ref, 'refs/tags/v') && vars.PUBLISH_NPM == 'true'
+    needs: publish
+    runs-on: ubuntu-24.04
+    environment: npm
+    permissions:
+      id-token: write
+    steps:
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          registry-url: https://registry.npmjs.org
+      - uses: actions/download-artifact@v4
+        with:
+          name: packages
+          path: packages
+      - run: npm publish ./packages/heme-*.tgz --provenance --access public
+        env:
+          NODE_AUTH_TOKEN: ${{ secrets.NPM_TOKEN }}
+
+  nuget:
+    if: startsWith(github.ref, 'refs/tags/v') && vars.PUBLISH_NUGET == 'true'
+    needs: publish
+    runs-on: ubuntu-24.04
+    environment: nuget
+    steps:
+      - uses: actions/setup-dotnet@v4
+        with:
+          dotnet-version: "8.0.x"
+      - uses: actions/download-artifact@v4
+        with:
+          name: packages
+          path: packages
+      - run: dotnet nuget push packages/*.nupkg --api-key "$NUGET_API_KEY" --source https://api.nuget.org/v3/index.json
+        env:
+          NUGET_API_KEY: ${{ secrets.NUGET_API_KEY }}

@@ -1,6 +1,7 @@
 'use strict'
 // Heme for Node.js: a koffi binding over the C ABI in capi/.
-// Set HEME_LIB to the shared library if it is not in the repository's build/.
+// The npm tarball from a release carries the library in prebuilds/. In a
+// checkout, build it into the repository's build/ or set HEME_LIB.
 
 const fs = require('node:fs')
 const path = require('node:path')
@@ -69,9 +70,10 @@ let loaded = null
 
 function library() {
   if (loaded) return loaded
-  const candidates = [path.join(__dirname, NAME), path.join(__dirname, '..', '..', 'build', NAME)]
+  const prebuilt = path.join(__dirname, 'prebuilds', `${process.platform}-${process.arch}`, NAME)
+  const candidates = [path.join(__dirname, NAME), prebuilt, path.join(__dirname, '..', '..', 'build', NAME)]
   const file = process.env.HEME_LIB || candidates.find((f) => fs.existsSync(f))
-  if (!file) throw new HemeError(`${NAME} not found; build it (docs/bindings.md) or set HEME_LIB`)
+  if (!file) throw new HemeError(`no ${NAME} for ${process.platform}-${process.arch}; build it (docs/bindings.md) and set HEME_LIB`)
   const lib = koffi.load(file)
   const api = {
     trapCode: lib.func('int32_t blood_last_trap_code()'),

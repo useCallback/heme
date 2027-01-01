@@ -1,6 +1,6 @@
 Package {
     name: "heme_capi"
-    version: "0.2.0"
+    version: "0.3.0"
     deps: [Dep { name: "heme" }]
     // The package imports nothing; these are the C symbols it exports.
     ffi: Ffi { symbols: ["heme_*"] }

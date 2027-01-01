@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+## 0.3.0 (2027-01-01)
+
 - `--lora DIR` for `generate` and `serve` adds a PEFT adapter at load time.
   `serve` now takes its options in any order.
 - Constrained output: `heme generate --json` and `--choice`, the server's

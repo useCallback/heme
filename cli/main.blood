@@ -20,7 +20,7 @@ usage: heme <command>
 Weight files: .safetensors .pt .pth .bin .gguf .npz
 """
 
-const VERSION: str = "heme 0.2.0"
+const VERSION: str = "heme 0.3.0"
 
 pub fn main() -> u8 needs { std.sys.Stdio, std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Net } {
     let args = std.os.args()

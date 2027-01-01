@@ -3,7 +3,7 @@ names the platform in HEME_WHEEL_PLATFORM. Without it the wheel is pure Python."
 
 import os
 
-from setuptools import setup
+from setuptools import Distribution, setup
 
 PLATFORM = os.environ.get("HEME_WHEEL_PLATFORM")
 options = {}
@@ -19,6 +19,10 @@ if PLATFORM:
             # ctypes: any Python 3, one operating system and CPU.
             return "py3", "none", PLATFORM
 
-    options = {"bdist_wheel": NativeWheel}
+    class NativeDistribution(Distribution):
+        def has_ext_modules(self):
+            return True  # install into platlib, where auditwheel expects libraries
 
-setup(cmdclass=options)
+    options = {"cmdclass": {"bdist_wheel": NativeWheel}, "distclass": NativeDistribution}
+
+setup(**options)

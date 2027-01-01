@@ -1,0 +1,57 @@
+namespace heme
+
+// Rewards for completions.
+
+/// A prompt to answer, and the reference answer if there is one.
+pub struct LmTask {
+    pub prompt: Vec<u64>
+    pub answer: Vec<u64>
+}
+
+/// Scores a completion; higher is better. A rule may hold whatever it needs,
+/// such as a tokenizer to judge the decoded text.
+pub trait Reward {
+    fn score(r: Self, task: LmTask, completion: [u64]) -> f32
+}
+
+/// The share of the completion that is `token`.
+@derive(Copy)
+pub struct TokenShare {
+    pub token: u64
+}
+
+impl Reward for TokenShare {
+    fn score(r: TokenShare, task: LmTask, completion: [u64]) -> f32 {
+        if completion.len() == 0 { return 0.0 }
+        let hits: u64 = 0
+        for t in completion {
+            if t == r.token { hits += 1 }
+        }
+        hits.to_f32() / completion.len().to_f32()
+    }
+}
+
+/// 1 when the completion, up to `eos`, equals the task's answer, else 0.
+@derive(Copy)
+pub struct ExactAnswer {
+    pub eos: Option<u64> = Option.None
+}
+
+impl Reward for ExactAnswer {
+    fn score(r: ExactAnswer, task: LmTask, completion: [u64]) -> f32 {
+        let length = completion.len()
+        if r.eos is .Some(end) {
+            for i in 0..completion.len() {
+                if completion[i] == end {
+                    length = i
+                    break
+                }
+            }
+        }
+        if length != task.answer.len() { return 0.0 }
+        for i in 0..length {
+            if completion[i] != task.answer[i] { return 0.0 }
+        }
+        1.0
+    }
+}

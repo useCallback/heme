@@ -1,0 +1,116 @@
+namespace heme
+
+// The network of AlphaZero: a shared trunk with a policy head and a value head,
+// here a multilayer perceptron.
+
+pub struct AzNet {
+    pub params: Params
+    pub trunk: Vec<Linear>
+    pub policy: Linear
+    pub value: Linear
+}
+
+/// `hidden` lists the widths of the trunk's layers.
+pub fn AzNet.new(features: u64, actions: u64, hidden: [u64], seed: u64) -> AzNet {
+    assert features > 0 && actions > 0 && hidden.len() > 0
+    let rng = Rng.new(seed)
+    let params = Params.new()
+    let trunk: Vec<Linear> = []
+    let width = features
+    for i in 0..hidden.len() {
+        trunk.push(Linear.new(mut params, "trunk.$i", width, hidden[i], 1.0 / width.to_f32().sqrt(), mut rng))
+        width = hidden[i]
+    }
+    // Small output weights: a new network is near uniform and near 0.
+    let policy = Linear.new(mut params, "policy", width, actions, 0.01, mut rng)
+    let value = Linear.new(mut params, "value", width, 1, 0.01, mut rng)
+    AzNet { params, trunk, policy, value }
+}
+
+/// A network for the positions of `game`.
+pub fn AzNet.for_game<G: BoardGame + std.Storable>(game: G, hidden: [u64], seed: u64) -> AzNet {
+    AzNet.new(game.feature_count(), game.action_count(), hidden, seed)
+}
+
+pub fn AzNet.dup(net: AzNet) -> AzNet {
+    let params = Params.new()
+    for i in 0..net.params.tensors.len() {
+        let _ = params.add(net.params.names[i].clone(), net.params.tensors[i].dup())
+    }
+    let trunk: Vec<Linear> = []
+    for i in 0..net.trunk.len() { trunk.push(net.trunk[i]) }
+    AzNet { params, trunk, policy: net.policy, value: net.value }
+}
+
+/// `x` is `[batch, features]`. Returns policy logits `[batch, actions]` and
+/// values `[batch, 1]` in `[-1, 1]`.
+pub fn AzNet.forward(net: AzNet, mut g: Graph, vars: [Var], x: Var) -> (Var, Var) needs { std.tasks.Tasks } {
+    let y = x
+    for i in 0..net.trunk.len() {
+        let z = net.trunk[i].forward(mut g, vars, y)
+        y = g.relu(z)
+    }
+    let logits = net.policy.forward(mut g, vars, y)
+    let raw = net.value.forward(mut g, vars, y)
+    (logits, g.tanh(raw))
+}
+
+/// A position as the network judges it.
+pub struct Judgement {
+    /// A probability for every action, 0 for illegal ones.
+    pub priors: Vec<f32>
+    /// Expected result for the side to move, from -1 to 1.
+    pub value: f32
+}
+
+/// The network's judgement of `game`, without gradients.
+pub fn AzNet.judge<G: BoardGame + std.Storable>(net: AzNet, game: G) -> Judgement needs { std.tasks.Tasks } {
+    let features: Vec<f32> = []
+    game.features(mut features)
+    let g = Graph.new()
+    let vars = net.params.freeze(mut g)
+    let x = g.input(Tensor.from_vec([1, features.len()], features))
+    let (logits, value) = net.forward(mut g, vars.view_of(), x)
+    let actions = game.action_count()
+    let best: f32 = -1000000000.0
+    for a in 0..actions {
+        if game.legal(a) { best = std.f32.max(best, g.value(logits).data[a]) }
+    }
+    let priors: Vec<f32> = Vec.filled(actions, 0.0)
+    let total: f32 = 0.0
+    for a in 0..actions {
+        if game.legal(a) {
+            priors[a] = std.f32.exp(g.value(logits).data[a] - best)
+            total += priors[a]
+        }
+    }
+    if total > 0.0 {
+        for a in 0..actions { priors[a] /= total }
+    }
+    Judgement { priors, value: g.value(value).data[0] }
+}
+
+/// The AlphaZero loss over a batch: the cross entropy between the search's move
+/// distribution `targets` and the policy over legal moves, plus the squared
+/// error of the value. `legal` holds 1 for legal moves and 0 otherwise; all three
+/// of `logits`, `targets` and `legal` are `[batch, actions]`.
+pub fn alphazero_loss(mut g: Graph, logits: Var, values: Var, move targets: Tensor, legal: Tensor,
+    move outcomes: Tensor) -> Var needs { std.tasks.Tasks } {
+    let rows = targets.shape[0]
+    let mask = Tensor.zeros(legal.shape)
+    for i in 0..mask.len() {
+        if legal.data[i] == 0.0 { mask.data[i] = -1000000000.0 }
+    }
+    let blocked = g.input(mask)
+    let open = g.add(logits, blocked)
+    let log_probs = g.log_softmax(open)
+    let wanted = g.input(targets)
+    let products = g.mul(wanted, log_probs)
+    let summed = g.sum(products)
+    let cross = g.scale(summed, -1.0 / rows.to_f32())
+    let goals = g.input(outcomes)
+    let error = g.sub(values, goals)
+    let squared = g.mul(error, error)
+    let miss = g.mean(squared)
+    g.add(cross, miss)
+}

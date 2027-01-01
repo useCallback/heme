@@ -1,0 +1,173 @@
+namespace heme
+
+// Players, matches between them, Elo ratings and a pool of past opponents.
+
+/// A way of choosing moves.
+pub enum Agent {
+    /// A uniformly random legal move.
+    Random,
+    /// Search with random playouts: the number of simulations.
+    Rollout(u64),
+    /// A network and its number of simulations; with 0 it plays its policy's
+    /// likeliest move without searching.
+    Network(AzNet, u64),
+}
+
+pub fn Agent.choose<G: BoardGame + std.Storable>(agent: Agent, game: G, mut rng: Rng) -> u64 needs { std.tasks.Tasks } {
+    match agent {
+        .Random => random_move(game, mut rng)
+        .Rollout(simulations) => {
+            let tree = search_with_rollouts(game, simulations, 1.4, mut rng)
+            most_visited(tree.visits(game.action_count()).view_of())
+        }
+        .Network(net, simulations) => {
+            if simulations == 0 {
+                let judged = net.judge(game)
+                let best: u64 = 0
+                let score: f32 = -1.0
+                for a in 0..game.action_count() {
+                    if game.legal(a) && judged.priors[a] > score {
+                        best = a
+                        score = judged.priors[a]
+                    }
+                }
+                best
+            } else {
+                let tree = search_with_net(game, net, simulations, 1.5, 0.0, 1.0, mut rng)
+                most_visited(tree.visits(game.action_count()).view_of())
+            }
+        }
+    }
+}
+
+/// Plays a game out from `start`. Returns 1.0 if the player who moves first from
+/// `start` wins, 0.0 if that player loses and 0.5 for a draw.
+pub fn play_match<G: BoardGame + std.Storable>(start: G, first: Agent, second: Agent, mut rng: Rng) -> f32
+    needs { std.tasks.Tasks } {
+    let game = start.dup()
+    let turn: u64 = 0
+    while game.status() == .Ongoing {
+        let move_ = if turn % 2 == 0 { first.choose(game, mut rng) } else { second.choose(game, mut rng) }
+        game.play(move_)
+        turn += 1
+    }
+    if game.status() == .Drawn { return 0.5 }
+    // The side to move has lost.
+    if turn % 2 == 0 { 0.0 } else { 1.0 }
+}
+
+/// Results from the first agent's side.
+@derive(Copy)
+pub struct MatchResult {
+    pub wins: u64
+    pub draws: u64
+    pub losses: u64
+}
+
+pub fn MatchResult.games(r: MatchResult) -> u64 { r.wins + r.draws + r.losses }
+
+/// Wins plus half the draws, as a share of the games.
+pub fn MatchResult.score(r: MatchResult) -> f32 {
+    if r.games() == 0 { return 0.5 }
+    (r.wins.to_f32() + 0.5 * r.draws.to_f32()) / r.games().to_f32()
+}
+
+fn game_seed(seed: u64, index: u64) -> u64 { seed.wrapping_add((index + 1).wrapping_mul(0x9e3779b97f4a7c15)) }
+
+/// `games` games between two agents, played in parallel, taking turns to start.
+/// The result depends only on the arguments.
+pub fn play_series<G: BoardGame + std.Storable>(start: G, agent: Agent, opponent: Agent, games: u64, seed: u64) -> MatchResult
+    needs { std.tasks.Tasks } {
+    let indices: Vec<u64> = []
+    for i in 0..games { indices.push(i) }
+    let scores = std.tasks.par_map(indices.view_of(), |i: u64| -> f32 {
+        let rng = Rng.new(game_seed(seed, i))
+        if i % 2 == 0 {
+            play_match(start, agent, opponent, mut rng)
+        } else {
+            1.0 - play_match(start, opponent, agent, mut rng)
+        }
+    })
+    let out = MatchResult { wins: 0, draws: 0, losses: 0 }
+    for i in 0..scores.len() {
+        if scores[i] > 0.75 { out.wins += 1 } else if scores[i] < 0.25 { out.losses += 1 } else { out.draws += 1 }
+    }
+    out
+}
+
+/// The score Elo's model expects of a player rated `rating` against `other`.
+pub fn elo_expected(rating: f32, other: f32) -> f32 {
+    (1.0 / (1.0 + std.f64.pow(10.0, ((other - rating) / 400.0).to_f64()))).to_f32()
+}
+
+/// The new ratings after one game in which the first player scored `score`.
+pub fn elo_update(rating: f32, other: f32, score: f32, k: f32) -> (f32, f32) {
+    let change = k * (score - elo_expected(rating, other))
+    (rating + change, other - change)
+}
+
+pub struct LeagueMember {
+    pub agent: Agent
+    pub rating: f32
+    pub games: u64
+}
+
+/// Past and fixed opponents of a learner, each with an Elo rating.
+pub struct League {
+    pub members: Vec<LeagueMember>
+    /// The learner's rating.
+    pub rating: f32
+    /// Elo's step size.
+    pub k: f32
+    /// Most members kept; the oldest leaves first.
+    pub capacity: u64
+}
+
+pub fn League.new(capacity: u64) -> League {
+    assert capacity > 0
+    League { members: [], rating: 1000.0, k: 16.0, capacity }
+}
+
+/// Adds an opponent, rated as the learner is now.
+pub fn League.add(mut l: League, move agent: Agent) {
+    let rating = l.rating
+    if l.members.len() == l.capacity {
+        let kept: Vec<LeagueMember> = []
+        let old = std.mem.replace(mut l.members, [])
+        let skip = true
+        for m in move old {
+            if !skip { kept.push(m) }
+            skip = false
+        }
+        l.members = kept
+    }
+    l.members.push(LeagueMember { agent, rating, games: 0 })
+}
+
+/// Draws an opponent, preferring those the learner is least likely to beat
+/// (prioritized fictitious self-play).
+pub fn League.pick(l: League, mut rng: Rng) -> u64 {
+    assert l.members.len() > 0
+    let weights: Vec<f32> = []
+    let total: f32 = 0.0
+    for i in 0..l.members.len() {
+        let miss = 1.0 - elo_expected(l.rating, l.members[i].rating)
+        weights.push(miss * miss + 0.01)
+        total += weights[i]
+    }
+    let target = rng.uniform() * total
+    let seen: f32 = 0.0
+    for i in 0..weights.len() {
+        seen += weights[i]
+        if seen > target { return i }
+    }
+    weights.len() - 1
+}
+
+/// Rates one game of the learner against member `at`.
+pub fn League.record(mut l: League, at: u64, score: f32) {
+    let (mine, theirs) = elo_update(l.rating, l.members[at].rating, score, l.k)
+    l.rating = mine
+    l.members[at].rating = theirs
+    l.members[at].games += 1
+}

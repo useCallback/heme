@@ -1,0 +1,138 @@
+namespace heme
+
+// Two-player, zero-sum, alternating games with perfect information.
+
+/// How a position stands for the player about to move. A game ends when the
+/// player who just moved wins, so the side to move can only have lost or drawn.
+@derive(Copy, Eq)
+pub enum GameStatus {
+    Ongoing,
+    Lost,
+    Drawn,
+}
+
+/// A position of a two-player game. A value of the type is one position; the
+/// board is always described from the side of the player about to move.
+pub trait BoardGame {
+    /// A copy of the position.
+    fn dup(g: Self) -> Self
+    /// Number of distinct actions; every action is below it.
+    fn action_count(g: Self) -> u64
+    /// Length of [[BoardGame.features]].
+    fn feature_count(g: Self) -> u64
+    fn legal(g: Self, action: u64) -> bool
+    /// Plays a legal action and passes the turn.
+    fn play(mut g: Self, action: u64)
+    fn status(g: Self) -> GameStatus
+    /// Appends the position as the side to move sees it.
+    fn features(g: Self, mut out: Vec<f32>)
+}
+
+/// Appends one plane for `own` and one for `other`, a 0 or 1 for each bit.
+fn push_planes(mut out: Vec<f32>, own: u64, other: u64, bits: [u64]) {
+    for bit in bits { out.push(if (own >> bit) & 1 == 1 { 1.0 } else { 0.0 }) }
+    for bit in bits { out.push(if (other >> bit) & 1 == 1 { 1.0 } else { 0.0 }) }
+}
+
+/// Tic-tac-toe. Action `row * 3 + column`.
+@derive(Copy)
+pub struct TicTacToe {
+    /// Marks of the side to move, one bit per square.
+    pub own: u64
+    pub other: u64
+}
+
+pub fn TicTacToe.new() -> TicTacToe { TicTacToe { own: 0, other: 0 } }
+
+fn line_of_three(marks: u64) -> bool {
+    let lines: [u64; 8] = [0x7, 0x38, 0x1c0, 0x49, 0x92, 0x124, 0x111, 0x54]
+    for i in 0..8u64 {
+        if marks & lines[i] == lines[i] { return true }
+    }
+    false
+}
+
+impl BoardGame for TicTacToe {
+    fn dup(g: TicTacToe) -> TicTacToe { g }
+    fn action_count(g: TicTacToe) -> u64 { 9 }
+    fn feature_count(g: TicTacToe) -> u64 { 18 }
+
+    fn legal(g: TicTacToe, action: u64) -> bool {
+        action < 9 && ((g.own | g.other) >> action) & 1 == 0
+    }
+
+    fn play(mut g: TicTacToe, action: u64) {
+        assert g.legal(action)
+        let one: u64 = 1
+        let moved = g.own | (one << action)
+        g.own = g.other
+        g.other = moved
+    }
+
+    fn status(g: TicTacToe) -> GameStatus {
+        if line_of_three(g.other) { return .Lost }
+        if (g.own | g.other) == 0x1ff { return .Drawn }
+        .Ongoing
+    }
+
+    fn features(g: TicTacToe, mut out: Vec<f32>) {
+        push_planes(mut out, g.own, g.other, [0, 1, 2, 3, 4, 5, 6, 7, 8])
+    }
+}
+
+/// Connect Four, 7 columns by 6 rows. Action = column. Bit `column * 7 + row`,
+/// row 0 at the bottom; the seventh bit of each column stays empty so that lines
+/// cannot wrap around.
+@derive(Copy)
+pub struct ConnectFour {
+    pub own: u64
+    pub other: u64
+}
+
+pub fn ConnectFour.new() -> ConnectFour { ConnectFour { own: 0, other: 0 } }
+
+fn line_of_four(marks: u64) -> bool {
+    // Vertical, horizontal and the two diagonals.
+    let steps: [u64; 4] = [1, 7, 6, 8]
+    for i in 0..4u64 {
+        let pairs = marks & (marks >> steps[i])
+        if pairs & (pairs >> (2 * steps[i])) != 0 { return true }
+    }
+    false
+}
+
+impl BoardGame for ConnectFour {
+    fn dup(g: ConnectFour) -> ConnectFour { g }
+    fn action_count(g: ConnectFour) -> u64 { 7 }
+    fn feature_count(g: ConnectFour) -> u64 { 84 }
+
+    fn legal(g: ConnectFour, action: u64) -> bool {
+        action < 7 && ((g.own | g.other) >> (action * 7 + 5)) & 1 == 0
+    }
+
+    fn play(mut g: ConnectFour, action: u64) {
+        assert g.legal(action)
+        let filled = g.own | g.other
+        let row: u64 = 0
+        while (filled >> (action * 7 + row)) & 1 == 1 { row += 1 }
+        let one: u64 = 1
+        let moved = g.own | (one << (action * 7 + row))
+        g.own = g.other
+        g.other = moved
+    }
+
+    fn status(g: ConnectFour) -> GameStatus {
+        if line_of_four(g.other) { return .Lost }
+        // Every cell of every column, without the spare bits.
+        if (g.own | g.other) == 0xfdfbf7efdfbf { return .Drawn }
+        .Ongoing
+    }
+
+    fn features(g: ConnectFour, mut out: Vec<f32>) {
+        let bits: Vec<u64> = []
+        for column in 0..7u64 {
+            for row in 0..6u64 { bits.push(column * 7 + row) }
+        }
+        push_planes(mut out, g.own, g.other, bits.view_of())
+    }
+}

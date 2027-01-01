@@ -1,0 +1,252 @@
+namespace heme
+
+fn llm_about(a: [f32], b: [f32], tolerance: f32) -> bool {
+    if a.len() != b.len() { return false }
+    for i in 0..a.len() {
+        if (a[i] - b[i]).abs() > tolerance { return false }
+    }
+    true
+}
+
+fn rl_model(seed: u64) -> CausalLm {
+    .Llama(Llama.new(.{ vocab: 8, context: 8, width: 16, hidden: 24, heads: 2, kv_heads: 2, head_width: 8,
+        layers: 1 }, seed))
+}
+
+/// The same model with output weights ten times as large, as after pretraining:
+/// adapters cannot move the logits of a random output layer far.
+fn confident_model() -> CausalLm {
+    let (shell, weights) = rl_model(1).take_params()
+    if weights.find("lm_head.weight") is .Some(at) {
+        for i in 0..weights.tensors[at].len() { weights.tensors[at].data[i] *= 10.0 }
+    }
+    shell.with_params(weights)
+}
+
+fn rl_gpt() -> CausalLm { .Gpt2(Gpt.new(.{ vocab: 8, context: 8, width: 16, heads: 2, layers: 1 }, 4)) }
+
+/// The preferred completion is 2 2, the other 3 3, after each of three prompts.
+fn pairs_for_test() -> Vec<PreferencePair> {
+    let out: Vec<PreferencePair> = []
+    for p in [1u64, 4, 5] { out.push(PreferencePair { prompt: [p], chosen: [2, 2], rejected: [3, 3] }) }
+    out
+}
+
+fn preference_gap(policy: LmPolicy) -> f32 needs { std.tasks.Tasks } {
+    try {
+        let found = policy.log_likelihoods([
+            Continuation { prompt: [1], tokens: [2, 2] }, Continuation { prompt: [1], tokens: [3, 3] },
+        ])?
+        found[0] - found[1]
+    } catch { ModelError { .. } => 0.0 / 0.0 }
+}
+
+test "the DPO loss and its gradients match PyTorch" {
+    provide { std.tasks.PoolTasks } {
+        let g = Graph.new()
+        let better = g.param(column([-2.0, -5.0]))
+        let worse = g.param(column([-3.0, -1.0]))
+        let old_better = g.input(column([-2.5, -4.0]))
+        let old_worse = g.input(column([-2.0, -2.0]))
+        let loss = dpo_loss(mut g, better, worse, old_better, old_worse, 0.5)
+        assert (g.value(loss).item() - 0.850066).abs() < 0.00001
+        g.backward(loss)
+        assert llm_about(g.grad(better).data.view_of(), [-0.080205, -0.182765], 0.00001)
+        assert llm_about(g.grad(worse).data.view_of(), [0.080205, 0.182765], 0.00001)
+    }
+}
+
+test "the preference loss and its gradients match PyTorch" {
+    provide { std.tasks.PoolTasks } {
+        let g = Graph.new()
+        let better = g.param(column([1.5, -0.5]))
+        let worse = g.param(column([0.0, 2.0]))
+        let loss = preference_loss(mut g, better, worse)
+        assert (g.value(loss).item() - 1.390152).abs() < 0.00001
+        g.backward(loss)
+        assert llm_about(g.grad(better).data.view_of(), [-0.091213, -0.462071], 0.00001)
+        assert llm_about(g.grad(worse).data.view_of(), [0.091213, 0.462071], 0.00001)
+    }
+}
+
+test "group advantages and the GRPO loss match PyTorch" {
+    provide { std.tasks.PoolTasks } {
+        let adv = group_advantages([1.0, 0.0, 0.5, 0.0, 2.0, 2.0, 2.0, 2.0], 4, 0.0001)
+        assert llm_about(adv.view_of(), [1.30531, -0.783186, 0.261062, -0.783186, 0.0, 0.0, 0.0, 0.0], 0.00001)
+        let g = Graph.new()
+        let new = g.param(Tensor.from_vec([2, 3], [-1.0, -2.0, -0.5, -0.2, -1.5, -3.0]))
+        let loss = grpo_loss(mut g, new, Tensor.from_vec([2, 3], [-1.5, -1.5, -0.5, -0.2, -2.5, -0.1]),
+            Tensor.from_vec([2, 3], [-1.2, -1.0, -0.9, -0.4, -1.5, -0.2]),
+            Tensor.from_vec([2, 3], [1.0, 1.0, 1.0, 1.0, 1.0, 0.0]), [1.2, -0.8], 0.2, 0.1)
+        assert (g.value(loss).item() - 0.196274).abs() < 0.00001
+        g.backward(loss)
+        assert llm_about(g.grad(new).data.view_of(), [0.003021, -0.149944, -0.194505, 0.204532, 0.543656, 0.0], 0.00001)
+    }
+}
+
+test "completion log likelihoods match one sequence at a time, padding or not" {
+    provide { std.tasks.PoolTasks } {
+        for which in 0..2u64 {
+            let policy = LmPolicy.full(if which == 0 { rl_model(1) } else { rl_gpt() })
+            let batch: [Continuation; 2] = [
+                Continuation { prompt: [1, 5], tokens: [2, 7, 3] }, Continuation { prompt: [6], tokens: [4] },
+            ]
+            let found = policy.log_likelihoods(batch)?
+            // By hand: the logits of the sequence without its last token.
+            let model = policy.snapshot()
+            for r in 0..2u64 {
+                let all = batch[r].prompt.clone()
+                for t in batch[r].tokens { all.push(t) }
+                let (shell, weights) = model.dup().take_params()
+                let g = Graph.new()
+                let vars = weights.freeze(mut g)
+                let logits = shell.logits(mut g, vars.view_of(), all[0..(all.len() - 1)], 1)
+                let log_probs = g.value(logits).log_softmax()
+                let total: f32 = 0.0
+                for at in batch[r].prompt.len()..all.len() { total += log_probs.data[(at - 1) * 8 + all[at]] }
+                assert (total - found[r]).abs() < 0.0001
+            }
+        }
+    }
+}
+
+test "bad completions are errors" {
+    provide { std.tasks.PoolTasks } {
+        let policy = LmPolicy.full(rl_model(1))
+        let cases: [Continuation; 3] = [
+            Continuation { prompt: [1], tokens: [8] }, Continuation { prompt: [], tokens: [1] },
+            Continuation { prompt: [1, 2, 3, 4, 5], tokens: [1, 2, 3, 4, 5] },
+        ]
+        for i in 0..3u64 {
+            let refused = try { let _ = policy.log_likelihoods([cases[i].dup()])?; false } catch {
+                ModelError { .. } => true
+            }
+            assert refused
+        }
+    }
+}
+
+test "DPO widens the preference, with all weights and with LoRA" {
+    provide { std.tasks.PoolTasks } {
+        let pairs = pairs_for_test()
+        for lora in [false, true] {
+            let policy = if lora {
+                LmPolicy.adapters(confident_model(), .{ rank: 4, alpha: 8.0, targets: ["q_proj", "v_proj", "up_proj",
+                    "down_proj"] }, 3)?
+            } else {
+                LmPolicy.full(rl_model(1))
+            }
+            let base = policy.frozen.count()
+            let frozen: f32 = if lora { policy.frozen.tensors[0].data[0] } else { 0.0 }
+            let before = preference_gap(policy)
+            let trainer = DpoTrainer.new(move policy, .{ beta: 0.5, lr: 0.01, batch_size: 3 })
+            let first = trainer.train_step(pairs.view_of())?
+            let last = first
+            for _i in 0..30u64 { last = trainer.train_step(pairs.view_of())? }
+            let after = preference_gap(trainer.policy)
+            dbg(before)
+            dbg(after)
+            dbg(first.loss)
+            dbg(last.loss)
+            assert after > before + 2.0
+            assert (first.loss - 0.6931472).abs() < 0.0001 && last.loss < 0.2 && last.accuracy == 1.0
+            if lora { assert trainer.policy.frozen.count() == base && trainer.policy.frozen.tensors[0].data[0] == frozen }
+        }
+    }
+}
+
+test "GRPO raises a rule reward, with all weights and with LoRA" {
+    provide { std.tasks.PoolTasks } {
+        let tasks: [LmTask; 2] = [LmTask { prompt: [1], answer: [] }, LmTask { prompt: [4, 2], answer: [] }]
+        let reward = TokenShare { token: 5 }
+        for lora in [false, true] {
+            let policy = if lora {
+                LmPolicy.adapters(confident_model(), .{ rank: 4, alpha: 8.0, targets: ["q_proj", "v_proj", "up_proj",
+                    "down_proj"] }, 3)?
+            } else {
+                LmPolicy.full(rl_model(1))
+            }
+            let trainer = GrpoTrainer.new(move policy, .{ group: 8, max_tokens: 4, lr: 0.01, seed: 2 })
+            let first = trainer.train_step(tasks, reward)?
+            let last = first
+            for _i in 0..30u64 { last = trainer.train_step(tasks, reward)? }
+            dbg(first.mean_reward)
+            dbg(last.mean_reward)
+            assert first.mean_reward < 0.35 && last.mean_reward > 0.7
+        }
+    }
+}
+
+test "GRPO refuses rewards that do not fit" {
+    provide { std.tasks.PoolTasks } {
+        let trainer = GrpoTrainer.new(LmPolicy.full(rl_model(1)), .{ group: 2, max_tokens: 2 })
+        let two: [Continuation; 2] = [
+            Continuation { prompt: [1], tokens: [2] }, Continuation { prompt: [1], tokens: [3] },
+        ]
+        let short = try { let _ = trainer.update(two, [1.0])?; false } catch { ModelError { .. } => true }
+        let infinite = try { let _ = trainer.update(two, [1.0, 1.0 / 0.0])?; false } catch { ModelError { .. } => true }
+        assert short && infinite && trainer.step == 0
+    }
+}
+
+test "exact answers stop at the end token" {
+    let task = LmTask { prompt: [1], answer: [2, 3] }
+    let rule = ExactAnswer { eos: .Some(0) }
+    assert rule.score(task, [2, 3, 0, 7]) == 1.0 && rule.score(task, [2, 3]) == 1.0
+    assert rule.score(task, [2, 0, 3]) == 0.0 && rule.score(task, [2, 3, 3]) == 0.0
+    let share = TokenShare { token: 2 }
+    assert share.score(task, [2, 3, 2, 2]) == 0.75 && share.score(task, []) == 0.0
+}
+
+test "a reward model learns which completion is preferred" {
+    provide { std.tasks.PoolTasks } {
+        // The side with token 2 wins, wherever it stands.
+        let train: [PreferencePair; 4] = [
+            PreferencePair { prompt: [1], chosen: [2, 4], rejected: [3, 4] },
+            PreferencePair { prompt: [5], chosen: [4, 2], rejected: [4, 6] },
+            PreferencePair { prompt: [6], chosen: [2, 7], rejected: [6, 7] },
+            PreferencePair { prompt: [4], chosen: [7, 2], rejected: [7, 3] },
+        ]
+        for lora in [false, true] {
+            let backbone = if lora {
+                LmPolicy.adapters(rl_model(2), .{ rank: 4, alpha: 8.0, targets: ["q_proj", "v_proj"] }, 3)?
+            } else {
+                LmPolicy.full(rl_model(2))
+            }
+            let model = RewardModel.new(move backbone, .{ lr: 0.01, head_lr: 0.05 })
+            let first = model.train_step(train)?
+            let last = first
+            for _i in 0..40u64 { last = model.train_step(train)? }
+            dbg(first)
+            dbg(last)
+            assert (first - 0.6931472).abs() < 0.0001 && last < 0.2
+            assert model.accuracy(train)? == 1.0
+        }
+    }
+}
+
+test "preference and prompt files are read, and bad ones are errors" {
+    let tokenizer = Tokenizer.train("yes no maybe ask yes no", 270)
+    let good = "{\"prompt\": \"ask\", \"chosen\": \"yes\", \"rejected\": \"no\"}\n\n"
+    let pairs = parse_preferences(good, tokenizer, 32, .Some(0))?
+    assert pairs.len() == 1 && pairs[0].prompt.len() > 0
+    assert pairs[0].chosen[pairs[0].chosen.len() - 1] == 0
+    let tasks = parse_tasks("{\"prompt\": \"ask\", \"answer\": \"yes\"}\n{\"prompt\": \"no\"}", tokenizer, 32)?
+    assert tasks.len() == 2 && tasks[0].answer.len() > 0 && tasks[1].answer.len() == 0
+    let deep = ""
+    for _i in 0..100000u64 { deep.push("[") }
+    let long = "{\"prompt\": \"ask ask ask ask ask\", \"chosen\": \"yes\", \"rejected\": \"no\"}"
+    for bad in ["", "not json", "[1, 2]", "{\"prompt\": \"ask\", \"chosen\": \"yes\"}",
+        "{\"prompt\": 3, \"chosen\": \"yes\", \"rejected\": \"no\"}",
+        "{\"prompt\": \"\", \"chosen\": \"yes\", \"rejected\": \"no\"}",
+        "{\"prompt\": \"ask\", \"chosen\": \"\", \"rejected\": \"no\"}", deep, long] {
+        let refused = try { let _ = parse_preferences(bad, tokenizer, 4, .None)?; false } catch {
+            FormatError { .. } => true
+        }
+        assert refused
+    }
+    let refused = try { let _ = parse_tasks("{\"prompt\": \"ask\", \"answer\": 1}", tokenizer, 32)?; false } catch {
+        FormatError { .. } => true
+    }
+    assert refused
+}

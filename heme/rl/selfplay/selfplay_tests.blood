@@ -1,0 +1,212 @@
+namespace heme
+
+fn play_all<G: BoardGame + std.Storable>(mut game: G, moves: [u64]) {
+    for m in moves { game.play(m) }
+}
+
+fn selfplay_near(a: [f32], b: [f32]) -> bool {
+    if a.len() != b.len() { return false }
+    for i in 0..a.len() {
+        if (a[i] - b[i]).abs() > 0.00001 { return false }
+    }
+    true
+}
+
+test "tic-tac-toe ends on a line or a full board" {
+    let game = TicTacToe.new()
+    play_all(mut game, [0, 3, 1, 4])
+    assert game.status() == .Ongoing && !game.legal(0) && game.legal(2) && !game.legal(9)
+    game.play(2)
+    assert game.status() == .Lost
+    let full = TicTacToe.new()
+    play_all(mut full, [0, 1, 2, 4, 3, 5, 7, 6, 8])
+    assert full.status() == .Drawn
+    // The features show the board from the side to move.
+    let seen: Vec<f32> = []
+    let two = TicTacToe.new()
+    play_all(mut two, [4, 0])
+    two.features(mut seen)
+    assert seen.len() == 18 && seen[4] == 1.0 && seen[9] == 1.0 && seen[0] == 0.0
+}
+
+test "connect four counts every direction and does not wrap" {
+    let across = ConnectFour.new()
+    play_all(mut across, [0, 0, 1, 1, 2, 2, 3])
+    assert across.status() == .Lost
+    let up = ConnectFour.new()
+    play_all(mut up, [5, 6, 5, 6, 5, 6, 5])
+    assert up.status() == .Lost
+    let rising = ConnectFour.new()
+    play_all(mut rising, [0, 1, 1, 2, 2, 3, 2, 3, 3, 6, 3])
+    assert rising.status() == .Lost
+    let falling = ConnectFour.new()
+    play_all(mut falling, [6, 5, 5, 4, 4, 3, 4, 3, 3, 0, 3])
+    assert falling.status() == .Lost
+    // Three on top of one column and one at the bottom of the next are no line.
+    let apart = ConnectFour { own: 0, other: 0x38 | 0x80 }
+    assert apart.status() == .Ongoing
+    let column = ConnectFour.new()
+    play_all(mut column, [0, 0, 0, 0, 0, 0])
+    assert !column.legal(0) && column.legal(1) && column.status() == .Ongoing
+    let full: Vec<u64> = []
+    for c in 0..7u64 {
+        for r in 0..6u64 { full.push(c * 7 + r) }
+    }
+    let mask: u64 = 0
+    let one: u64 = 1
+    for bit in full { mask = mask | (one << bit) }
+    assert mask == 0xfdfbf7efdfbf
+}
+
+test "search takes a win and blocks a loss" {
+    let rng = Rng.new(1)
+    // X on 0 and 1, O on 3 and 4: X wins at 2.
+    let winning = TicTacToe.new()
+    play_all(mut winning, [0, 3, 1, 4])
+    let tree = search_with_rollouts(winning, 300, 1.4, mut rng)
+    assert most_visited(tree.visits(9).view_of()) == 2
+    // X threatens 2 and O has nothing better than to block it.
+    let threatened = TicTacToe.new()
+    play_all(mut threatened, [0, 4, 1])
+    let reply = search_with_rollouts(threatened, 2000, 1.4, mut rng)
+    assert most_visited(reply.visits(9).view_of()) == 2
+    let four = ConnectFour.new()
+    play_all(mut four, [0, 6, 1, 6, 2, 5])
+    let found = search_with_rollouts(four, 600, 1.4, mut rng)
+    assert most_visited(found.visits(7).view_of()) == 3
+}
+
+test "the AlphaZero loss and its gradients match PyTorch" {
+    provide { std.tasks.PoolTasks } {
+        let g = Graph.new()
+        let logits = g.param(Tensor.from_vec([2, 3], [0.5, -1.0, 2.0, 1.0, 0.0, -0.5]))
+        let values = g.param(Tensor.from_vec([2, 1], [0.2, -0.4]))
+        let loss = alphazero_loss(mut g, logits, values,
+            Tensor.from_vec([2, 3], [0.75, 0.25, 0.0, 0.1, 0.6, 0.3]),
+            Tensor.from_vec([2, 3], [1.0, 1.0, 0.0, 1.0, 1.0, 1.0]), Tensor.from_vec([2, 1], [1.0, -1.0]))
+        assert (g.value(loss).item() - 1.545391).abs() < 0.00001
+        g.backward(loss)
+        assert selfplay_near(g.grad(logits).data.view_of(), [0.033787, -0.033787, 0.0, 0.264266, -0.184388, -0.079878])
+        assert selfplay_near(g.grad(values).data.view_of(), [-0.8, 0.6])
+    }
+}
+
+test "Elo ratings and the league" {
+    assert (elo_expected(1500.0, 1600.0) - 0.359935).abs() < 0.00001
+    let (a, b) = elo_update(1500.0, 1600.0, 1.0, 32.0)
+    assert (a - 1520.482).abs() < 0.001 && (b - 1579.518).abs() < 0.001
+    let league = League.new(2)
+    league.add(.Random)
+    league.add(.Rollout(1))
+    league.add(.Rollout(2))
+    assert league.members.len() == 2
+    assert league.members[0].agent is .Rollout(1)
+    // The opponent the learner beats least is drawn most.
+    league.members[0].rating = 400.0
+    league.members[1].rating = 1600.0
+    let rng = Rng.new(3)
+    let strong: u64 = 0
+    for _i in 0..200u64 {
+        if league.pick(mut rng) == 1 { strong += 1 }
+    }
+    assert strong > 180
+    league.record(1, 1.0)
+    assert league.rating > 1000.0 && league.members[1].rating < 1600.0 && league.members[1].games == 1
+}
+
+test "matches are reproducible and search beats random play" {
+    provide { std.tasks.PoolTasks } {
+        let start = TicTacToe.new()
+        let strong: Agent = .Rollout(100)
+        let weak: Agent = .Random
+        let first = play_series(start, strong, weak, 20, 5)
+        let again = play_series(start, strong, weak, 20, 5)
+        assert first.games() == 20 && first.wins == again.wins && first.losses == again.losses
+        assert first.score() > 0.85
+    }
+}
+
+test "centered ranks share ties" {
+    assert selfplay_near(centered_ranks([3.0, -1.0, 10.0]).view_of(), [0.0, -0.5, 0.5])
+    assert selfplay_near(centered_ranks([1.0, 2.0, 1.0, 5.0]).view_of(), [-0.33333334, 0.16666667, -0.33333334, 0.5])
+}
+
+fn distance(params: Params) -> f32 {
+    let total: f32 = 0.0
+    for i in 0..params.tensors[0].len() {
+        let d = params.tensors[0].data[i] - 1.0
+        total += d * d
+    }
+    total
+}
+
+test "evolution strategies climb to the optimum" {
+    let params = Params.new()
+    let _ = params.add("x", Tensor.zeros([4]))
+    let config = EsConfig { pairs: 8, sigma: 0.1, lr: 0.05 }
+    let rng = Rng.new(2)
+    for _step in 0..200u64 {
+        let generation = evolution_ask(params, config, mut rng)
+        let scores: Vec<f32> = []
+        for i in 0..generation.candidates.len() { scores.push(0.0 - distance(generation.candidates[i])) }
+        evolution_update(mut params, generation, scores.view_of(), config)
+    }
+    assert distance(params) < 0.1
+}
+
+test "AlphaZero learns tic-tac-toe from self-play" {
+    provide { std.tasks.PoolTasks } {
+        let start = TicTacToe.new()
+        let net = AzNet.for_game(start, [64, 64], 1)
+        let untrained: Agent = .Network(net.dup(), 0)
+        let before = play_series(start, untrained, .Random, 200, 11)
+        let trainer = AlphaZero.new(move net,
+            .{ simulations: 40, games: 16, league_games: 4, steps: 40, lr: 0.01 }, 7)
+        trainer.snapshot(0)
+        let first: f32 = 0.0
+        let last: f32 = 0.0
+        let rated: u64 = 0
+        for i in 0..20u64 {
+            let report = trainer.train_iteration(start)
+            if i == 0 { first = report.loss }
+            last = report.loss
+            rated += report.league.games()
+            if i % 5 == 4 { trainer.snapshot(0) }
+        }
+        let learned: Agent = .Network(trainer.net.dup(), 0)
+        let after = play_series(start, learned, .Random, 200, 11)
+        dbg(first)
+        dbg(last)
+        dbg(before.score())
+        dbg(after.score())
+        dbg(after.losses)
+        dbg(trainer.league.rating)
+        assert last < first
+        assert after.score() > before.score() + 0.2 && after.score() > 0.85
+        assert rated == 80 && trainer.league.members.len() == 5
+    }
+}
+
+test "connect four self-play trains, and the same seed gives the same weights" {
+    provide { std.tasks.PoolTasks } {
+        let start = ConnectFour.new()
+        let config = AlphaZeroConfig { simulations: 12, games: 4, league_games: 2, steps: 8, batch_size: 16,
+            buffer: 60 }
+        let one = AlphaZero.new(AzNet.for_game(start, [32], 2), config, 3)
+        let two = AlphaZero.new(AzNet.for_game(start, [32], 2), config, 3)
+        one.snapshot(0)
+        two.snapshot(0)
+        for _i in 0..3u64 {
+            let a = one.train_iteration(start)
+            let b = two.train_iteration(start)
+            assert a.positions == b.positions && a.loss == b.loss
+        }
+        // The buffer wrapped around and stayed at its size.
+        assert one.buffer.len() == 60
+        for i in 0..one.net.params.tensors.len() {
+            for k in 0..one.net.params.tensors[i].len() {
+                assert one.net.params.tensors[i].data[k] == two.net.params.tensors[i].data[k]
+            }
+        }
+    }
+}

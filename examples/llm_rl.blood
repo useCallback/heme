@@ -1,0 +1,90 @@
+namespace heme_examples.llm_rl
+
+// The three steps of reinforcement learning on a language model, on a model
+// small enough to train in seconds: preference pairs from JSON lines, DPO, a
+// reward model from the same pairs, and GRPO with a rule written here.
+//
+// `heme.LmPolicy.adapters` trains LoRA adapters instead, on a pretrained model;
+// they cannot do much on the random weights used here.
+//
+//     blood run heme_examples.llm_rl.main
+
+const PAIRS: str = r#"{"prompt": "a:", "chosen": " yes", "rejected": " no"}
+{"prompt": "b:", "chosen": " yes", "rejected": " no"}
+{"prompt": "c:", "chosen": " yes", "rejected": " no"}
+"#
+
+/// The share of a completion's tokens that are among `tokens`.
+struct Spells {
+    tokens: Vec<u64>
+}
+
+impl heme.Reward for Spells {
+    fn score(r: Spells, task: heme.LmTask, completion: [u64]) -> f32 {
+        if completion.len() == 0 { return 0.0 }
+        let hits: u64 = 0
+        for t in completion {
+            if r.tokens.contains(t) { hits += 1 }
+        }
+        hits.to_f32() / completion.len().to_f32()
+    }
+}
+
+pub fn main() -> u8 needs { std.sys.Stdio } {
+    provide { std.tasks.PoolTasks } { run() }
+}
+
+fn model(vocab: u64) -> heme.CausalLm {
+    .Llama(heme.Llama.new(.{ vocab, context: 24, width: 32, hidden: 48, heads: 2, kv_heads: 2, head_width: 16,
+        layers: 1 }, 1))
+}
+
+fn run() -> u8 needs { std.tasks.Tasks, std.sys.Stdio } {
+    try {
+        let tokenizer = heme.Tokenizer.train("a: yes no b: yes no c: yes no", 270)
+        let pairs = heme.parse_preferences(PAIRS, tokenizer, 24, .None)?
+        let vocab: u64 = 270
+
+        let dpo = heme.DpoTrainer.new(heme.LmPolicy.full(model(vocab)), .{ beta: 0.5, lr: 0.01, batch_size: 3 })
+        for i in 0..41u64 {
+            let report = dpo.train_step(pairs.view_of())?
+            if i % 10 == 0 {
+                std.sys.Stdio.write_out("dpo step $i loss ${report.loss} accuracy ${report.accuracy}\n")?
+            }
+        }
+
+        let judge = heme.RewardModel.new(heme.LmPolicy.full(model(vocab)), .{ lr: 0.01, head_lr: 0.05 })
+        for i in 0..41u64 {
+            let loss = judge.train_step(pairs.view_of())?
+            if i % 10 == 0 { std.sys.Stdio.write_out("reward model step $i loss $loss\n")? }
+        }
+
+        // What the reward model says of a pair it learned from and of its reverse.
+        let seen = judge.accuracy(pairs.view_of())?
+        std.sys.Stdio.write_out("reward model accuracy $seen\n")?
+
+        // GRPO: reward each completion for the share of its tokens that spell " yes".
+        let tasks = heme.parse_tasks("{\"prompt\": \"a:\"}\n{\"prompt\": \"b:\"}", tokenizer, 24)?
+        let rule = Spells { tokens: tokenizer.encode(" yes") }
+        let grpo = heme.GrpoTrainer.new(heme.LmPolicy.full(model(vocab)),
+            .{ group: 16, max_tokens: 3, lr: 0.01, seed: 2 })
+        for i in 0..61u64 {
+            let report = grpo.train_step(tasks.view_of(), rule)?
+            if i % 10 == 0 { std.sys.Stdio.write_out("grpo step $i mean reward ${report.mean_reward}\n")? }
+        }
+        let written = grpo.sample(tasks.view_of())?
+        let text = tokenizer.decode(written[0].tokens.view_of())
+        std.sys.Stdio.write_out("after 'a:' the policy writes '$text'\n")?
+    } catch {
+        std.sys.IoError { .. } => return 1
+        heme.FormatError { message } => {
+            std.sys.Stdio.eprintln("llm_rl: $message")
+            return 1
+        }
+        heme.ModelError { message } => {
+            std.sys.Stdio.eprintln("llm_rl: $message")
+            return 1
+        }
+    }
+    0
+}

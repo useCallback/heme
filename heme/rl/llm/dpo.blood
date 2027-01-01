@@ -1,0 +1,94 @@
+namespace heme
+
+// Direct preference optimization (Rafailov et al. 2023).
+
+/// The mean of `-ln sigmoid(beta * ((chosen - rejected) - (reference_chosen -
+/// reference_rejected)))`. All four are summed log probabilities, `[rows, 1]`.
+pub fn dpo_loss(mut g: Graph, chosen_policy: Var, rejected_policy: Var, reference_chosen: Var,
+    reference_rejected: Var, beta: f32) -> Var needs { std.tasks.Tasks } {
+    let policy = g.sub(chosen_policy, rejected_policy)
+    let reference = g.sub(reference_chosen, reference_rejected)
+    let margin = g.sub(policy, reference)
+    // -ln sigmoid(x) = softplus(-x).
+    let scaled = g.scale(margin, 0.0 - beta)
+    let losses = g.map(scaled, .Softplus)
+    g.mean(losses)
+}
+
+@derive(Copy)
+pub struct DpoConfig {
+    pub beta: f32 = 0.1
+    pub lr: f32 = 0.0001
+    pub weight_decay: f32 = 0.0
+    /// Pairs per update.
+    pub batch_size: u64 = 4
+    /// Largest norm of the joint gradient; 0 does not clip.
+    pub clip: f32 = 1.0
+    pub seed: u64 = 0
+}
+
+pub struct DpoTrainer {
+    pub policy: LmPolicy
+    /// The model as it was when training started.
+    pub reference: LmPolicy
+    pub optimizer: Optimizer
+    pub config: DpoConfig
+    pub step: u64
+}
+
+pub fn DpoTrainer.new(move policy: LmPolicy, config: DpoConfig) -> DpoTrainer needs { std.tasks.Tasks } {
+    assert config.batch_size > 0
+    let reference = LmPolicy.full(policy.snapshot())
+    let optimizer = Optimizer.new(.AdamW, policy.weights, config.lr, config.weight_decay)
+    DpoTrainer { policy, reference, optimizer, config, step: 0 }
+}
+
+/// What one update saw, before the weights changed.
+@derive(Copy)
+pub struct DpoReport {
+    pub loss: f32
+    /// Share of pairs whose preferred side gained on the other, relative to the
+    /// reference.
+    pub accuracy: f32
+    /// Mean of that gain in log probability.
+    pub margin: f32
+}
+
+/// One update on the next batch of `pairs`.
+pub fn DpoTrainer.train_step(mut t: DpoTrainer, pairs: [PreferencePair]) -> DpoReport
+    needs { std.tasks.Tasks } fails { ModelError } {
+    if pairs.len() == 0 { fail ModelError { message: "no preference pairs" } }
+    let c = t.config
+    let batch = preference_batch(pairs, c.batch_size, c.seed, t.step)
+    let reference = t.reference.log_likelihoods(batch.view_of())?
+    let rows = batch.len() / 2
+
+    let g = Graph.new()
+    let (vars, trained) = t.policy.variables(mut g, true)
+    let found = completion_log_probs(t.policy.model, mut g, vars.view_of(), batch.view_of())
+    let sums = masked_row_sums(mut g, found.values, found.mask)
+    let better = g.narrow(sums, 0, 0, rows)
+    let worse = g.narrow(sums, 0, rows, 2 * rows)
+    let old_better = g.input(column(reference[0..rows].to_vec()))
+    let old_worse = g.input(column(reference[rows..(2 * rows)].to_vec()))
+    let loss = dpo_loss(mut g, better, worse, old_better, old_worse, c.beta)
+
+    let right: u64 = 0
+    let total: f32 = 0.0
+    for i in 0..rows {
+        let gain = (g.value(sums).data[i] - g.value(sums).data[rows + i]) - (reference[i] - reference[rows + i])
+        if gain > 0.0 { right += 1 }
+        total += gain
+    }
+
+    g.backward(loss)
+    let grads = g.grads_of(trained.view_of())
+    if c.clip > 0.0 { let _ = clip_grad_norm(mut grads, c.clip) }
+    t.optimizer.step(mut t.policy.weights, grads.view_of())
+    t.step += 1
+    DpoReport {
+        loss: g.value(loss).item(),
+        accuracy: right.to_f32() / rows.to_f32(),
+        margin: total / rows.to_f32(),
+    }
+}

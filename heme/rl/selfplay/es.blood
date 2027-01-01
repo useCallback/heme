@@ -1,0 +1,80 @@
+namespace heme
+
+// Evolution strategies (Salimans et al. 2017): perturb the weights, score each
+// copy, and move towards the better ones. No gradients of the score are needed.
+// The score is the caller's code, so the step is split: ask, score, update.
+
+@derive(Copy)
+pub struct EsConfig {
+    /// Pairs of opposite perturbations per step.
+    pub pairs: u64 = 16
+    /// Standard deviation of the perturbations.
+    pub sigma: f32 = 0.05
+    pub lr: f32 = 0.02
+}
+
+/// Ranks of `scores` scaled to `[-0.5, 0.5]`; equal scores share their mean rank.
+pub fn centered_ranks(scores: [f32]) -> Vec<f32> {
+    let n = scores.len()
+    let out: Vec<f32> = Vec.filled(n, 0.0)
+    if n < 2 { return out }
+    for i in 0..n {
+        let below: u64 = 0
+        let equal: u64 = 0
+        for k in 0..n {
+            if scores[k] < scores[i] { below += 1 } else if scores[k] == scores[i] { equal += 1 }
+        }
+        let rank = below.to_f32() + 0.5 * (equal - 1).to_f32()
+        out[i] = rank / (n - 1).to_f32() - 0.5
+    }
+    out
+}
+
+fn perturbed(params: Params, seed: u64, sigma: f32) -> Params {
+    let rng = Rng.new(seed)
+    let out = Params.new()
+    for i in 0..params.tensors.len() {
+        let t = params.tensors[i].dup()
+        for k in 0..t.len() { t.data[k] += sigma * rng.normal() }
+        let _ = out.add(params.names[i].clone(), t)
+    }
+    out
+}
+
+/// The perturbations of one step: their seeds, and the weights to score, two
+/// per seed (added, then subtracted).
+pub struct EsGeneration {
+    pub seeds: Vec<u64>
+    pub candidates: Vec<Params>
+}
+
+/// Draws one generation of antithetic perturbations of `params`. Score every
+/// candidate, in parallel if the score allows it, and pass the scores to
+/// [[evolution_update]].
+pub fn evolution_ask(params: Params, config: EsConfig, mut rng: Rng) -> EsGeneration {
+    assert config.pairs > 0 && config.sigma > 0.0
+    let seeds: Vec<u64> = []
+    let candidates: Vec<Params> = []
+    for i in 0..config.pairs {
+        let high = rng.next_u32().to_u64() << 32
+        seeds.push(high | rng.next_u32().to_u64())
+        candidates.push(perturbed(params, seeds[i], config.sigma))
+        candidates.push(perturbed(params, seeds[i], 0.0 - config.sigma))
+    }
+    EsGeneration { seeds, candidates }
+}
+
+/// Moves `params` towards the candidates that scored higher.
+pub fn evolution_update(mut params: Params, generation: EsGeneration, scores: [f32], config: EsConfig) {
+    let pairs = generation.seeds.len()
+    assert scores.len() == 2 * pairs
+    let ranks = centered_ranks(scores)
+    let scale = config.lr / (pairs.to_f32() * config.sigma)
+    for p in 0..pairs {
+        let weight = 0.5 * scale * (ranks[2 * p] - ranks[2 * p + 1])
+        let noise = Rng.new(generation.seeds[p])
+        for i in 0..params.tensors.len() {
+            for k in 0..params.tensors[i].len() { params.tensors[i].data[k] += weight * noise.normal() }
+        }
+    }
+}

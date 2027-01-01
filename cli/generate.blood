@@ -76,14 +76,14 @@ pub fn generate(request: GenerateRequest)
     let dir = request.dir.clone()
     let engine = heme.Engine.new(heme.load_model(dir)?)
     if request.int8 { engine.quantize() }
-    let tokenizer = heme.Tokenizer.load("$dir/tokenizer.json")?
+    let tokenizer = heme.Tokenizer.load("${model_folder(dir)}/tokenizer.json")?
     let ids = tokenizer.encode(request.prompt)
     if ids.len() == 0 { fail heme_cli.UsageError { message: "the prompt has no known tokens" } }
     for id in ids {
         if id >= engine.vocab { fail heme_cli.UsageError { message: "the tokenizer does not match the model" } }
     }
     if ids.len() > engine.context { fail heme_cli.UsageError { message: "the prompt is longer than the model context" } }
-    let stop = heme.load_stop_tokens(dir)?
+    let stop = heme.load_stop_tokens(model_folder(dir))?
     let session = heme.Session.new(ids.view_of())
     let rng = heme.Rng.new(request.seed)
     let _stopped = if request.speculate {

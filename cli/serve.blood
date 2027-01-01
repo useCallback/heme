@@ -360,13 +360,13 @@ pub fn serve(dir: str, port: u16, int8: bool)
     fails { std.sys.IoError, heme.FormatError, heme.ModelError } {
     let engine = heme.Engine.new(heme.load_model(dir)?)
     if int8 { engine.quantize() }
-    let tokenizer = heme.Tokenizer.load("$dir/tokenizer.json")?
-    let stop = heme.load_stop_tokens(dir)?
+    let tokenizer = heme.Tokenizer.load("${model_folder(dir)}/tokenizer.json")?
+    let stop = heme.load_stop_tokens(model_folder(dir))?
     let listener = std.sys.Net.listen(std.sys.SocketAddr.localhost(port), .{})?
     defer std.sys.Net.close_quiet(move listener)
     std.sys.Net.set_nonblocking(listener, true)?
     std.sys.Stdio.write_out("serving $dir on http://127.0.0.1:$port\n")?
-    let template = chat_template(dir)?
+    let template = chat_template(model_folder(dir))?
     let server = Server {
         engine,
         tokenizer,

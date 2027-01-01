@@ -39,7 +39,8 @@ pub enum Op {
 }
 
 /// The autograd tape. Values live in an arena and ops refer to them by index,
-/// so no reference counting is needed. Build a fresh graph for every step.
+/// so no reference counting is needed. Keep one graph and call [[Graph.reset]]
+/// between steps, which reuses its memory.
 pub struct Graph {
     pub values: Vec<Tensor>
     pub ops: Vec<Op>

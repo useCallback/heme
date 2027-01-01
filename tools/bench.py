@@ -1,4 +1,4 @@
-"""The same workloads as `heme.bench.main`, in PyTorch on CPU."""
+"""The same workloads as `heme_checks.bench`, in PyTorch on CPU."""
 
 import time
 

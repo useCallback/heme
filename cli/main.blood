@@ -67,13 +67,28 @@ fn dispatch(args: Vec<str>) -> u8
         heme_cli.UsageError { message } => failure = message.clone()
         heme.FormatError { message } => failure = message.clone()
         heme.ModelError { message } => failure = message.clone()
-        std.sys.IoError { .. } => failure = "cannot read or write a file"
+        std.sys.IoError { .. } => failure = "cannot read or write a file: check the paths given to `heme $command`"
     }
     if !failure.is_empty() {
         std.sys.Stdio.eprintln("heme: $failure")
         return 1
     }
     0
+}
+
+/// The folder holding a model's tokenizer and settings: a model directory
+/// itself, or the folder around a `.gguf` file.
+pub fn model_folder(model: str) -> str {
+    if !model.ends_with(".gguf") { return model.clone() }
+    let bytes: [u8] = model
+    let end = bytes.len()
+    while end > 0 {
+        end -= 1
+        if bytes[end] == 47 || bytes[end] == 92 {
+            return std.sys.decode_utf8_lossy(bytes[0..end].to_vec())
+        }
+    }
+    "."
 }
 
 /// The optional fourth argument, a count.

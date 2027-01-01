@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+- `heme generate` and `serve` accept a `.gguf` file, with `tokenizer.json` beside it.
+- Release binaries for Linux and Windows, with checksums.
 - `heme serve` supports `stop` and reports `usage`.
 - The matrix multiply reads transposed operands through strides and packs across
   threads: matmul gradients no longer copy or transpose their inputs, and

@@ -4,14 +4,13 @@
 
 | Language | Folder | Status |
 |---|---|---|
-| C | `capi/heme.h`, `capi/example.c` | built and run on Windows x64 |
-| Python | `bindings/python` | tested on Windows x64, Python 3.14 |
-| Node.js | `bindings/node` | tested on Windows x64, Node 24 |
-| C# | `bindings/csharp` | run with .NET Framework 4 only; no .NET SDK build |
-| R | `bindings/r/heme` | **never run**; C glue syntax-checked only |
+| C | `capi/heme.h`, `capi/example.c` | run on Windows x64 and in Linux CI |
+| Python | `bindings/python` | tested on Windows x64 and in Linux CI |
+| Node.js | `bindings/node` | tested on Windows x64 and in Linux CI |
+| C# | `bindings/csharp` | tested in Linux CI with .NET 8 |
+| R | `bindings/r/heme` | tested in Linux CI |
 
-Nothing here has run on Linux or macOS, and the `bindings` CI workflow has not
-run.
+Nothing here has run on macOS.
 
 ## Build
 

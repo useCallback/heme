@@ -1,8 +1,6 @@
 # Heme for R
 
-**Untested.** R was not available when this was written: the package has never
-been installed or run. The C glue was only syntax-checked against stand-in R
-headers. The `bindings` CI workflow would test it, but has not run yet.
+Tested in the `bindings` CI workflow on Linux. Not yet tried on Windows or macOS.
 
 Build the library first (see [docs/bindings.md](../../docs/bindings.md)), then:
 

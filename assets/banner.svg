@@ -1,0 +1,34 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="1200" height="320" viewBox="0 0 1200 320" role="img" aria-label="Heme: machine learning, written in Blood">
+  <defs>
+    <linearGradient id="bg" x1="0" y1="0" x2="1" y2="1">
+      <stop offset="0" stop-color="#14080b"/>
+      <stop offset="1" stop-color="#2a0b12"/>
+    </linearGradient>
+    <linearGradient id="red" x1="0" y1="0" x2="0" y2="1">
+      <stop offset="0" stop-color="#ff5a67"/>
+      <stop offset="1" stop-color="#b3122f"/>
+    </linearGradient>
+  </defs>
+  <rect width="1200" height="320" rx="18" fill="url(#bg)"/>
+  <!-- a small network, feeding forward -->
+  <g stroke="#ff5a67" stroke-opacity="0.28" stroke-width="1.5" fill="none">
+    <path d="M830 80 L950 60 M830 80 L950 130 M830 160 L950 130 M830 160 L950 200 M830 240 L950 200 M830 240 L950 262"/>
+    <path d="M830 80 L950 200 M830 240 L950 130"/>
+    <path d="M950 60 L1070 110 M950 130 L1070 110 M950 200 L1070 110 M950 130 L1070 210 M950 200 L1070 210 M950 262 L1070 210"/>
+    <path d="M1070 110 L1140 160 M1070 210 L1140 160"/>
+  </g>
+  <g fill="url(#red)">
+    <circle cx="830" cy="80" r="11"/><circle cx="830" cy="160" r="11"/><circle cx="830" cy="240" r="11"/>
+    <circle cx="950" cy="60" r="9"/><circle cx="950" cy="130" r="13"/><circle cx="950" cy="200" r="13"/><circle cx="950" cy="262" r="9"/>
+    <circle cx="1070" cy="110" r="14"/><circle cx="1070" cy="210" r="14"/>
+    <circle cx="1140" cy="160" r="17"/>
+  </g>
+  <!-- drop -->
+  <path d="M118 74 C118 74 70 140 70 174 a48 48 0 0 0 96 0 C166 140 118 74 118 74 Z" fill="url(#red)"/>
+  <path d="M96 176 a24 24 0 0 0 22 24" stroke="#ffd7da" stroke-width="7" stroke-linecap="round" fill="none"/>
+  <g font-family="'Segoe UI', Helvetica, Arial, sans-serif">
+    <text x="200" y="170" font-size="104" font-weight="800" fill="#ffffff" letter-spacing="-2">Heme</text>
+    <text x="204" y="216" font-size="27" fill="#ffb3b9">Machine learning, written in Blood</text>
+    <text x="204" y="254" font-size="19" fill="#b89a9e">Build · Train · Fine-tune · Serve — one language, no Python at run time</text>
+  </g>
+</svg>

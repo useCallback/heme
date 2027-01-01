@@ -111,8 +111,8 @@ tested in CI on Linux. [docs/bindings.md](docs/bindings.md)
 | **Autograd** | Arithmetic, activations, shape ops, norms, convolution, dropout, losses, fused attention and cross entropy |
 | **Layers and models** | MLP, CNN, batch norm, RNN / GRU / LSTM, transformer encoder, BERT, ViT, GPT-2, LLaMA family |
 | **Training** | AdamW, **Muon**, SGD, RMSprop, Adagrad; schedules, checkpoints, data loader, LoRA in PEFT format |
-| **Reinforcement learning** | REINFORCE, DQN, PPO with cart-pole and grid world |
-| **Inference** | KV cache, int8, continuous batching, prefix reuse, speculative decoding, top-k / top-p / min-p |
+| **Reinforcement learning** | [PPO, A2C, DQN, SAC, TD3](docs/rl.md), imitation and offline RL, [self-play, DPO and GRPO](docs/rl-selfplay.md), actor-learner training |
+| **Inference** | KV cache, int8, continuous batching, prefix reuse, speculative decoding, JSON mode and choices, top-k / top-p / min-p |
 | **Serving** | Completions and chat with streaming, [OpenAI-compatible](docs/serving.md) |
 | **Formats** | safetensors, PyTorch `.pt` (never executes pickles), GGUF incl. llama.cpp K-quants, ONNX, npy / npz |
 | **Tokenizers** | Byte-level BPE (train too), WordPiece, Unigram, Metaspace, common chat templates |

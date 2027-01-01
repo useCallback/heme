@@ -11,6 +11,10 @@ pub struct GenerateRequest {
     pub int8: bool
     /// Speculative decoding by prompt lookup.
     pub speculate: bool
+    /// The output must be a JSON object.
+    pub json: bool
+    /// The output must be one of these; empty for no such rule.
+    pub choices: Vec<str>
 }
 
 fn whole(flag: str, text: str) -> u64 fails { heme_cli.UsageError } {
@@ -34,11 +38,18 @@ pub fn parse_generate(args: [str]) -> GenerateRequest fails { heme_cli.UsageErro
     let seed: u64 = 11
     let int8 = false
     let speculate = false
+    let json = false
+    let choices: Vec<str> = []
     let i: u64 = 1
     while i < args.len() {
         let flag = args[i].clone()
         if flag == "--speculate" {
             speculate = true
+            i += 1
+            continue
+        }
+        if flag == "--json" {
+            json = true
             i += 1
             continue
         }
@@ -55,6 +66,10 @@ pub fn parse_generate(args: [str]) -> GenerateRequest fails { heme_cli.UsageErro
                 "--min-p" => options.min_p = number(flag, value)?
                 "--repeat-penalty" => options.repetition_penalty = number(flag, value)?
                 "--seed" => seed = whole(flag, value)?
+                "--choice" => {
+                    if value.is_empty() { fail heme_cli.UsageError { message: "a choice cannot be empty" } }
+                    choices.push(value)
+                }
                 _ => fail heme_cli.UsageError { message: "unknown option $flag" }
             }
             i += 2
@@ -66,8 +81,14 @@ pub fn parse_generate(args: [str]) -> GenerateRequest fails { heme_cli.UsageErro
     if positional.len() < 2 || positional.len() > 3 {
         fail heme_cli.UsageError { message: "generate needs <model dir> <prompt> [tokens]" }
     }
+    if json && choices.len() > 0 {
+        fail heme_cli.UsageError { message: "--json and --choice cannot be used together" }
+    }
+    if speculate && (json || choices.len() > 0) {
+        fail heme_cli.UsageError { message: "--speculate does not work with --json or --choice" }
+    }
     let count = if positional.len() == 3 { whole("tokens", positional[2].clone())? } else { 100 }
-    GenerateRequest { dir: positional[0].clone(), prompt: positional[1].clone(), count, options, seed, int8, speculate }
+    GenerateRequest { dir: positional[0].clone(), prompt: positional[1].clone(), count, options, seed, int8, speculate, json, choices }
 }
 
 pub fn generate(request: GenerateRequest)
@@ -86,7 +107,16 @@ pub fn generate(request: GenerateRequest)
     let stop = heme.load_stop_tokens(model_folder(dir))?
     let session = heme.Session.new(ids.view_of())
     let rng = heme.Rng.new(request.seed)
-    let _stopped = if request.speculate {
+    let _stopped = if request.json || request.choices.len() > 0 {
+        let rule = if request.json {
+            heme.Constraint.json_object()
+        } else {
+            heme.Constraint.one_of(request.choices.view_of())
+        }
+        let pieces = tokenizer.pieces()
+        engine.generate_constrained(mut session, request.count, request.options, stop.view_of(), rule, pieces.view_of(),
+            mut rng)
+    } else if request.speculate {
         engine.generate_speculative(mut session, request.count, request.options, stop.view_of(), mut rng)
     } else {
         engine.generate(mut session, request.count, request.options, stop.view_of(), mut rng)

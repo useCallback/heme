@@ -49,12 +49,18 @@ Exit status: 0 success, 1 failure, 2 wrong usage.
 | `--repeat-penalty R` | Above 1.0, discourages repeats. |
 | `--seed N` | Same seed, same text (default 11). |
 | `--speculate` | Speculative decoding by prompt lookup, see below. |
+| `--json` | The generated text is a JSON object. |
+| `--choice TEXT` | The generated text is one of the choices; repeat the option. |
 
 Generation stops at the model's end-of-sequence token or its context length.
 
 `--speculate` guesses the next tokens from earlier repeats in the text and
 checks several in one pass. The output is unchanged; it helps when the text
 repeats itself, and costs a little when it does not.
+
+`--json` and `--choice` mask every token that would break the rule, see
+[constrained output](serving.md#constrained-output). They do not combine with
+each other or with `--speculate`.
 
 ## Server
 

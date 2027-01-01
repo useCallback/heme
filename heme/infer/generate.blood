@@ -43,6 +43,38 @@ pub fn Engine.generate(e: Engine, mut s: Session, count: u64, options: Sampling,
     stopped
 }
 
+/// [[Engine.generate]] whose new tokens satisfy `rule`. `pieces` comes from
+/// [[Tokenizer.pieces]]. Returns whether the output ended by itself: a stop
+/// token, or nothing left that the rule allows. A length limit can leave the
+/// output incomplete, which [[Constraint.complete]] tells.
+pub fn Engine.generate_constrained(e: Engine, mut s: Session, count: u64, options: Sampling, stop: [u64],
+    rule: Constraint, pieces: [Vec<u8>], mut rng: Rng) -> bool needs { std.tasks.Tasks } {
+    let batch: Vec<Session> = [std.mem.replace(mut s, Session.new([]))]
+    // The caller's rule stays at the start, ready for another sequence.
+    let state = rule.dup()
+    let ended = state.finished()
+    for _step in 0..count {
+        if ended || batch[0].tokens.len() > e.context || batch[0].cached >= batch[0].tokens.len() { break }
+        let logits = e.forward(mut batch)
+        penalize_repeats(mut logits.items.slice_mut(0, logits.len()), batch[0].tokens.view_of(),
+            options.repetition_penalty)
+        if !state.mask(mut logits.items.slice_mut(0, logits.len()), pieces, stop) {
+            ended = true
+            break
+        }
+        let id = sample(logits.view_of(), options, mut rng)
+        batch[0].tokens.push(id)
+        if state.complete() && is_one_of(stop, id) {
+            ended = true
+            break
+        }
+        if id < pieces.len() { state.accept(pieces[id].view_of()) }
+        ended = state.finished()
+    }
+    for done in move batch { s = done }
+    ended
+}
+
 /// Tokens that followed the latest earlier occurrence of the text's last few.
 fn lookup_draft(tokens: [u64], longest: u64) -> Vec<u64> {
     let n = tokens.len()

@@ -1,0 +1,85 @@
+namespace heme
+
+fn json_prefix(text: str) -> bool {
+    let rule = Constraint.json_object()
+    let bytes: [u8] = text
+    rule.allows(bytes)
+}
+
+fn completes_object(text: str) -> bool {
+    let rule = Constraint.json_object()
+    let bytes: [u8] = text
+    if !rule.allows(bytes) { return false }
+    rule.accept(bytes)
+    rule.complete()
+}
+
+test "the JSON rule accepts valid objects and prefixes of them only" {
+    assert completes_object("{}")
+    assert completes_object("{\"a\": [1, -2.5e+3, true, false, null, \"x\\n\\u00e9 é\", {}, []]}")
+    assert completes_object("{\"a\":0,\"b\":{\"c\":10.5}}")
+    assert json_prefix("{\"a\": \"unfinished") && !completes_object("{\"a\": \"unfinished")
+    assert json_prefix("{\"a\":1") && !completes_object("{\"a\":1")
+    for bad in ["[1]", " {}", "{a:1}", "{\"a\" 1}", "{\"a\":01}", "{\"a\":1.}", "{\"a\":[1,]}", "{\"a\":1,}",
+        "{\"a\":tru3}", "{\"a\":1]", "{} ", "{}{", "{\"a\":\"\t\"}", "{\"a\":\"\\x\"}", "{         \"a\":1}"] {
+        assert !json_prefix(bad)
+    }
+}
+
+test "choices allow only their own prefixes" {
+    let rule = Constraint.one_of(["yes", "no", "not sure"])
+    let n: [u8] = "n"
+    let yup: [u8] = "yup"
+    assert rule.allows(n) && !rule.allows(yup) && !rule.complete()
+    rule.accept(n)
+    let o: [u8] = "o"
+    rule.accept(o)
+    assert rule.complete() && !rule.finished()
+    let rest: [u8] = "t sure"
+    assert rule.allows(rest)
+    rule.accept(rest)
+    assert rule.finished()
+}
+
+/// A 40-token vocabulary of JSON punctuation and letters.
+fn alphabet() -> Vec<Vec<u8>> {
+    let text: [u8] = "{}[]\":, 0123456789.-truefalsnyodbcghik"
+    let pieces: Vec<Vec<u8>> = [[]]
+    for b in text { pieces.push([b]) }
+    while pieces.len() < 40 { pieces.push([]) }
+    pieces
+}
+
+test "constrained generation follows the rule with an untrained model" {
+    provide { std.tasks.PoolTasks } {
+        let config = LlamaConfig {
+            vocab: 40, context: 128, width: 48, hidden: 80, heads: 4, kv_heads: 2, head_width: 12, layers: 2,
+        }
+        let engine = Engine.new(.Llama(Llama.new(config, 7)))
+        let pieces = alphabet()
+        let prompt: [u64; 2] = [3, 9]
+        let stop: [u64; 1] = [0]
+        let options = Sampling { temperature: 1.5 }
+        for seed in 0..4u64 {
+            let session = Session.new(prompt)
+            let rng = Rng.new(seed)
+            let ended = engine.generate_constrained(mut session, 60, options, stop, Constraint.json_object(),
+                pieces.view_of(), mut rng)
+            let text: Vec<u8> = []
+            for i in 2..session.tokens.len() {
+                for b in pieces[session.tokens[i]] { text.push(b) }
+            }
+            let rule = Constraint.json_object()
+            assert rule.allows(text.view_of())
+            rule.accept(text.view_of())
+            assert !ended || rule.complete()
+
+            let picked = Session.new(prompt)
+            let other = Rng.new(seed)
+            let done = engine.generate_constrained(mut picked, 20, options, stop, Constraint.one_of(["yes", "no"]),
+                pieces.view_of(), mut other)
+            assert done
+            assert picked.tokens.len() == 2 + 3 || picked.tokens.len() == 2 + 2
+        }
+    }
+}

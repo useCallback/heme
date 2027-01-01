@@ -278,6 +278,18 @@ fn Tokenizer.decode_ids(t: Tokenizer, ids: [u64], skip: bool) -> str {
     out
 }
 
+/// The bytes that each token adds to decoded text, indexed by id. Special
+/// tokens have none. A token may hold only part of a UTF-8 character.
+pub fn Tokenizer.pieces(t: Tokenizer) -> Vec<Vec<u8>> {
+    let out: Vec<Vec<u8>> = []
+    for id in 0..t.tokens.len() {
+        let bytes: Vec<u8> = []
+        if !t.is_special(id) { piece_of(t.decoders.view_of(), t.tokens[id], t.bytes_of, mut bytes) }
+        out.push(bytes)
+    }
+    out
+}
+
 /// The text of `ids`, special tokens included.
 pub fn Tokenizer.decode(t: Tokenizer, ids: [u64]) -> str { t.decode_ids(ids, false) }
 

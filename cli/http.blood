@@ -128,6 +128,10 @@ pub struct CompletionRequest {
     pub stream: bool
     /// Generation ends before any of these strings.
     pub stop: Vec<str>
+    /// `response_format` asked for a JSON object.
+    pub json: bool
+    /// `guided_choice`, as in vLLM: the answer is one of these.
+    pub choices: Vec<str>
 }
 
 fn member(root: std.json.Value, key: str) -> Option<std.json.Value> {
@@ -188,6 +192,46 @@ fn stop_member(root: std.json.Value) -> Vec<str> fails { heme_cli.UsageError } {
     stops
 }
 
+/// Most choices in one request, and the longest of them.
+const MAX_CHOICES: u64 = 256
+const MAX_CHOICE_BYTES: u64 = 1024
+
+/// `response_format`: whether the answer must be a JSON object.
+fn json_format(root: std.json.Value) -> bool fails { heme_cli.UsageError } {
+    let .Some(format) = member(root, "response_format") else { return false }
+    let kind = if member(format, "type") is .Some(v) { v.as_str() ?? "" } else { "" }
+    match kind {
+        "text" => false
+        "json_object" => true
+        _ => fail heme_cli.UsageError { message: "response_format.type must be text or json_object" }
+    }
+}
+
+/// `guided_choice`: a list of strings.
+fn choice_member(root: std.json.Value) -> Vec<str> fails { heme_cli.UsageError } {
+    let choices: Vec<str> = []
+    let .Some(value) = member(root, "guided_choice") else { return choices }
+    match value {
+        .List { items } => {
+            if items.len() == 0 || items.len() > MAX_CHOICES {
+                fail heme_cli.UsageError { message: "guided_choice takes 1 to 256 strings" }
+            }
+            for i in 0..items.len() {
+                let .Some(text) = items[i].clone().as_str() else {
+                    fail heme_cli.UsageError { message: "guided_choice must be a list of strings" }
+                }
+                let bytes: [u8] = text
+                if bytes.len() == 0 || bytes.len() > MAX_CHOICE_BYTES {
+                    fail heme_cli.UsageError { message: "a choice has 1 to 1024 bytes" }
+                }
+                choices.push(text)
+            }
+        }
+        _ => fail heme_cli.UsageError { message: "guided_choice must be a list of strings" }
+    }
+    choices
+}
+
 /// Whether `stop`, or as much of it as is left of `text`, is at `at`.
 fn matches_at(text: [u8], at: u64, stop: [u8]) -> bool {
     let n = if text.len() - at < stop.len() { text.len() - at } else { stop.len() }
@@ -230,6 +274,11 @@ fn settings(root: std.json.Value, move prompt: str, move messages: Vec<heme.Chat
     }
     let stream = if member(root, "stream") is .Some(v) { v.as_bool() ?? false } else { false }
     let limit: u64 = if messages.len() > 0 { 256 } else { 16 }
+    let json = json_format(root)?
+    let choices = choice_member(root)?
+    if json && choices.len() > 0 {
+        fail heme_cli.UsageError { message: "use response_format or guided_choice, not both" }
+    }
     CompletionRequest {
         prompt,
         messages,
@@ -238,6 +287,8 @@ fn settings(root: std.json.Value, move prompt: str, move messages: Vec<heme.Chat
         seed: whole_member(root, "seed", 0)?,
         stream,
         stop: stop_member(root)?,
+        json,
+        choices,
     }
 }
 

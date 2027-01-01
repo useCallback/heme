@@ -2,6 +2,10 @@
 
 ## Unreleased
 
+- Constrained output: `heme generate --json` and `--choice`, the server's
+  `response_format` and `guided_choice`, and `Engine.generate_constrained` in
+  the library. `Tokenizer.pieces` gives the bytes of every token.
+
 ## 0.2.0 (2027-01-01)
 
 - Releases attach Linux and Windows binaries, Python wheels, an npm tarball, a

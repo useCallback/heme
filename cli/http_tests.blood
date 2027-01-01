@@ -61,3 +61,25 @@ test "stop strings cut the answer, and a partial one is held back" {
     let (all, last) = visible_length("one EN", stops, true)
     assert all == 6 && !last
 }
+
+test "response_format and guided_choice" {
+    try {
+        let asked = parse_completion("{\"prompt\":\"a\",\"response_format\":{\"type\":\"json_object\"}}")?
+        assert asked.json && asked.choices.len() == 0
+        let picked = parse_completion("{\"prompt\":\"a\",\"guided_choice\":[\"yes\",\"no\"]}")?
+        assert !picked.json && picked.choices.len() == 2
+    } catch {
+        UsageError { .. } => assert false
+    }
+    for body in ["{\"prompt\":\"a\",\"guided_choice\":[]}", "{\"prompt\":\"a\",\"guided_choice\":\"yes\"}",
+        "{\"prompt\":\"a\",\"response_format\":{\"type\":\"xml\"}}",
+        "{\"prompt\":\"a\",\"guided_choice\":[\"y\"],\"response_format\":{\"type\":\"json_object\"}}"] {
+        let refused = false
+        try {
+            let _ = parse_completion(body)?
+        } catch {
+            UsageError { .. } => refused = true
+        }
+        assert refused
+    }
+}

@@ -1,0 +1,382 @@
+namespace heme
+
+// Constrained output: before a token is sampled, every token that would break
+// the rule is masked out. The rule is a state machine over the bytes of the
+// text, so it does not matter how a tokenizer splits them.
+
+/// Deepest nesting of objects and arrays.
+const MAX_DEPTH: u64 = 64
+/// Most whitespace in a row, so that a model cannot pad for ever.
+const MAX_SPACE: u64 = 8
+
+@derive(Copy)
+enum Rule {
+    Choices,
+    Json,
+}
+
+/// Where a JSON document has got to.
+@derive(Copy)
+enum Place {
+    /// Before the opening brace.
+    Start,
+    /// After `{`: a key or `}`.
+    FirstKey,
+    /// After a comma in an object.
+    Key,
+    Colon,
+    Value,
+    /// After `[`: a value or `]`.
+    FirstItem,
+    /// After a value: a comma or the closing bracket.
+    After,
+    Text,
+    Escape,
+    Hex,
+    Minus,
+    Zero,
+    Integer,
+    Point,
+    Fraction,
+    Exponent,
+    ExponentSign,
+    ExponentDigits,
+    /// Inside `true`, `false` or `null`.
+    Word,
+    Done,
+}
+
+/// What generated text must be: one of a list of strings, or a JSON object.
+/// A constraint follows one sequence; [[Constraint.dup]] copies it for another.
+pub struct Constraint {
+    rule: Rule
+    choices: Vec<str>
+    /// Bytes accepted so far, for choices.
+    made: Vec<u8>
+    place: Place
+    /// The open `{` and `[`.
+    open: Vec<u8>
+    /// Whether the string being read is a key.
+    key: bool
+    /// The literal being read, and how much of it.
+    word: str
+    at: u64
+    /// Hex digits still due after `\u`.
+    hex: u64
+    /// UTF-8 continuation bytes still due, and the range of the next one.
+    more: u64
+    low: u8
+    high: u8
+    space: u64
+}
+
+fn Constraint.new(rule: Rule, move choices: Vec<str>) -> Constraint {
+    Constraint {
+        rule, choices, made: [], place: .Start, open: [], key: false, word: "", at: 0, hex: 0, more: 0,
+        low: 128, high: 191, space: 0,
+    }
+}
+
+/// The output is exactly one of `choices`.
+pub fn Constraint.one_of(choices: [str]) -> Constraint {
+    let list: Vec<str> = []
+    for choice in choices { list.push(choice.clone()) }
+    Constraint.new(.Choices, list)
+}
+
+/// The output is one JSON object.
+pub fn Constraint.json_object() -> Constraint { Constraint.new(.Json, []) }
+
+pub fn Constraint.dup(c: Constraint) -> Constraint {
+    Constraint {
+        rule: c.rule,
+        choices: c.choices.clone(),
+        made: c.made.clone(),
+        place: c.place,
+        open: c.open.clone(),
+        key: c.key,
+        word: c.word.clone(),
+        at: c.at,
+        hex: c.hex,
+        more: c.more,
+        low: c.low,
+        high: c.high,
+        space: c.space,
+    }
+}
+
+/// Whether `bytes` may come next.
+pub fn Constraint.allows(c: Constraint, bytes: [u8]) -> bool {
+    if bytes.len() == 0 { return false }
+    match c.rule {
+        .Choices => {
+            for choice in c.choices {
+                let all: [u8] = choice
+                if c.made.len() + bytes.len() > all.len() { continue }
+                if starts(all, c.made.view_of(), bytes) { return true }
+            }
+            false
+        }
+        .Json => {
+            let trial = c.dup()
+            for byte in bytes {
+                if !trial.step(byte) { return false }
+            }
+            true
+        }
+    }
+}
+
+/// Whether `all` begins with `made` followed by `next`.
+fn starts(all: [u8], made: [u8], next: [u8]) -> bool {
+    for i in 0..made.len() {
+        if all[i] != made[i] { return false }
+    }
+    for i in 0..next.len() {
+        if all[made.len() + i] != next[i] { return false }
+    }
+    true
+}
+
+/// Takes `bytes`, which [[Constraint.allows]] has accepted.
+pub fn Constraint.accept(mut c: Constraint, bytes: [u8]) {
+    match c.rule {
+        .Choices => {
+            for byte in bytes { c.made.push(byte) }
+        }
+        .Json => {
+            for byte in bytes {
+                let _ = c.step(byte)
+            }
+        }
+    }
+}
+
+/// Whether the text so far satisfies the rule.
+pub fn Constraint.complete(c: Constraint) -> bool {
+    match c.rule {
+        .Choices => {
+            for choice in c.choices {
+                let all: [u8] = choice
+                if all.len() == c.made.len() && starts(all, c.made.view_of(), []) { return true }
+            }
+            false
+        }
+        .Json => c.place is .Done
+    }
+}
+
+/// Whether nothing at all may follow, so that generation can end.
+pub fn Constraint.finished(c: Constraint) -> bool {
+    match c.rule {
+        .Choices => {
+            for choice in c.choices {
+                let all: [u8] = choice
+                if all.len() > c.made.len() && starts(all, c.made.view_of(), []) { return false }
+            }
+            c.complete()
+        }
+        .Json => c.place is .Done
+    }
+}
+
+/// Sets to minus infinity the logit of every token that may not come next.
+/// `pieces` holds the bytes of each token (see [[Tokenizer.pieces]]); a token
+/// without any, such as a special one, is masked. Stop tokens stay available
+/// once the output is complete. Returns whether anything is left to pick.
+pub fn Constraint.mask(c: Constraint, mut logits: [f32], pieces: [Vec<u8>], stop: [u64]) -> bool {
+    let never = 0.0f32 - std.f32.INFINITY
+    let may_stop = c.complete()
+    let any = false
+    for id in 0..logits.len() {
+        let ends = may_stop && for other in stop {
+            if other == id { break true }
+        } else {
+            false
+        }
+        if ends || (id < pieces.len() && c.allows(pieces[id].view_of())) {
+            any = true
+        } else {
+            logits[id] = never
+        }
+    }
+    any
+}
+
+fn is_space(b: u8) -> bool { b == 32 || b == 9 || b == 10 || b == 13 }
+
+fn is_digit(b: u8) -> bool { b >= 48 && b <= 57 }
+
+fn is_hex(b: u8) -> bool { is_digit(b) || (b >= 65 && b <= 70) || (b >= 97 && b <= 102) }
+
+/// The first byte of a value.
+fn Constraint.begin(mut c: Constraint, b: u8) -> bool {
+    if b == 34 {
+        c.key = false
+        c.place = .Text
+    } else if b == 123 || b == 91 {
+        if c.open.len() >= MAX_DEPTH { return false }
+        c.open.push(b)
+        c.place = if b == 123 { .FirstKey } else { .FirstItem }
+    } else if b == 45 {
+        c.place = .Minus
+    } else if b == 48 {
+        c.place = .Zero
+    } else if is_digit(b) {
+        c.place = .Integer
+    } else if b == 116 || b == 102 || b == 110 {
+        c.word = if b == 116 { "true" } else if b == 102 { "false" } else { "null" }
+        c.at = 1
+        c.place = .Word
+    } else {
+        return false
+    }
+    true
+}
+
+/// `}` or `]`.
+fn Constraint.close(mut c: Constraint, b: u8) -> bool {
+    if c.open.len() == 0 { return false }
+    let opened = c.open[c.open.len() - 1]
+    if (opened == 123 && b != 125) || (opened == 91 && b != 93) { return false }
+    c.open.truncate(c.open.len() - 1)
+    c.place = if c.open.len() == 0 { .Done } else { .After }
+    true
+}
+
+/// A byte of a string.
+fn Constraint.inside(mut c: Constraint, b: u8) -> bool {
+    if c.more > 0 {
+        if b < c.low || b > c.high { return false }
+        c.more -= 1
+        c.low = 128
+        c.high = 191
+    } else if b == 34 {
+        c.place = if c.key { .Colon } else { .After }
+    } else if b == 92 {
+        c.place = .Escape
+    } else if b < 32 {
+        return false
+    } else if b >= 128 {
+        // Only well-formed UTF-8: no overlong forms and no surrogates.
+        if b < 194 || b > 244 { return false }
+        c.more = if b < 224 { 1 } else if b < 240 { 2 } else { 3 }
+        c.low = if b == 224 { 160 } else if b == 240 { 144 } else { 128 }
+        c.high = if b == 237 { 159 } else if b == 244 { 143 } else { 191 }
+    }
+    true
+}
+
+/// Advances the JSON document by one byte, or returns false.
+fn Constraint.step(mut c: Constraint, b: u8) -> bool {
+    match c.place {
+        .Text => return c.inside(b)
+        .Escape => {
+            if b == 117 {
+                c.hex = 4
+                c.place = .Hex
+                return true
+            }
+            c.place = .Text
+            return b == 34 || b == 92 || b == 47 || b == 98 || b == 102 || b == 110 || b == 114 || b == 116
+        }
+        .Hex => {
+            if !is_hex(b) { return false }
+            c.hex -= 1
+            if c.hex == 0 { c.place = .Text }
+            return true
+        }
+        .Word => {
+            let word: [u8] = c.word
+            if b != word[c.at] { return false }
+            c.at += 1
+            if c.at == word.len() { c.place = .After }
+            return true
+        }
+        .Minus => {
+            if !is_digit(b) { return false }
+            c.place = if b == 48 { .Zero } else { .Integer }
+            return true
+        }
+        .Point => {
+            if !is_digit(b) { return false }
+            c.place = .Fraction
+            return true
+        }
+        .Exponent => {
+            if b == 43 || b == 45 {
+                c.place = .ExponentSign
+                return true
+            }
+            if !is_digit(b) { return false }
+            c.place = .ExponentDigits
+            return true
+        }
+        .ExponentSign => {
+            if !is_digit(b) { return false }
+            c.place = .ExponentDigits
+            return true
+        }
+        // A number ends at the first byte that cannot continue it, which is
+        // then read as what follows a value.
+        .Zero | .Integer => {
+            if c.place is .Integer && is_digit(b) { return true }
+            if b == 46 {
+                c.place = .Point
+                return true
+            }
+            if b == 101 || b == 69 {
+                c.place = .Exponent
+                return true
+            }
+            c.place = .After
+        }
+        .Fraction => {
+            if is_digit(b) { return true }
+            if b == 101 || b == 69 {
+                c.place = .Exponent
+                return true
+            }
+            c.place = .After
+        }
+        .ExponentDigits => {
+            if is_digit(b) { return true }
+            c.place = .After
+        }
+        _ => {}
+    }
+
+    if is_space(b) {
+        c.space += 1
+        return !(c.place is .Done) && !(c.place is .Start) && c.space <= MAX_SPACE
+    }
+    c.space = 0
+    match c.place {
+        .Start => b == 123 && c.begin(b)
+        .FirstKey => if b == 34 {
+            c.key = true
+            c.place = .Text
+            true
+        } else {
+            b == 125 && c.close(b)
+        }
+        .Key => {
+            c.key = true
+            c.place = .Text
+            b == 34
+        }
+        .Colon => {
+            c.place = .Value
+            b == 58
+        }
+        .Value => c.begin(b)
+        .FirstItem => if b == 93 { c.close(b) } else { c.begin(b) }
+        .After => if b == 44 {
+            c.place = if c.open[c.open.len() - 1] == 123 { .Key } else { .Value }
+            true
+        } else {
+            c.close(b)
+        }
+        _ => false
+    }
+}

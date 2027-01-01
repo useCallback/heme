@@ -56,8 +56,8 @@ read how every part of it works.
 | Models | GPT-2, LLaMA, Mistral, Qwen2, BERT, ViT, a small CNN | see [model directories](formats.md#model-directories) for what is refused |
 | Training | AdamW, Muon, SGD; RMSprop and Adagrad in `Trainer`; schedules, gradient accumulation, resumable checkpoints, LoRA and rsLoRA in PEFT format | CPU only |
 | Reinforcement learning | `Environment` trait, cart-pole, grid world, REINFORCE, DQN, PPO | partial: discrete actions, one environment at a time |
-| Inference | KV cache, int8, batched generation, sessions you can fork and rewind, prompt-lookup speculation, top-k / top-p / min-p / repetition penalty | |
-| Serving | completions and chat, streaming, `stop`, `usage`, continuous batching, prefix reuse | localhost only |
+| Inference | KV cache, int8, batched generation, sessions you can fork and rewind, prompt-lookup speculation, top-k / top-p / min-p / repetition penalty, JSON and choice constraints | |
+| Serving | completions and chat, streaming, `stop`, `usage`, JSON mode, `guided_choice`, continuous batching, prefix reuse | localhost only |
 | Files | safetensors, PyTorch `.pt`, GGUF (including llama.cpp K-quants, dequantized), npy/npz, ONNX run and export | |
 | Text | BPE (with training), WordPiece, Unigram, recognised chat templates | Jinja is not interpreted |
 | Data and maths | DataFrame with CSV and time series, linear algebra, FFT | |
@@ -92,7 +92,7 @@ llama.cpp or vLLM.
 | GPU offload | none |
 | CPU coverage | AVX2 only: no AVX-512 or NEON kernels, no macOS or ARM |
 | Tokenizer inside GGUF | not read; a model directory is needed to tokenize |
-| Constrained output (grammars, JSON schema) | none |
+| Constrained output | JSON objects and fixed choices; no schemas or grammars |
 | Prebuilt binaries | none: you build from source |
 
 ### Compared with vLLM
@@ -103,7 +103,7 @@ llama.cpp or vLLM.
 | Paged KV cache | each session grows its own buffers |
 | Prefix caching | reuses the best of the last 4 finished requests |
 | Draft-model speculation | prompt lookup only |
-| API coverage | no `n`, `logprobs`, tool calls, JSON mode or keep-alive |
+| API coverage | no `n`, `logprobs`, tool calls or keep-alive |
 | Operations | no metrics, authentication or TLS |
 | Many adapters on one base model | adapters must be merged first |
 
@@ -161,7 +161,7 @@ another library, compared with it.
 | P2.3 | NFKC and more `split` patterns | S | `heme/text/` |
 | P2.4 | Read the tokenizer stored in a GGUF file | M | `io/gguf.blood`, `text/load.blood` |
 | P2.5 | A Jinja subset for chat templates | L | `text/chat.blood` |
-| P2.6 | Constrained output: choices, then JSON schema and grammars | L | `infer/sampling.blood` |
+| P2.6 | JSON schemas and grammars (choices and JSON objects are done) | L | `infer/sampling.blood` |
 | P2.7 | `logprobs` and `n` in the server | S | `cli/serve.blood`, `cli/http.blood` |
 | P2.8 | Load LoRA adapters in `generate` and `serve` | S | `cli/`, `train/lora.blood` |
 | P2.9 | Group norm, transposed convolution, bidirectional recurrence | S each | `heme/nn/` |

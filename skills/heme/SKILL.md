@@ -15,7 +15,7 @@ section describes working code. Website: https://usecallback.github.io/heme/
 heme train text.txt model-dir 500        # resumes if model-dir holds a model
 heme finetune model-dir data.jsonl out --lora 8 --merge   # without --lora: all weights
 heme merge model-dir adapter-dir out     # adapter into its base model
-heme generate model-dir "prompt" 100     # --int8 --speculate --temperature 0
+heme generate model-dir "prompt" 100     # --int8 --speculate --json --choice yes --choice no
 heme serve model-dir 8080 --int8         # OpenAI-style API on 127.0.0.1, no auth
 heme info <file|dir>
 heme convert <file|dir> out.safetensors  # or .pt .gguf .npz
@@ -90,7 +90,8 @@ Where to look: `docs/custom-model.md` (layers, training), `docs/training.md`
 - CPU training only; GPU does matrix multiply only; CUDA has never run.
 - Speed against PyTorch depends on the workload; do not promise it is faster.
 - f32 in memory (int8 only for generation).
-- No constrained output, distributed training or prebuilt binaries.
+- Constrained output is JSON objects or fixed choices only: no schemas.
+- No distributed data-parallel training of language models.
 - Tokenizers and chat templates: only those in `docs/formats.md`; others are
   refused.
 - LLaMA rotary scaling (Llama 3.1+) and sliding windows are refused.

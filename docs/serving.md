@@ -38,8 +38,30 @@ has not been tested against the OpenAI client libraries.
 | `stream` | false; true sends server-sent events |
 
 `stop` takes one string or up to four. Responses that are not streamed carry
-`usage`. Other fields, including `model` and `n`, are ignored. Generation ends at the model's end-of-sequence token, `max_tokens` or
-the context length.
+`usage`. Other fields, including `model` and `n`, are ignored. Generation ends
+at the model's end-of-sequence token, `max_tokens` or the context length.
+
+## Constrained output
+
+The server can force the shape of an answer, for both endpoints, streamed or
+not:
+
+| Field | The answer is |
+|---|---|
+| `"response_format": {"type": "json_object"}` | one JSON object |
+| `"guided_choice": ["yes", "no"]` | exactly one of the strings (vLLM's name), up to 256 of them |
+
+```sh
+curl http://127.0.0.1:8080/v1/chat/completions \
+  -d '{"messages": [{"role": "user", "content": "A person as JSON"}],
+       "response_format": {"type": "json_object"}, "max_tokens": 200}'
+```
+
+Tokens that would break the rule are masked before sampling, so any sampling
+settings work. Ask for JSON in the prompt as well: the rule fixes the syntax,
+not the content. `finish_reason: "length"` means the object may be cut off.
+Nesting is limited to 64 levels and whitespace to 8 characters in a row. JSON
+schemas and grammars are not supported yet.
 
 ## Responses
 
@@ -78,5 +100,5 @@ closes its connection, and chunked request bodies are not accepted.
 It listens on 127.0.0.1 only and has no authentication or TLS. Put a reverse
 proxy in front of it before exposing it.
 
-What the server does not do yet (`n`, `logprobs`, tool calls, constrained
-output, metrics, GPUs) is in the [roadmap](roadmap.md#compared-with-vllm).
+What the server does not do yet (`n`, `logprobs`, tool calls, JSON
+schemas, metrics, GPUs) is in the [roadmap](roadmap.md#compared-with-vllm).

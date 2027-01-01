@@ -125,3 +125,40 @@ fn apply_decoder(step: Decoder, move tokens: Vec<str>, bytes_of: Map<str, u64>) 
     }
     out
 }
+
+/// Appends what one token contributes to decoded text, as bytes.
+fn piece_of(decoders: [Decoder], token: str, bytes_of: Map<str, u64>, mut out: Vec<u8>) {
+    let text = token.clone()
+    for i in 0..decoders.len() {
+        match decoders[i] {
+            .ByteLevel => {
+                for c in text.chars() {
+                    let symbol = ""
+                    symbol.push_char(c)
+                    if bytes_of.lookup(symbol) is .Some(b) {
+                        out.push(b.to_u8())
+                    } else {
+                        let literal: [u8] = symbol
+                        for b in literal { out.push(b) }
+                    }
+                }
+                return
+            }
+            .ByteFallback => {
+                if fallback_byte(text) is .Some(b) {
+                    out.push(b)
+                    return
+                }
+            }
+            .Metaspace { mark, .. } => text = text.replace(mark, " ")
+            .Replace { pattern, content } => text = text.replace(pattern, content)
+            .WordPiece { prefix, .. } => {
+                text = if text.starts_with(prefix) { text[prefix.len()..text.len()].clone() } else { " $text" }
+            }
+            .Fuse => {}
+            .Strip { .. } => {}
+        }
+    }
+    let literal: [u8] = text
+    for b in literal { out.push(b) }
+}

@@ -33,11 +33,15 @@ struct Job {
     /// Bytes of generated text already streamed.
     sent: u64
     stops: Vec<str>
+    /// What the answer must look like, if the request said: none or one.
+    rules: Vec<heme.Constraint>
 }
 
 struct Server {
     engine: heme.Engine
     tokenizer: heme.Tokenizer
+    /// The bytes of every token, for constrained requests.
+    pieces: Vec<Vec<u8>>
     stop: Vec<u64>
     model: str
     /// `None` when the model has no chat template Heme recognises.
@@ -188,6 +192,13 @@ fn Server.handle(mut s: Server, move fd: std.os.Fd, request: HttpRequest) needs 
         chat,
         sent: 0,
         stops: asked.stop.clone(),
+        rules: if asked.json {
+            [heme.Constraint.json_object()]
+        } else if asked.choices.len() > 0 {
+            [heme.Constraint.one_of(asked.choices.view_of())]
+        } else {
+            []
+        },
     })
 }
 
@@ -227,9 +238,18 @@ fn Server.step(mut s: Server) needs { std.tasks.Tasks, std.sys.Net } {
         row += 1
         heme.penalize_repeats(mut scores.items.slice_mut(0, scores.len()), current.tokens.view_of(),
             job.options.repetition_penalty)
-        let id = heme.sample(scores.view_of(), job.options, mut job.rng)
-        let stopped = is_stop(s.stop.view_of(), id)
-        if !stopped { current.tokens.push(id) }
+        // A constrained answer only picks among the tokens that keep it valid.
+        let open = job.rules.len() == 0 ||
+            job.rules[0].mask(mut scores.items.slice_mut(0, scores.len()), s.pieces.view_of(), s.stop.view_of())
+        let id = if open { heme.sample(scores.view_of(), job.options, mut job.rng) } else { 0 }
+        let stopped = !open || is_stop(s.stop.view_of(), id)
+        if !stopped {
+            current.tokens.push(id)
+            if job.rules.len() > 0 && id < s.pieces.len() {
+                job.rules[0].accept(s.pieces[id].view_of())
+                stopped = job.rules[0].finished()
+            }
+        }
         job.left -= 1
         let done = stopped || job.left == 0 || current.tokens.len() > s.engine.context
         // Decoding is only needed to stream, to look for a stop string, or at the end.
@@ -362,6 +382,7 @@ pub fn serve(dir: str, port: u16, int8: bool)
     if int8 { engine.quantize() }
     let tokenizer = heme.Tokenizer.load("${model_folder(dir)}/tokenizer.json")?
     let stop = heme.load_stop_tokens(model_folder(dir))?
+    let pieces = tokenizer.pieces()
     let listener = std.sys.Net.listen(std.sys.SocketAddr.localhost(port), .{})?
     defer std.sys.Net.close_quiet(move listener)
     std.sys.Net.set_nonblocking(listener, true)?
@@ -370,6 +391,7 @@ pub fn serve(dir: str, port: u16, int8: bool)
     let server = Server {
         engine,
         tokenizer,
+        pieces,
         stop,
         model: dir.clone(),
         template,

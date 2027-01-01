@@ -2,7 +2,7 @@ Package: heme
 Title: Bindings to the Heme Machine Learning Library
 Version: 0.1.0
 Author: Heme contributors
-Maintainer: Heme contributors <noreply@example.com>
+Maintainer: Heme contributors <67844770+useCallback@users.noreply.github.com>
 Description: Load language models, tokenize, generate text, compute embeddings
     and read or write tensors through the C interface of Heme.
 License: file LICENSE

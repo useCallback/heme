@@ -23,3 +23,4 @@
 - [Architecture](architecture.md)
 - [Testing](testing.md)
 - [Contributing](../CONTRIBUTING.md)
+- [Other languages](bindings.md): the C ABI and the Python, Node.js, C# and R bindings.

@@ -78,6 +78,11 @@ optimizer.step(mut params, grads.view_of())
 Next: [build your own model](docs/custom-model.md) or browse the
 [library guide](docs/library.md).
 
+## From other languages
+
+A C ABI with Python and Node.js bindings (tested on Windows), C# and R:
+[docs/bindings.md](docs/bindings.md).
+
 ## What is there
 
 | Area | Contents |

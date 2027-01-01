@@ -26,3 +26,4 @@
 - [Architecture](docs/architecture.md)
 - [Testing](docs/testing.md): checks against PyTorch and others
 - [Changelog](CHANGELOG.md)
+- [Bindings](docs/bindings.md): C ABI, Python, Node.js, C#, R

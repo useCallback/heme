@@ -73,3 +73,7 @@ blood run heme_examples.rl.main          # PPO on the cart-pole
   trusting a binary.
 - **`cannot find clang`**: set `BLOOD_CC`.
 - **Illegal instruction**: the CPU lacks AVX2.
+
+More examples (custom model, LoRA, sampling) are listed in
+[examples/README.md](../examples/README.md). `scripts/check.sh` (or
+`scripts\\check.ps1`) runs everything a contributor needs.

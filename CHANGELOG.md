@@ -2,6 +2,7 @@
 
 ## Unreleased
 
+- A C ABI (`capi/`) with Python, Node.js, C# and R bindings.
 - Cross entropy is one fused op, and layer norm, RMS norm and AdamW run across
   threads. With a 32k vocabulary a training step takes about half as long.
   `AdamW.step` and `Graph.cross_entropy` now need `std.tasks.Tasks`.

@@ -18,4 +18,8 @@ the `groups` list of that script.
 The landing page and the Overview page take text from sections of the root
 `README.md`. Renaming one of those headings fails the build with a message.
 
-The one page written for the site is `pages/ai-agents.md`.
+The pages written for the site are `pages/ai-agents.md` and
+`pages/agent-skills.md`; the landing page takes its install commands from the
+latter. Samples and numbers on the landing page come from `README.md`,
+`docs/serving.md`, `examples/` and the binding READMEs. If an optional one moves,
+the build warns and leaves that block out.

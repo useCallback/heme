@@ -1,0 +1,78 @@
+---
+// Copy, view or hand a page's Markdown to an assistant. The assistant links
+// carry nothing but the public address of that Markdown.
+import { SITE } from '../../site.config.mjs';
+
+const { slug } = Astro.props;
+const base = import.meta.env.BASE_URL.replace(/\/$/, '');
+const local = `${base}/${slug}.md`;
+const prompt = encodeURIComponent(`Read ${SITE}${local} so I can ask questions about it.`);
+---
+
+<div class="page-actions not-content" data-pagefind-ignore>
+  <button type="button" data-copy-markdown={local}>
+    <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M9 9h10v11H9zM5 15V4h10" /></svg>
+    <span aria-live="polite">Copy as Markdown</span>
+  </button>
+  <details>
+    <summary aria-label="More ways to use this page">
+      <svg viewBox="0 0 24 24" aria-hidden="true"><path d="m6 9 6 6 6-6" /></svg>
+    </summary>
+    <ul>
+      <li><a href={local}>View raw Markdown</a></li>
+      <li><a href={`https://claude.ai/new?q=${prompt}`} target="_blank" rel="noopener noreferrer">Open in Claude</a></li>
+      <li><a href={`https://chatgpt.com/?q=${prompt}`} target="_blank" rel="noopener noreferrer">Open in ChatGPT</a></li>
+    </ul>
+  </details>
+</div>
+
+<script>
+  for (const button of document.querySelectorAll<HTMLButtonElement>('[data-copy-markdown]')) {
+    const text = button.querySelector('span')!;
+    const label = text.textContent;
+    button.addEventListener('click', async () => {
+      try {
+        const markdown = fetch(button.dataset.copyMarkdown!).then(async (response) => {
+          if (!response.ok) throw new Error(response.statusText);
+          return new Blob([await response.text()], { type: 'text/plain' });
+        });
+        // Handing over a promise keeps Safari's user-gesture requirement satisfied.
+        await navigator.clipboard.write([new ClipboardItem({ 'text/plain': markdown })]);
+        text.textContent = 'Copied';
+      } catch {
+        text.textContent = 'Copy failed';
+      }
+      setTimeout(() => (text.textContent = label), 2000);
+    });
+  }
+  const menus = [...document.querySelectorAll<HTMLDetailsElement>('.page-actions details')];
+  document.addEventListener('click', (event) => {
+    for (const menu of menus) if (!menu.contains(event.target as Node)) menu.open = false;
+  });
+  document.addEventListener('keydown', (event) => {
+    if (event.key !== 'Escape') return;
+    for (const menu of menus.filter((m) => m.open)) {
+      menu.open = false;
+      menu.querySelector('summary')!.focus();
+    }
+  });
+</script>
+
+<style>
+  .page-actions { display: inline-flex; position: relative; margin-top: 0.75rem; font-size: var(--sl-text-xs); line-height: 1.6; }
+  button, summary {
+    display: flex; align-items: center; gap: 0.4rem; height: 2rem; cursor: pointer; font: inherit;
+    border: 1px solid var(--sl-color-gray-5); background: var(--sl-color-black); color: var(--sl-color-gray-2);
+  }
+  button { padding: 0 0.75rem; border-radius: 0.5rem 0 0 0.5rem; }
+  summary { padding: 0 0.5rem; border-left: 0; border-radius: 0 0.5rem 0.5rem 0; list-style: none; }
+  summary::-webkit-details-marker { display: none; }
+  button:hover, summary:hover { color: var(--sl-color-white); background: var(--sl-color-gray-6); }
+  svg { width: 1rem; height: 1rem; fill: none; stroke: currentColor; stroke-width: 2; }
+  ul {
+    position: absolute; z-index: 20; top: calc(100% + 0.3rem); left: 0; min-width: 13rem; margin: 0; padding: 0.3rem; list-style: none;
+    background: var(--sl-color-bg-nav); border: 1px solid var(--sl-color-gray-5); border-radius: 0.6rem; box-shadow: var(--sl-shadow-md);
+  }
+  ul a { display: block; padding: 0.4rem 0.6rem; border-radius: 0.4rem; color: var(--sl-color-gray-2); text-decoration: none; }
+  ul a:hover { background: var(--sl-color-gray-6); color: var(--sl-color-white); }
+</style>

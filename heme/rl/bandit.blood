@@ -1,0 +1,80 @@
+namespace heme
+
+// Multi-armed bandits and the classic strategies for them.
+
+/// Arms that pay 1 with a fixed probability each, else 0.
+pub struct Bandit {
+    pub probabilities: Vec<f32>
+    pub rng: Rng
+}
+
+pub fn Bandit.new(move probabilities: Vec<f32>, seed: u64) -> Bandit {
+    assert probabilities.len() > 0
+    Bandit { probabilities, rng: Rng.new(seed) }
+}
+
+pub fn Bandit.pull(mut b: Bandit, arm: u64) -> f32 {
+    if b.rng.uniform() < b.probabilities[arm] { 1.0 } else { 0.0 }
+}
+
+/// How an arm is chosen.
+@derive(Copy)
+pub enum BanditStrategy {
+    /// A random arm with this chance, else the best mean so far.
+    EpsilonGreedy(f32),
+    /// UCB1 (Auer et al. 2002): mean plus `sqrt(2 ln t / n)`.
+    Ucb1,
+}
+
+/// The running mean reward and pull count of every arm.
+pub struct BanditAgent {
+    pub strategy: BanditStrategy
+    pub means: Vec<f32>
+    pub counts: Vec<u64>
+    pub total: u64
+    pub rng: Rng
+}
+
+pub fn BanditAgent.new(arms: u64, strategy: BanditStrategy, seed: u64) -> BanditAgent {
+    assert arms > 0
+    BanditAgent { strategy, means: Vec.filled(arms, 0.0), counts: Vec.filled(arms, 0), total: 0, rng: Rng.new(seed) }
+}
+
+/// The upper confidence bound of a tried arm after `total` pulls.
+pub fn ucb1_score(mean: f32, count: u64, total: u64) -> f32 {
+    mean + (2.0 * std.f32.ln(total.to_f32()) / count.to_f32()).sqrt()
+}
+
+pub fn BanditAgent.choose(mut a: BanditAgent) -> u64 {
+    match a.strategy {
+        .EpsilonGreedy(epsilon) => {
+            if a.rng.uniform() < epsilon { return a.rng.below(a.means.len()) }
+            largest(a.means.view_of())
+        }
+        .Ucb1 => {
+            // Every arm is tried once before the bounds mean anything.
+            for i in 0..a.counts.len() {
+                if a.counts[i] == 0 { return i }
+            }
+            let scores: Vec<f32> = []
+            for i in 0..a.means.len() { scores.push(ucb1_score(a.means[i], a.counts[i], a.total)) }
+            largest(scores.view_of())
+        }
+    }
+}
+
+pub fn BanditAgent.learn(mut a: BanditAgent, arm: u64, reward: f32) {
+    a.total += 1
+    a.counts[arm] += 1
+    a.means[arm] += (reward - a.means[arm]) / a.counts[arm].to_f32()
+}
+
+/// The index of the first largest value.
+pub fn largest(values: [f32]) -> u64 {
+    assert values.len() > 0
+    let best: u64 = 0
+    for i in 1..values.len() {
+        if values[i] > values[best] { best = i }
+    }
+    best
+}

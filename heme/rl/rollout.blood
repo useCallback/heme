@@ -1,0 +1,79 @@
+namespace heme
+
+// The steps an on-policy learner learns from.
+
+/// Consecutive steps of one or more episodes. `ended` marks where a run of
+/// consecutive steps stops, so that returns are not carried past it.
+pub struct Rollout {
+    /// Width of one observation, set by the first step.
+    pub width: u64
+    /// Which [[Actor]] collected it (its seed modulo 2^24), else 0.
+    pub actor: u64
+    pub states: Vec<f32>
+    pub next_states: Vec<f32>
+    pub actions: Vec<u64>
+    /// Log probability of each action under the policy that chose it.
+    pub log_probs: Vec<f32>
+    pub rewards: Vec<f32>
+    pub terminated: Vec<bool>
+    pub ended: Vec<bool>
+    /// Total rewards of the episodes that finished.
+    pub finished: Vec<f32>
+}
+
+pub fn Rollout.new() -> Rollout {
+    Rollout {
+        width: 0, actor: 0, states: [], next_states: [], actions: [], log_probs: [], rewards: [], terminated: [], ended: [],
+        finished: [],
+    }
+}
+
+pub fn Rollout.len(r: Rollout) -> u64 { r.actions.len() }
+
+pub fn Rollout.push(mut r: Rollout, state: [f32], action: u64, log_prob: f32, t: Transition) {
+    assert t.state.len() == state.len() && (r.width == 0 || r.width == state.len())
+    r.width = state.len()
+    for x in state { r.states.push(x) }
+    for x in t.state { r.next_states.push(x) }
+    r.actions.push(action)
+    r.log_probs.push(log_prob)
+    r.rewards.push(t.reward)
+    r.terminated.push(t.terminated)
+    r.ended.push(t.terminated || t.truncated)
+}
+
+/// Puts `other` after `r`. The join is marked as an end.
+pub fn Rollout.append(mut r: Rollout, other: Rollout) {
+    if other.len() == 0 { return }
+    assert r.width == 0 || r.width == other.width
+    r.width = other.width
+    if r.ended.len() > 0 { r.ended[r.ended.len() - 1] = true }
+    for x in other.states { r.states.push(x) }
+    for x in other.next_states { r.next_states.push(x) }
+    for x in other.actions { r.actions.push(x) }
+    for x in other.log_probs { r.log_probs.push(x) }
+    for x in other.rewards { r.rewards.push(x) }
+    for x in other.terminated { r.terminated.push(x) }
+    for x in other.ended { r.ended.push(x) }
+    for x in other.finished { r.finished.push(x) }
+}
+
+/// The mean reward of the finished episodes, or `fallback` if there are none.
+pub fn Rollout.mean_finished(r: Rollout, fallback: f32) -> f32 {
+    if r.finished.len() == 0 { return fallback }
+    let total: f32 = 0.0
+    for x in r.finished { total += x }
+    total / r.finished.len().to_f32()
+}
+
+/// Fisher-Yates.
+pub fn shuffle(mut values: Vec<u64>, mut rng: Rng) {
+    let i = values.len()
+    while i > 1 {
+        i -= 1
+        let j = rng.below(i + 1)
+        let held = values[i]
+        values[i] = values[j]
+        values[j] = held
+    }
+}

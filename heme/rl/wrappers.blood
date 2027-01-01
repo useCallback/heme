@@ -1,0 +1,135 @@
+namespace heme
+
+// Environments that change what another one returns.
+
+/// Potential-based reward shaping (Ng, Harada and Russell 1999): adds
+/// `gamma * potential(next) - potential(state)`, which leaves the best policy
+/// unchanged. A terminated state has potential 0.
+pub struct Shaped<E> {
+    pub env: E
+    pub potential: fn([f32]) -> f32
+    pub gamma: f32
+    /// The potential of the current state.
+    pub current: f32
+}
+
+pub fn Shaped.new<E: Environment>(move env: E, potential: fn([f32]) -> f32, gamma: f32) -> Shaped<E> {
+    Shaped { env, potential, gamma, current: 0.0 }
+}
+
+impl<E: Environment> Environment for Shaped<E> {
+    fn observation_size(env: Shaped<E>) -> u64 { env.env.observation_size() }
+    fn action_count(env: Shaped<E>) -> u64 { env.env.action_count() }
+
+    fn reset(mut env: Shaped<E>, mut rng: Rng) -> Vec<f32> {
+        let state = env.env.reset(mut rng)
+        let potential = env.potential
+        env.current = potential(state.view_of())
+        state
+    }
+
+    fn step(mut env: Shaped<E>, action: u64) -> Transition {
+        let t = env.env.step(action)
+        let potential = env.potential
+        let next: f32 = if t.terminated { 0.0 } else { potential(t.state.view_of()) }
+        t.reward += env.gamma * next - env.current
+        env.current = next
+        t
+    }
+}
+
+/// Truncates episodes after `limit` steps.
+pub struct TimeLimit<E> {
+    pub env: E
+    pub limit: u64
+    pub time: u64
+}
+
+pub fn TimeLimit.new<E: Environment>(move env: E, limit: u64) -> TimeLimit<E> {
+    assert limit > 0
+    TimeLimit { env, limit, time: 0 }
+}
+
+impl<E: Environment> Environment for TimeLimit<E> {
+    fn observation_size(env: TimeLimit<E>) -> u64 { env.env.observation_size() }
+    fn action_count(env: TimeLimit<E>) -> u64 { env.env.action_count() }
+
+    fn reset(mut env: TimeLimit<E>, mut rng: Rng) -> Vec<f32> {
+        env.time = 0
+        env.env.reset(mut rng)
+    }
+
+    fn step(mut env: TimeLimit<E>, action: u64) -> Transition {
+        let t = env.env.step(action)
+        env.time += 1
+        if !t.terminated && env.time >= env.limit { t.truncated = true }
+        t
+    }
+}
+
+/// The running mean and variance of vectors (Welford's method).
+pub struct RunningStats {
+    pub count: u64
+    pub mean: Vec<f64>
+    pub squares: Vec<f64>
+}
+
+pub fn RunningStats.new(width: u64) -> RunningStats {
+    RunningStats { count: 0, mean: Vec.filled(width, 0.0), squares: Vec.filled(width, 0.0) }
+}
+
+pub fn RunningStats.add(mut s: RunningStats, x: [f32]) {
+    assert x.len() == s.mean.len()
+    s.count += 1
+    for i in 0..x.len() {
+        let value = x[i].to_f64()
+        let before = value - s.mean[i]
+        s.mean[i] += before / s.count.to_f64()
+        s.squares[i] += before * (value - s.mean[i])
+    }
+}
+
+/// The population variance of component `i`.
+pub fn RunningStats.variance(s: RunningStats, i: u64) -> f64 {
+    if s.count == 0 { return 0.0 }
+    s.squares[i] / s.count.to_f64()
+}
+
+/// `(x - mean) / deviation`, clipped to `[-10, 10]`.
+pub fn RunningStats.normalize(s: RunningStats, x: [f32]) -> Vec<f32> {
+    let out: Vec<f32> = []
+    for i in 0..x.len() {
+        let value = (x[i].to_f64() - s.mean[i]) / (s.variance(i) + 0.00000001).sqrt()
+        out.push(within(value, -10.0, 10.0).to_f32())
+    }
+    out
+}
+
+/// Normalizes observations by the statistics of those seen so far.
+pub struct NormalizedObservation<E> {
+    pub env: E
+    pub stats: RunningStats
+}
+
+pub fn NormalizedObservation.new<E: Environment>(move env: E) -> NormalizedObservation<E> {
+    let stats = RunningStats.new(env.observation_size())
+    NormalizedObservation { env, stats }
+}
+
+impl<E: Environment> Environment for NormalizedObservation<E> {
+    fn observation_size(env: NormalizedObservation<E>) -> u64 { env.env.observation_size() }
+    fn action_count(env: NormalizedObservation<E>) -> u64 { env.env.action_count() }
+
+    fn reset(mut env: NormalizedObservation<E>, mut rng: Rng) -> Vec<f32> {
+        let state = env.env.reset(mut rng)
+        env.stats.add(state.view_of())
+        env.stats.normalize(state.view_of())
+    }
+
+    fn step(mut env: NormalizedObservation<E>, action: u64) -> Transition {
+        let t = env.env.step(action)
+        env.stats.add(t.state.view_of())
+        t.state = env.stats.normalize(t.state.view_of())
+        t
+    }
+}

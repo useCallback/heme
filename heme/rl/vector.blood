@@ -1,0 +1,77 @@
+namespace heme
+
+// Many copies of an environment stepped together on `std.tasks` threads. Each
+// copy owns its random generator, so results do not depend on the thread count.
+
+/// One copy and what its last step produced.
+pub struct EnvSlot<E> {
+    pub env: E
+    pub rng: Rng
+    /// The observation to act on next.
+    pub state: Vec<f32>
+    pub action: u64
+    /// What the last step returned. Its `state` is the one the step reached,
+    /// even if that ended the episode and `state` above starts a new one.
+    pub last: Transition
+    /// Reward of the episode in progress.
+    pub running: f32
+    /// Total reward of the episode the last step ended.
+    pub finished: Option<f32>
+}
+
+/// Vectorized environments. A copy whose episode ends is reset in the same step.
+pub struct VecEnv<E> {
+    pub slots: Vec<EnvSlot<E>>
+}
+
+/// Takes the environments and resets them; copy `i` draws from seed `seed + i`.
+pub fn VecEnv.new<E: Environment>(move envs: Vec<E>, seed: u64) -> VecEnv<E> {
+    assert envs.len() > 0
+    let slots: Vec<EnvSlot<E>> = []
+    for env in move envs {
+        let rng = Rng.new(seed + slots.len())
+        let state = env.reset(mut rng)
+        let last = Transition { state: [], reward: 0.0, terminated: false, truncated: false }
+        slots.push(EnvSlot { env, rng, state, action: 0, last, running: 0.0, finished: .None })
+    }
+    VecEnv { slots }
+}
+
+pub fn VecEnv.len<E>(v: VecEnv<E>) -> u64 { v.slots.len() }
+
+/// The current observations, one row per copy.
+pub fn VecEnv.observations<E>(v: VecEnv<E>) -> Vec<f32> {
+    let out: Vec<f32> = []
+    for i in 0..v.slots.len() {
+        for x in v.slots[i].state { out.push(x) }
+    }
+    out
+}
+
+fn EnvSlot.advance<E: Environment>(mut s: EnvSlot<E>) {
+    let t = s.env.step(s.action)
+    s.running += t.reward
+    if t.terminated || t.truncated {
+        s.finished = .Some(s.running)
+        s.running = 0.0
+        s.state = s.env.reset(mut s.rng)
+    } else {
+        s.finished = .None
+        s.state = t.state.clone()
+    }
+    s.last = t
+}
+
+/// Steps copy `i` with `actions[i]`, sharing the copies among the threads.
+/// Starting tasks has a cost, so for physics as small as cart-pole this is not
+/// expected to beat one thread; it is for environments whose steps are costly.
+pub fn VecEnv.step<E: Environment + std.Portable>(mut v: VecEnv<E>, actions: [u64]) needs { std.tasks.Tasks } {
+    assert actions.len() == v.slots.len()
+    for i in 0..actions.len() { v.slots[i].action = actions[i] }
+    let n = v.slots.len()
+    let width = std.tasks.Tasks.width()
+    let per = (n + width - 1) / width
+    std.tasks.par_for_chunks_mut(mut v.slots.items.slice_mut(0, n), per, |_index: u64, mut chunk: [EnvSlot<E>]| -> () {
+        for i in 0..chunk.len() { chunk[i].advance() }
+    })
+}

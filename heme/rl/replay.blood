@@ -1,0 +1,139 @@
+namespace heme
+
+// Experience replay: the buffer, n-step returns and prioritized sampling.
+
+/// The last `capacity` transitions, stored flat.
+pub struct ReplayBuffer {
+    pub capacity: u64
+    /// Width of one observation.
+    pub width: u64
+    pub states: Vec<f32>
+    pub next_states: Vec<f32>
+    pub actions: Vec<u64>
+    pub rewards: Vec<f32>
+    pub terminated: Vec<bool>
+    /// Environment steps each transition spans (more than 1 for n-step returns).
+    pub spans: Vec<u64>
+    /// Where the next transition goes once the buffer is full.
+    pub head: u64
+}
+
+pub fn ReplayBuffer.new(capacity: u64, width: u64) -> ReplayBuffer {
+    assert capacity > 0 && width > 0
+    ReplayBuffer {
+        capacity, width, states: [], next_states: [], actions: [], rewards: [], terminated: [], spans: [], head: 0,
+    }
+}
+
+pub fn ReplayBuffer.len(b: ReplayBuffer) -> u64 { b.actions.len() }
+
+/// The index the next transition will be stored at.
+pub fn ReplayBuffer.next_slot(b: ReplayBuffer) -> u64 {
+    if b.actions.len() < b.capacity { b.actions.len() } else { b.head }
+}
+
+/// Stores a transition from `state`, replacing the oldest when full.
+pub fn ReplayBuffer.push(mut b: ReplayBuffer, state: [f32], action: u64, t: Transition) {
+    b.push_span(state, action, t.state.view_of(), t.reward, t.terminated, 1)
+}
+
+/// Stores `span` steps as one transition, `reward` being their discounted sum.
+pub fn ReplayBuffer.push_span(mut b: ReplayBuffer, state: [f32], action: u64, next: [f32], reward: f32,
+    terminated: bool, span: u64) {
+    assert state.len() == b.width && next.len() == b.width
+    if b.actions.len() < b.capacity {
+        for x in state { b.states.push(x) }
+        for x in next { b.next_states.push(x) }
+        b.actions.push(action)
+        b.rewards.push(reward)
+        b.terminated.push(terminated)
+        b.spans.push(span)
+        return
+    }
+    let at = b.head
+    for k in 0..b.width {
+        b.states[at * b.width + k] = state[k]
+        b.next_states[at * b.width + k] = next[k]
+    }
+    b.actions[at] = action
+    b.rewards[at] = reward
+    b.terminated[at] = terminated
+    b.spans[at] = span
+    b.head = (at + 1) % b.capacity
+}
+
+/// Holds back the steps of the episode in progress until each has `n` rewards.
+pub struct NStep {
+    pub n: u64
+    pub gamma: f32
+    pub states: Vec<Vec<f32>>
+    pub actions: Vec<u64>
+    pub rewards: Vec<f32>
+}
+
+pub fn NStep.new(n: u64, gamma: f32) -> NStep {
+    assert n > 0
+    NStep { n, gamma, states: [], actions: [], rewards: [] }
+}
+
+/// Takes one step and stores into `buffer` whatever is now complete: the oldest
+/// step once `n` are held, and all of them when the episode ends.
+pub fn NStep.push(mut s: NStep, mut buffer: ReplayBuffer, state: [f32], action: u64, t: Transition) {
+    s.states.push(state.to_vec())
+    s.actions.push(action)
+    s.rewards.push(t.reward)
+    let ended = t.terminated || t.truncated
+    while s.states.len() > 0 && (ended || s.states.len() >= s.n) {
+        let returns = discounted_returns(s.rewards.view_of(), s.gamma)
+        buffer.push_span(s.states[0].view_of(), s.actions[0], t.state.view_of(), returns[0], t.terminated,
+            s.rewards.len())
+        s.states = s.states.view_of()[1..s.states.len()].to_vec()
+        s.actions = s.actions.view_of()[1..s.actions.len()].to_vec()
+        s.rewards = s.rewards.view_of()[1..s.rewards.len()].to_vec()
+    }
+}
+
+/// A binary tree of partial sums, for drawing an index with probability
+/// proportional to its value in logarithmic time.
+pub struct SumTree {
+    /// A power of two.
+    pub leaves: u64
+    /// Node 1 is the root, node `leaves + i` is index `i`.
+    pub nodes: Vec<f64>
+}
+
+pub fn SumTree.new(capacity: u64) -> SumTree {
+    assert capacity > 0 && capacity <= 0x10000000
+    let leaves: u64 = 1
+    while leaves < capacity { leaves *= 2 }
+    SumTree { leaves, nodes: Vec.filled(2 * leaves, 0.0) }
+}
+
+pub fn SumTree.set(mut s: SumTree, index: u64, value: f64) {
+    assert index < s.leaves && value >= 0.0
+    let at = s.leaves + index
+    s.nodes[at] = value
+    while at > 1 {
+        at = at / 2
+        s.nodes[at] = s.nodes[2 * at] + s.nodes[2 * at + 1]
+    }
+}
+
+pub fn SumTree.get(s: SumTree, index: u64) -> f64 { s.nodes[s.leaves + index] }
+
+pub fn SumTree.total(s: SumTree) -> f64 { s.nodes[1] }
+
+/// The first index whose running sum exceeds `mass`, which lies in `[0, total)`.
+pub fn SumTree.find(s: SumTree, mass: f64) -> u64 {
+    let at: u64 = 1
+    let left = mass
+    while at < s.leaves {
+        at *= 2
+        // Rounding must not lead into an empty branch.
+        if left >= s.nodes[at] && s.nodes[at + 1] > 0.0 {
+            left -= s.nodes[at]
+            at += 1
+        }
+    }
+    at - s.leaves
+}

@@ -1,0 +1,103 @@
+namespace heme
+
+// Learning a reward from preferences between pieces of behaviour (Christiano et
+// al. 2017).
+
+/// Two segments of behaviour and which one is preferred.
+pub struct Preference {
+    pub first_states: Vec<f32>
+    pub first_actions: Vec<u64>
+    pub second_states: Vec<f32>
+    pub second_actions: Vec<u64>
+    /// 1 if the first is preferred, 0 if the second, 0.5 for neither.
+    pub label: f32
+}
+
+/// A reward `r(state, action)` whose sums over segments explain the preferences:
+/// `P(first preferred) = sigmoid(sum r(first) - sum r(second))`.
+pub struct RewardModel {
+    pub net: PolicyNet
+    pub optimizer: Optimizer
+    pub width: u64
+    pub actions: u64
+}
+
+pub fn RewardModel.new(observations: u64, actions: u64, seed: u64) -> RewardModel {
+    let rng = Rng.new(seed)
+    let net = PolicyNet.new([observations + actions, 64, 1], 0.1, mut rng)
+    let optimizer = Optimizer.new(.AdamW, net.params, 0.01, 0.01)
+    RewardModel { net, optimizer, width: observations, actions }
+}
+
+/// The modelled reward of each step.
+pub fn RewardModel.rewards(m: RewardModel, states: [f32], actions: [u64]) -> Vec<f32> needs { std.tasks.Tasks } {
+    let rows = state_actions(states, m.width, actions, m.actions)
+    m.net.predict(rows.view_of(), m.width + m.actions).data.clone()
+}
+
+/// One step on a batch of preferences. Returns the cross entropy before it.
+pub fn RewardModel.learn(mut m: RewardModel, batch: [Preference]) -> f32 needs { std.tasks.Tasks } {
+    assert batch.len() > 0
+    let states: Vec<f32> = []
+    let actions: Vec<u64> = []
+    // Which pair each row belongs to, and its sign in the pair's difference.
+    let pairs: Vec<u64> = []
+    let signs: Vec<f32> = []
+    let labels: Vec<f32> = []
+    for i in 0..batch.len() {
+        labels.push(batch[i].label)
+        for x in batch[i].first_states { states.push(x) }
+        for a in batch[i].first_actions {
+            actions.push(a)
+            pairs.push(i)
+            signs.push(1.0)
+        }
+        for x in batch[i].second_states { states.push(x) }
+        for a in batch[i].second_actions {
+            actions.push(a)
+            pairs.push(i)
+            signs.push(-1.0)
+        }
+    }
+    let rows = actions.len()
+    let membership: Vec<f32> = Vec.filled(batch.len() * rows, 0.0)
+    for r in 0..rows { membership[pairs[r] * rows + r] = signs[r] }
+    let inputs = state_actions(states.view_of(), m.width, actions.view_of(), m.actions)
+    let g = Graph.new()
+    let vars = m.net.params.bind(mut g)
+    let x = g.input(Tensor.from_vec([rows, m.width + m.actions], inputs))
+    let reward = m.net.forward(mut g, vars.view_of(), x)
+    let sums = g.input(Tensor.from_vec([batch.len(), rows], membership))
+    let logits = g.matmul(sums, reward)
+    let target = g.input(column(move labels))
+    let loss = g.bce_with_logits(logits, target)
+    let before = g.values[loss.id].item()
+    apply_gradients(mut g, loss, vars.view_of(), mut m.net.params, mut m.optimizer, 5.0)
+    before
+}
+
+/// Replaces a rollout's rewards with the model's, to train on what was learned.
+pub fn RewardModel.relabel(m: RewardModel, mut rollout: Rollout) needs { std.tasks.Tasks } {
+    let rewards = m.rewards(rollout.states.view_of(), rollout.actions.view_of())
+    for i in 0..rollout.len() { rollout.rewards[i] = rewards[i] }
+}
+
+/// Two random segments of `length` steps of recorded behaviour, labelled by
+/// which collected more recorded reward: a stand-in for a person's judgement.
+pub fn simulated_preference(data: Trajectories, length: u64, mut rng: Rng) -> Preference {
+    assert length > 0 && data.len() >= length
+    let first = rng.below(data.len() - length + 1)
+    let second = rng.below(data.len() - length + 1)
+    let out = Preference { first_states: [], first_actions: [], second_states: [], second_actions: [], label: 0.5 }
+    let gain: f32 = 0.0
+    for k in 0..length {
+        for x in data.state(first + k) { out.first_states.push(x) }
+        out.first_actions.push(data.action(first + k))
+        for x in data.state(second + k) { out.second_states.push(x) }
+        out.second_actions.push(data.action(second + k))
+        gain += data.rewards[first + k] - data.rewards[second + k]
+    }
+    if gain > 0.0 { out.label = 1.0 }
+    if gain < 0.0 { out.label = 0.0 }
+    out
+}

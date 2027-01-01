@@ -1,4 +1,4 @@
 {
   "allow": ["unwired_export", "large_copy_struct"],
-  "affine": ["heme.Rng", "heme.Reader"]
+  "affine": ["heme.Rng", "heme.Reader", "heme.Shaped", "heme.TimeLimit"]
 }

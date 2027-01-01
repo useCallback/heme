@@ -1,0 +1,286 @@
+namespace heme
+
+// Actors and a learner in separate processes or machines, over TCP.
+//
+// Each message is "HRL1", a kind byte, the payload length (u32, little endian)
+// and a safetensors payload. Nothing is authenticated or encrypted: listen on
+// localhost or a network you trust. What arrives is checked before use.
+
+const WEIGHTS: u8 = 1
+const ROLLOUT: u8 = 2
+const STOP: u8 = 3
+const HEADER: u64 = 9
+
+/// The largest payload either side accepts.
+pub const MAX_MESSAGE: u64 = 0x4000000
+
+pub struct Message {
+    pub kind: u8
+    pub payload: Vec<u8>
+}
+
+/// The 9 bytes before a payload of `length` bytes.
+pub fn message_header(kind: u8, length: u64) -> std.bytes.Bytes {
+    assert length <= MAX_MESSAGE
+    let out = std.bytes.Bytes.new()
+    out.push_str("HRL1")
+    out.push_byte(kind)
+    out.push_u32_le((length & 0xffffffff).to_u32())
+    out
+}
+
+/// The kind and payload length a header announces, if it is one we accept.
+pub fn parse_header(header: [u8], limit: u64) -> (u8, u64) fails { FormatError } {
+    if header.len() != HEADER || header[0] != 72 || header[1] != 82 || header[2] != 76 || header[3] != 49 {
+        fail FormatError { message: "not a Heme RL message" }
+    }
+    let kind = header[4]
+    if kind != WEIGHTS && kind != ROLLOUT && kind != STOP { fail FormatError { message: "unknown message kind" } }
+    let length: u64 = 0
+    let i: u64 = HEADER
+    while i > 5 {
+        i -= 1
+        length = length * 256 + header[i].to_u64()
+    }
+    if length > limit { fail FormatError { message: "message too large: $length bytes" } }
+    (kind, length)
+}
+
+fn send_message(fd: std.os.Fd, kind: u8, payload: [u8]) needs { std.sys.Net } fails { std.sys.IoError } {
+    let header = message_header(kind, payload.len())
+    std.sys.Net.send(fd, header.view_of())?
+    std.sys.Net.send(fd, payload)?
+}
+
+/// Reads exactly `length` bytes. The buffer grows only as bytes arrive.
+fn receive_exactly(fd: std.os.Fd, length: u64) -> Vec<u8> needs { std.sys.Net } fails { std.sys.IoError, FormatError } {
+    let out = std.bytes.Bytes.new()
+    while out.len() < length {
+        let left = length - out.len()
+        let got = std.sys.Net.recv_upto(fd, mut out, if left < 65536 { left } else { 65536 })?
+        if got == 0 { fail FormatError { message: "the connection closed in the middle of a message" } }
+    }
+    std.bytes.Bytes.into_vec(move out)
+}
+
+fn receive_message(fd: std.os.Fd) -> Message needs { std.sys.Net } fails { std.sys.IoError, FormatError } {
+    let header = receive_exactly(fd, HEADER)?
+    let (kind, length) = parse_header(header.view_of(), MAX_MESSAGE)?
+    Message { kind, payload: receive_exactly(fd, length)? }
+}
+
+fn indices(values: Vec<u64>) -> Vec<f32> {
+    let out: Vec<f32> = []
+    for x in values { out.push(x.to_f32()) }
+    out
+}
+
+/// A rollout as a safetensors file.
+pub fn encode_rollout(r: Rollout) -> Vec<u8> {
+    let n = r.len()
+    let file = Params.new()
+    let _ = file.add("actor", Tensor.scalar(r.actor.to_f32()))
+    let _ = file.add("states", Tensor.from_vec([n, r.width], r.states.clone()))
+    let _ = file.add("next_states", Tensor.from_vec([n, r.width], r.next_states.clone()))
+    let _ = file.add("actions", Tensor.from_vec([n], indices(r.actions)))
+    let _ = file.add("log_probs", Tensor.from_vec([n], r.log_probs.clone()))
+    let _ = file.add("rewards", Tensor.from_vec([n], r.rewards.clone()))
+    let _ = file.add("terminated", Tensor.from_vec([n], flags(r.terminated)))
+    let _ = file.add("ended", Tensor.from_vec([n], flags(r.ended)))
+    let _ = file.add("finished", Tensor.from_vec([r.finished.len()], r.finished.clone()))
+    encode_safetensors(file)
+}
+
+/// Reads a rollout from an untrusted peer: every size must agree with `width`
+/// and `actions`, and every number must be finite and in range.
+pub fn parse_rollout(bytes: [u8], width: u64, actions: u64) -> Rollout fails { FormatError } {
+    let file = parse_safetensors(bytes)?
+    let states = finite_tensor(file, "states", 2)?
+    let next_states = finite_tensor(file, "next_states", 2)?
+    let taken = finite_tensor(file, "actions", 1)?
+    let log_probs = finite_tensor(file, "log_probs", 1)?
+    let rewards = finite_tensor(file, "rewards", 1)?
+    let terminated = finite_tensor(file, "terminated", 1)?
+    let ended = finite_tensor(file, "ended", 1)?
+    let finished = finite_tensor(file, "finished", 1)?
+    let actor = finite_tensor(file, "actor", 0)?
+    let n = rewards.len()
+    if n == 0 || states.shape[0] != n || states.shape[1] != width || next_states.shape[0] != n
+        || next_states.shape[1] != width || taken.len() != n || log_probs.len() != n || terminated.len() != n
+        || ended.len() != n {
+        fail FormatError { message: "rollout: tensor sizes disagree" }
+    }
+    let out = Rollout.new()
+    out.width = width
+    if !(actor.data[0] >= 0.0 && actor.data[0] < 16777216.0) { fail FormatError { message: "rollout: bad actor" } }
+    out.actor = actor.data[0].to_u64()
+    for x in taken.data {
+        if !(x >= 0.0 && x < actions.to_f32()) || x.to_u64().to_f32() != x {
+            fail FormatError { message: "rollout: action out of range" }
+        }
+        out.actions.push(x.to_u64())
+    }
+    for x in log_probs.data {
+        if !(x <= 0.001 && x >= -100.0) { fail FormatError { message: "rollout: impossible log probability" } }
+    }
+    // Large values would overflow the learner's arithmetic into infinities.
+    for values in [states.data.view_of(), next_states.data.view_of(), rewards.data.view_of()] {
+        for x in values {
+            if !(x.abs() <= 1000000.0) { fail FormatError { message: "rollout: value out of range" } }
+        }
+    }
+    out.states = states.data.clone()
+    out.next_states = next_states.data.clone()
+    out.log_probs = log_probs.data.clone()
+    out.rewards = rewards.data.clone()
+    out.terminated = booleans(terminated)
+    out.ended = booleans(ended)
+    out.finished = finished.data.clone()
+    out
+}
+
+/// Loads received weights into `net`, which must have the same tensors.
+pub fn load_policy_weights(mut net: PolicyNet, bytes: [u8]) fails { FormatError } {
+    let file = parse_safetensors(bytes)?
+    let loaded: Vec<Tensor> = []
+    for i in 0..net.params.names.len() {
+        let name = net.params.names[i].clone()
+        let tensor = finite_tensor(file, name, net.params.tensors[i].rank())?
+        if !tensor.same_shape(net.params.tensors[i]) { fail FormatError { message: "weights: wrong shape for $name" } }
+        loaded.push(move tensor)
+    }
+    for i in 0..loaded.len() { net.params.tensors[i] = loaded[i].dup() }
+}
+
+/// A connected actor, as the learner holds it.
+struct Peer {
+    fd: std.os.Fd
+}
+
+/// What a learner's run saw.
+pub struct LearnerReport {
+    pub rounds: u64
+    /// Actors given up on: closed, silent too long or sending bad data.
+    pub dropped: u64
+    /// Total rewards of the episodes the actors finished, in order of arrival.
+    pub finished: Vec<f32>
+}
+
+/// Sends the policy and reads the actor's batch, or fails.
+fn exchange(peer: Peer, weights: [u8], width: u64, actions: u64, timeout_ms: u64) -> Rollout
+    needs { std.sys.Net, std.tasks.Tasks } fails { std.sys.IoError, FormatError, std.tasks.Timeout } {
+    let message = with_timeout(std.time.millis(timeout_ms.to_i64())) {
+        send_message(peer.fd, WEIGHTS, weights)?
+        receive_message(peer.fd)?
+    }
+    if message.kind != ROLLOUT { fail FormatError { message: "expected a rollout" } }
+    parse_rollout(message.payload.view_of(), width, actions)?
+}
+
+/// The batches joined by ascending actor number, so that the order in which
+/// actors happened to connect does not change the result.
+fn in_actor_order(batches: Vec<Rollout>) -> Rollout {
+    let out = Rollout.new()
+    let taken: Vec<bool> = Vec.filled(batches.len(), false)
+    for _n in 0..batches.len() {
+        let next = batches.len()
+        for i in 0..batches.len() {
+            if !taken[i] && (next == batches.len() || batches[i].actor < batches[next].actor) { next = i }
+        }
+        taken[next] = true
+        out.append(batches[next])
+    }
+    out
+}
+
+/// Waits for `actors` connections on `listener` (as long as it takes), then for `rounds` rounds sends
+/// every actor the policy, reads a batch from each, and learns once from all of
+/// them. An actor that fails is dropped and the rest
+/// carry on. With distinct actor seeds this matches [[Impala.round]] over the
+/// same actors in ascending seed order, bit for bit.
+pub fn run_learner(mut learner: Impala, listener: std.os.Fd, actors: u64, rounds: u64, timeout_ms: u64)
+    -> LearnerReport needs { std.sys.Net, std.tasks.Tasks } fails { std.sys.IoError } {
+    assert actors > 0 && actors <= 1024
+    // The policy's shape says what actors may send.
+    let layers = learner.policy.layers.len()
+    let observations = learner.policy.params.tensors[0].shape[0]
+    let choices = learner.policy.params.tensors[learner.policy.layers[layers - 1].bias].shape[0]
+    let peers: Vec<Peer> = []
+    for _i in 0..actors {
+        try {
+            let fd = std.sys.Net.accept(listener)?
+            peers.push(Peer { fd: move fd })
+        } catch {
+            std.sys.IoError { path, kind } => {
+                dismiss(move peers)
+                fail std.sys.IoError { path, kind }
+            }
+        }
+    }
+    let report = LearnerReport { rounds: 0, dropped: 0, finished: [] }
+    for _round in 0..rounds {
+        if peers.len() == 0 { break }
+        let weights = encode_safetensors(learner.policy.params)
+        let batches: Vec<Rollout> = []
+        let i: u64 = 0
+        while i < peers.len() {
+            let good = true
+            try {
+                let batch = exchange(peers[i], weights.view_of(), observations, choices, timeout_ms)?
+                batches.push(move batch)
+            } catch {
+                std.sys.IoError { .. } => good = false
+                FormatError { .. } => good = false
+                std.tasks.Timeout { .. } => good = false
+            }
+            if good {
+                i += 1
+            } else {
+                report.dropped += 1
+                if peers.try_remove(i) is .Some(peer) {
+                    let Peer { fd } = move peer
+                    std.sys.Net.close_quiet(move fd)
+                }
+            }
+        }
+        let joined = in_actor_order(batches)
+        if joined.len() == 0 { break }
+        learner.learn(joined)
+        report.rounds += 1
+        for x in joined.finished { report.finished.push(x) }
+    }
+    dismiss(move peers)
+    report
+}
+
+/// Tells every actor to stop and closes its connection.
+fn dismiss(move peers: Vec<Peer>) needs { std.sys.Net } {
+    for peer in move peers {
+        // An actor that has already gone does not need telling.
+        let nothing: Vec<u8> = []
+        let told = try send_message(peer.fd, STOP, nothing.view_of())
+        let _ = told
+        let Peer { fd } = move peer
+        std.sys.Net.close_quiet(move fd)
+    }
+}
+
+/// Connects to the learner at `address` and collects a batch for every policy it
+/// sends, until told to stop. Returns the number of batches.
+pub fn run_actor<E: Environment>(mut actor: Actor<E>, address: std.sys.SocketAddr, timeout_ms: u64) -> u64
+    needs { std.sys.Net, std.tasks.Tasks } fails { std.sys.IoError, FormatError, std.tasks.Timeout } {
+    let fd = std.sys.Net.connect(address, .None)?
+    defer std.sys.Net.close_quiet(move fd)
+    let batches: u64 = 0
+    while true {
+        let message = with_timeout(std.time.millis(timeout_ms.to_i64())) { receive_message(fd)? }
+        if message.kind == STOP { break }
+        if message.kind != WEIGHTS { fail FormatError { message: "expected weights" } }
+        load_policy_weights(mut actor.policy, message.payload.view_of())?
+        actor.collect()
+        let payload = encode_rollout(actor.batch)
+        with_timeout(std.time.millis(timeout_ms.to_i64())) { send_message(fd, ROLLOUT, payload.view_of())? }
+        batches += 1
+    }
+    batches
+}

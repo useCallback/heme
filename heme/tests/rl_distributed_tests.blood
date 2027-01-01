@@ -1,0 +1,127 @@
+namespace heme
+
+fn four_actors() -> Vec<Actor<CartPole>> {
+    let actors: Vec<Actor<CartPole>> = []
+    for i in 0..4u64 { actors.push(Actor.new(CartPole.new(), 128, 100 + i)) }
+    actors
+}
+
+test "actors on threads feed a learner that learns" {
+    provide { std.tasks.PoolTasks } {
+        let actors = four_actors()
+        let learner = Impala.new(4, 2, 1)
+        let best: f32 = 0.0
+        let first: f32 = 0.0
+        let total: f32 = 0.0
+        let episodes: u64 = 0
+        for i in 0..150u64 {
+            // The actors' copies are refreshed every other round, so half of
+            // the batches come from a stale policy.
+            let batch = learner.round(mut actors, i % 2 == 0)
+            for x in batch.finished {
+                total += x
+                episodes += 1
+            }
+            if i % 25 == 24 {
+                let mean = total / episodes.to_f32()
+                if i == 24 { first = mean }
+                if mean > best { best = mean }
+                total = 0.0
+                episodes = 0
+            }
+        }
+        assert first < 100.0 && best > 200.0
+    }
+}
+
+test "rollouts cross the wire intact and hostile ones are refused" {
+    provide { std.tasks.PoolTasks } {
+        let actor = Actor.new(CartPole.new(), 40, 3)
+        actor.collect()
+        let bytes = encode_rollout(actor.batch)
+        let read = parse_rollout(bytes.view_of(), 4, 2)?
+        assert read.len() == 40 && read.states.view_of()[7] == actor.batch.states[7]
+        assert read.actions[5] == actor.batch.actions[5] && read.log_probs[39] == actor.batch.log_probs[39]
+        let refused: u64 = 0
+        // Wrong shapes for this learner.
+        for (width, actions) in [(5u64, 2u64), (4, 1)] {
+            try { let _ = parse_rollout(bytes.view_of(), width, actions)? } catch { FormatError { .. } => refused += 1 }
+        }
+        // Cut short, and random damage: refused or accepted, never a trap.
+        for cut in 0..50u64 {
+            try {
+                let _ = parse_rollout(bytes.view_of()[0..(cut * bytes.len() / 50)], 4, 2)?
+            } catch {
+                FormatError { .. } => refused += 1
+            }
+        }
+        assert refused == 52
+        let rng = Rng.new(11)
+        for _i in 0..300u64 {
+            let damaged = bytes.clone()
+            for _k in 0..4u64 { damaged[rng.below(damaged.len())] = (rng.next_u32().to_u64() % 256).to_u8() }
+            let _ = try parse_rollout(damaged.view_of(), 4, 2)
+            let _ = try load_policy_weights(mut actor.policy, damaged.view_of())
+        }
+        // A header of a hundred thousand open brackets must not overflow the stack.
+        let nested = std.bytes.Bytes.new()
+        nested.push_u64_le(100000)
+        for _i in 0..100000u64 { nested.push_byte(91) }
+        try { let _ = parse_rollout(nested.view_of(), 4, 2)? } catch { FormatError { .. } => refused += 1 }
+        actor.batch.rewards[0] = 10000000000.0
+        try {
+            let _ = parse_rollout(encode_rollout(actor.batch).view_of(), 4, 2)?
+        } catch {
+            FormatError { .. } => refused += 1
+        }
+        let header = message_header(2, 100)
+        let (kind, length) = parse_header(header.view_of(), 100)?
+        assert kind == 2 && length == 100
+        try { let _ = parse_header(header.view_of(), 99)? } catch { FormatError { .. } => refused += 1 }
+        try { let _ = parse_header("GET / HTT", 100)? } catch { FormatError { .. } => refused += 1 }
+        try { let _ = parse_header("HRL1", 100)? } catch { FormatError { .. } => refused += 1 }
+        assert refused == 57
+    }
+}
+
+/// Runs every actor on its own thread until the learner says stop.
+fn play(address: std.sys.SocketAddr) needs { std.tasks.Tasks, std.sys.Net } {
+    let actors = four_actors()
+    std.tasks.par_for_chunks_mut(mut actors.items.slice_mut(0, actors.len()), 1,
+        |_index: u64, mut chunk: [Actor<CartPole>]| -> () {
+            // A failure shows on the learner's side as a dropped actor.
+            let _: Option<u64> = try run_actor(mut chunk[0], address, 60000)
+        })
+}
+
+test "a learner and actors over TCP match the same run on threads" {
+    provide { std.tasks.PoolTasks, std.sys.Net.Live } {
+        let local = Impala.new(4, 2, 1)
+        let actors = four_actors()
+        for _i in 0..5u64 { let _ = local.round(mut actors, true) }
+
+        let remote = Impala.new(4, 2, 1)
+        let listener = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), .{})?
+        defer std.sys.Net.close_quiet(move listener)
+        let address = std.sys.SocketAddr.localhost(std.sys.Net.local_port(listener)?)
+        let rounds: u64 = 0
+        let dropped: u64 = 0
+        scope {
+            let tasks = fork { play(address) }
+            try {
+                let report = run_learner(mut remote, listener, 4, 5, 60000)?
+                rounds = report.rounds
+                dropped = report.dropped
+            } catch {
+                std.sys.IoError { .. } => dropped = 4
+            }
+            let _ = std.tasks.Task.join(move tasks)
+        }
+        assert rounds == 5 && dropped == 0
+        for i in 0..local.policy.params.tensors.len() {
+            for k in 0..local.policy.params.tensors[i].len() {
+                assert local.policy.params.tensors[i].data[k] == remote.policy.params.tensors[i].data[k]
+            }
+        }
+    }
+}

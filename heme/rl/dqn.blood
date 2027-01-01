@@ -1,51 +1,8 @@
 namespace heme
 
-// Deep Q-learning (Mnih et al. 2015): a replay buffer and a target network.
-
-/// The last `capacity` transitions, stored flat.
-pub struct ReplayBuffer {
-    pub capacity: u64
-    /// Width of one observation.
-    pub width: u64
-    pub states: Vec<f32>
-    pub next_states: Vec<f32>
-    pub actions: Vec<u64>
-    pub rewards: Vec<f32>
-    pub terminated: Vec<bool>
-    /// Where the next transition goes once the buffer is full.
-    pub head: u64
-}
-
-pub fn ReplayBuffer.new(capacity: u64, width: u64) -> ReplayBuffer {
-    assert capacity > 0 && width > 0
-    ReplayBuffer { capacity, width, states: [], next_states: [], actions: [], rewards: [], terminated: [], head: 0 }
-}
-
-pub fn ReplayBuffer.len(b: ReplayBuffer) -> u64 { b.actions.len() }
-
-/// Stores a transition from `state`, replacing the oldest when full.
-pub fn ReplayBuffer.push(mut b: ReplayBuffer, state: [f32], action: u64, t: Transition) {
-    assert state.len() == b.width && t.state.len() == b.width
-    if b.actions.len() < b.capacity {
-        for k in 0..b.width {
-            b.states.push(state[k])
-            b.next_states.push(t.state[k])
-        }
-        b.actions.push(action)
-        b.rewards.push(t.reward)
-        b.terminated.push(t.terminated)
-        return
-    }
-    let at = b.head
-    for k in 0..b.width {
-        b.states[at * b.width + k] = state[k]
-        b.next_states[at * b.width + k] = t.state[k]
-    }
-    b.actions[at] = action
-    b.rewards[at] = t.reward
-    b.terminated[at] = t.terminated
-    b.head = (at + 1) % b.capacity
-}
+// Deep Q-learning (Mnih et al. 2015) with a replay buffer and a target network,
+// optionally double (van Hasselt et al. 2016), n-step, prioritized (Schaul et
+// al. 2016) and, for offline data, conservative (CQL, Kumar et al. 2020).
 
 pub struct Dqn {
     pub online: PolicyNet
@@ -59,10 +16,24 @@ pub struct Dqn {
     pub epsilon_end: f32
     /// Multiplies `epsilon` after each episode.
     pub epsilon_decay: f32
-    /// Environment steps between copies of the online weights to the target.
+    /// Environment steps (updates, when offline) between copies of the online
+    /// weights to the target.
     pub sync_every: u64
     pub steps: u64
     pub rng: Rng
+    /// Choose the next action with the online network, value it with the target.
+    pub double: bool
+    /// Steps per return; set before the first episode.
+    pub n_step: u64
+    /// Draw transitions in proportion to their error; see [[Dqn.prioritize]].
+    pub priorities: Option<SumTree>
+    /// How strongly priorities count: 0 is uniform.
+    pub alpha: f32
+    /// Importance-sampling correction, raised to 1 over training.
+    pub beta: f32
+    /// Weight of the conservative penalty `log sum exp Q - Q(data)`.
+    pub conservative: f32
+    largest_priority: f64
 }
 
 pub fn Dqn.new(observations: u64, actions: u64, seed: u64) -> Dqn {
@@ -72,22 +43,28 @@ pub fn Dqn.new(observations: u64, actions: u64, seed: u64) -> Dqn {
     let optimizer = Optimizer.new(.AdamW, online.params, 0.003, 0.0)
     let agent = Dqn {
         online, target, optimizer, buffer: ReplayBuffer.new(10000, observations), gamma: 0.99, batch_size: 32,
-        epsilon: 1.0, epsilon_end: 0.05, epsilon_decay: 0.95, sync_every: 200, steps: 0, rng,
+        epsilon: 1.0, epsilon_end: 0.05, epsilon_decay: 0.95, sync_every: 200, steps: 0, rng, double: false,
+        n_step: 1, priorities: .None, alpha: 0.6, beta: 0.4, conservative: 0.0, largest_priority: 1.0,
     }
     agent.sync()
     agent
 }
 
-/// Copies the online network's weights into the target network.
-pub fn Dqn.sync(mut d: Dqn) {
-    for i in 0..d.online.params.tensors.len() { d.target.params.tensors[i] = d.online.params.tensors[i].dup() }
+/// Switches to prioritized replay. Call before the first step.
+pub fn Dqn.prioritize(mut d: Dqn) {
+    assert d.buffer.len() == 0
+    d.priorities = .Some(SumTree.new(d.buffer.capacity))
 }
+
+/// Copies the online network's weights into the target network.
+pub fn Dqn.sync(mut d: Dqn) { d.target.copy_from(d.online) }
 
 /// Plays one episode, learning after every step, and returns its total reward.
 pub fn Dqn.episode<E: Environment>(mut d: Dqn, mut env: E) -> f32 needs { std.tasks.Tasks } {
     let state = env.reset(mut d.rng)
     let total: f32 = 0.0
     let actions = env.action_count()
+    let held = NStep.new(d.n_step, d.gamma)
     while true {
         let action = if d.rng.uniform() < d.epsilon {
             d.rng.below(actions)
@@ -97,7 +74,10 @@ pub fn Dqn.episode<E: Environment>(mut d: Dqn, mut env: E) -> f32 needs { std.ta
         }
         let t = env.step(action)
         total += t.reward
-        d.buffer.push(state.view_of(), action, t)
+        let before = d.buffer.next_slot()
+        let had = d.buffer.len()
+        held.push(mut d.buffer, state.view_of(), action, t)
+        d.prioritize_new(before, had)
         d.steps += 1
         if d.buffer.len() >= d.batch_size { d.learn() }
         if d.steps % d.sync_every == 0 { d.sync() }
@@ -107,48 +87,141 @@ pub fn Dqn.episode<E: Environment>(mut d: Dqn, mut env: E) -> f32 needs { std.ta
     }
     let reduced = d.epsilon * d.epsilon_decay
     d.epsilon = if reduced > d.epsilon_end { reduced } else { d.epsilon_end }
+    // Beta approaches 1 as exploration ends.
+    d.beta += 0.02 * (1.0 - d.beta)
     total
 }
 
-/// One update from a random minibatch of the buffer.
+/// Gives the transitions stored since `first` the largest priority seen.
+fn Dqn.prioritize_new(mut d: Dqn, first: u64, had: u64) {
+    if d.priorities is .None { return }
+    let grew = d.buffer.len() - had
+    let end = d.buffer.next_slot()
+    let added = if d.buffer.len() < d.buffer.capacity { grew }
+        else { (end + d.buffer.capacity - first) % d.buffer.capacity }
+    let tree = std.mem.replace(mut d.priorities, .None)
+    let tree = tree.unwrap_or(SumTree.new(d.buffer.capacity))
+    for i in 0..added { tree.set((first + i) % d.buffer.capacity, d.largest_priority) }
+    d.priorities = .Some(move tree)
+}
+
+/// Fills the buffer from recorded discrete-action data, for offline learning.
+pub fn Dqn.load_data(mut d: Dqn, data: Trajectories) {
+    assert data.action_width == 0 && data.width == d.buffer.width
+    let held = NStep.new(d.n_step, d.gamma)
+    for i in 0..data.len() {
+        let t = Transition {
+            state: data.next_state(i).to_vec()
+            reward: data.rewards[i]
+            terminated: data.terminated[i]
+            truncated: data.ended[i] && !data.terminated[i]
+        }
+        let before = d.buffer.next_slot()
+        let had = d.buffer.len()
+        held.push(mut d.buffer, data.state(i), data.action(i), t)
+        d.prioritize_new(before, had)
+    }
+}
+
+/// `updates` steps on the buffered data alone, without touching an environment.
+/// Set `conservative` (about 1) first, or actions the data never tried will be
+/// overvalued.
+pub fn Dqn.train_offline(mut d: Dqn, updates: u64) needs { std.tasks.Tasks } {
+    assert d.buffer.len() > 0
+    for _i in 0..updates {
+        d.learn()
+        d.steps += 1
+        if d.steps % d.sync_every == 0 { d.sync() }
+    }
+}
+
+/// The learning targets. `online` and `target` are the two networks' values of
+/// the next states, `[rows, columns]` flat.
+pub fn q_targets(rewards: [f32], spans: [u64], terminated: [bool], online: [f32], target: [f32], columns: u64,
+    gamma: f32, double: bool) -> Vec<f32> {
+    let out: Vec<f32> = []
+    for i in 0..rewards.len() {
+        if terminated[i] {
+            out.push(rewards[i])
+            continue
+        }
+        let first = i * columns
+        let last = first + columns
+        let chooser: [f32] = if double { online[first..last] } else { target[first..last] }
+        let discount = std.f32.pow(gamma, spans[i].to_f32())
+        out.push(rewards[i] + discount * target[i * columns + largest(chooser)])
+    }
+    out
+}
+
+/// One update from a minibatch of the buffer.
 fn Dqn.learn(mut d: Dqn) needs { std.tasks.Tasks } {
     let width = d.buffer.width
     let states: Vec<f32> = []
     let next_states: Vec<f32> = []
     let actions: Vec<u64> = []
+    let rewards: Vec<f32> = []
+    let spans: Vec<u64> = []
+    let terminated: Vec<bool> = []
     let picks: Vec<u64> = []
+    let weights: Vec<f32> = []
+    let heaviest: f32 = 0.0
     for _i in 0..d.batch_size {
-        let at = d.rng.below(d.buffer.len())
+        let at: u64 = 0
+        let weight: f32 = 1.0
+        if d.priorities is .Some(tree) {
+            at = tree.find(d.rng.uniform().to_f64() * tree.total())
+            let probability = tree.get(at) / tree.total()
+            weight = std.f64.pow(probability * d.buffer.len().to_f64(), 0.0 - d.beta.to_f64()).to_f32()
+        } else {
+            at = d.rng.below(d.buffer.len())
+        }
+        if weight > heaviest { heaviest = weight }
+        weights.push(weight)
         picks.push(at)
         actions.push(d.buffer.actions[at])
+        rewards.push(d.buffer.rewards[at])
+        spans.push(d.buffer.spans[at])
+        terminated.push(d.buffer.terminated[at])
         for k in 0..width {
             states.push(d.buffer.states[at * width + k])
             next_states.push(d.buffer.next_states[at * width + k])
         }
     }
+    for i in 0..weights.len() { weights[i] /= heaviest }
     let next = d.target.predict(next_states.view_of(), width)
     let columns = next.shape[1]
-    let goals: Vec<f32> = []
-    for i in 0..picks.len() {
-        let best = next.data[i * columns]
-        for a in 1..columns {
-            if next.data[i * columns + a] > best { best = next.data[i * columns + a] }
-        }
-        let future: f32 = if d.buffer.terminated[picks[i]] { 0.0 } else { d.gamma * best }
-        goals.push(d.buffer.rewards[picks[i]] + future)
-    }
+    let chooser = if d.double { d.online.predict(next_states.view_of(), width) } else { next.dup() }
+    let goals = q_targets(rewards.view_of(), spans.view_of(), terminated.view_of(), chooser.data.view_of(),
+        next.data.view_of(), columns, d.gamma, d.double)
 
     let g = Graph.new()
     let vars = d.online.params.bind(mut g)
     let x = g.input(Tensor.from_vec([d.batch_size, width], states))
     let q = d.online.forward(mut g, vars.view_of(), x)
     let picked = chosen(mut g, q, actions.view_of())
-    let goal = g.input(column(move goals))
+    let values = g.values[picked.id].data.clone()
+    let goal = g.input(column(goals.clone()))
     let error = g.sub(picked, goal)
     let squared = g.mul(error, error)
-    let loss = g.mean(squared)
-    g.backward(loss)
-    let grads = g.grads_of(vars.view_of())
-    let _ = clip_grad_norm(mut grads, 10.0)
-    d.optimizer.step(mut d.online.params, grads.view_of())
+    let weight = g.input(column(move weights))
+    let weighted = g.mul(squared, weight)
+    let loss = g.mean(weighted)
+    if d.conservative > 0.0 {
+        // log sum exp Q - Q(s, a) is the cross entropy of Q against a.
+        let penalty = g.cross_entropy(q, actions.view_of())
+        let scaled = g.scale(penalty, d.conservative)
+        loss = g.add(loss, scaled)
+    }
+    apply_gradients(mut g, loss, vars.view_of(), mut d.online.params, mut d.optimizer, 10.0)
+    if d.priorities is .Some(_) {
+        let tree = std.mem.replace(mut d.priorities, .None)
+        let tree = tree.unwrap_or(SumTree.new(d.buffer.capacity))
+        for i in 0..picks.len() {
+            let priority = std.f64.pow((values[i] - goals[i]).abs().to_f64() + 0.001, d.alpha.to_f64())
+            if priority > d.largest_priority { d.largest_priority = priority }
+            tree.set(picks[i], priority)
+        }
+        d.priorities = .Some(move tree)
+    }
 }

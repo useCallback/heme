@@ -1,0 +1,357 @@
+namespace heme
+
+// Off-policy actor-critic for continuous actions: soft actor-critic (Haarnoja et
+// al. 2018) with a tuned temperature, or TD3 (Fujimoto et al. 2018). Both learn
+// two critics and act in `[-1, 1]`, scaled to the environment's bound.
+
+/// The last `capacity` transitions with vector actions, stored flat.
+pub struct ContinuousReplay {
+    pub capacity: u64
+    pub width: u64
+    pub action_width: u64
+    pub states: Vec<f32>
+    pub next_states: Vec<f32>
+    pub actions: Vec<f32>
+    pub rewards: Vec<f32>
+    pub terminated: Vec<bool>
+    pub head: u64
+}
+
+pub fn ContinuousReplay.new(capacity: u64, width: u64, action_width: u64) -> ContinuousReplay {
+    assert capacity > 0 && width > 0 && action_width > 0
+    ContinuousReplay {
+        capacity, width, action_width, states: [], next_states: [], actions: [], rewards: [], terminated: [], head: 0,
+    }
+}
+
+pub fn ContinuousReplay.len(b: ContinuousReplay) -> u64 { b.rewards.len() }
+
+pub fn ContinuousReplay.push(mut b: ContinuousReplay, state: [f32], action: [f32], next: [f32], reward: f32,
+    terminated: bool) {
+    assert state.len() == b.width && next.len() == b.width && action.len() == b.action_width
+    if b.rewards.len() < b.capacity {
+        for x in state { b.states.push(x) }
+        for x in next { b.next_states.push(x) }
+        for x in action { b.actions.push(x) }
+        b.rewards.push(reward)
+        b.terminated.push(terminated)
+        return
+    }
+    let at = b.head
+    for k in 0..b.width {
+        b.states[at * b.width + k] = state[k]
+        b.next_states[at * b.width + k] = next[k]
+    }
+    for k in 0..b.action_width { b.actions[at * b.action_width + k] = action[k] }
+    b.rewards[at] = reward
+    b.terminated[at] = terminated
+    b.head = (at + 1) % b.capacity
+}
+
+/// `ln(1 + e^x)` without overflow.
+fn softplus(x: f32) -> f32 {
+    if x > 0.0 { x + std.f32.ln(1.0 + std.f32.exp(0.0 - x)) } else { std.f32.ln(1.0 + std.f32.exp(x)) }
+}
+
+/// One component of a tanh-squashed Gaussian action: `tanh(mean + std * noise)`
+/// and its log density, `ln N(u) - ln(1 - tanh(u)^2)`, in a form that stays
+/// finite for large `u`.
+pub fn squashed_gaussian(mean: f32, log_std: f32, noise: f32) -> (f32, f32) {
+    let u = mean + std.f32.exp(log_std) * noise
+    let normal = -0.5 * noise * noise - log_std - 0.9189385
+    let correction = 2.0 * (0.6931472 - u - softplus(-2.0 * u))
+    (std.f32.tanh(u), normal - correction)
+}
+
+/// [[squashed_gaussian]]'s log density on the tape, summed over the actions of
+/// each row: `u` and `log_std` are `[rows, actions]`, the result `[rows, 1]`.
+pub fn squashed_log_prob(mut g: Graph, u: Var, log_std: Var, noise: [f32]) -> Var needs { std.tasks.Tasks } {
+    let shape = g.values[u.id].shape.clone()
+    // The terms that do not depend on the network: ln N's constant and -2 ln 2.
+    let constant: Vec<f32> = []
+    for e in noise { constant.push(-0.5 * e * e - 0.9189385 - 1.3862944) }
+    let constants = g.input(Tensor.from_vec(shape.view_of(), constant))
+    // ln pi = constant - log_std + 2u + 2 softplus(-2u).
+    let doubled = g.scale(u, -2.0)
+    let soft = g.softplus(doubled)
+    let sum = g.add(soft, u)
+    let correction = g.scale(sum, 2.0)
+    let part = g.sub(constants, log_std)
+    let density = g.add(part, correction)
+    let ones = g.input(Tensor.ones([shape[1], 1]))
+    g.matmul(density, ones)
+}
+
+const LOG_STD_LOW: f32 = -5.0
+const LOG_STD_HIGH: f32 = 2.0
+
+fn clamp_unit(x: f32, bound: f32) -> f32 { if x < 0.0 - bound { 0.0 - bound } else if x > bound { bound } else { x } }
+
+pub struct Sac {
+    /// Outputs a mean and log deviation per action (SAC), or the action before
+    /// `tanh` (TD3).
+    pub actor: PolicyNet
+    pub actor_target: PolicyNet
+    pub q1: PolicyNet
+    pub q2: PolicyNet
+    pub q1_target: PolicyNet
+    pub q2_target: PolicyNet
+    pub actor_optimizer: Optimizer
+    pub q1_optimizer: Optimizer
+    pub q2_optimizer: Optimizer
+    /// `ln` of the entropy temperature.
+    pub log_alpha: Params
+    pub alpha_optimizer: Optimizer
+    pub buffer: ContinuousReplay
+    pub gamma: f32
+    /// How far the targets move towards the critics after each update.
+    pub tau: f32
+    pub batch_size: u64
+    /// Steps of uniformly random actions before the policy is used.
+    pub warmup: u64
+    /// Multiplies rewards as the critics see them.
+    pub reward_scale: f32
+    /// TD3 instead of SAC.
+    pub deterministic: bool
+    pub steps: u64
+    pub updates: u64
+    pub rng: Rng
+}
+
+fn Sac.create(observations: u64, actions: u64, deterministic: bool, seed: u64) -> Sac {
+    let rng = Rng.new(seed)
+    let outputs = if deterministic { actions } else { 2 * actions }
+    let actor = PolicyNet.new([observations, 64, 64, outputs], 0.01, mut rng)
+    let actor_target = PolicyNet.new([observations, 64, 64, outputs], 0.01, mut rng)
+    let inputs = observations + actions
+    let q1 = PolicyNet.new([inputs, 64, 64, 1], 1.0, mut rng)
+    let q2 = PolicyNet.new([inputs, 64, 64, 1], 1.0, mut rng)
+    let q1_target = PolicyNet.new([inputs, 64, 64, 1], 1.0, mut rng)
+    let q2_target = PolicyNet.new([inputs, 64, 64, 1], 1.0, mut rng)
+    let actor_optimizer = Optimizer.new(.AdamW, actor.params, 0.003, 0.0)
+    let q1_optimizer = Optimizer.new(.AdamW, q1.params, 0.003, 0.0)
+    let q2_optimizer = Optimizer.new(.AdamW, q2.params, 0.003, 0.0)
+    let log_alpha = Params.new()
+    let _ = log_alpha.add("log_alpha", Tensor.full([1], -1.6))
+    let alpha_optimizer = Optimizer.new(.AdamW, log_alpha, 0.003, 0.0)
+    actor_target.copy_from(actor)
+    q1_target.copy_from(q1)
+    q2_target.copy_from(q2)
+    Sac {
+        actor, actor_target, q1, q2, q1_target, q2_target, actor_optimizer, q1_optimizer, q2_optimizer, log_alpha,
+        alpha_optimizer, buffer: ContinuousReplay.new(100000, observations, actions), gamma: 0.99, tau: 0.01,
+        batch_size: 64, warmup: 500, reward_scale: 1.0, deterministic, steps: 0, updates: 0, rng,
+    }
+}
+
+/// A soft actor-critic learner.
+pub fn Sac.new(observations: u64, actions: u64, seed: u64) -> Sac { Sac.create(observations, actions, false, seed) }
+
+/// A TD3 learner.
+pub fn Sac.td3(observations: u64, actions: u64, seed: u64) -> Sac { Sac.create(observations, actions, true, seed) }
+
+pub fn Sac.alpha(s: Sac) -> f32 { std.f32.exp(s.log_alpha.tensors[0].data[0]) }
+
+/// The action in `[-1, 1]` without exploration: the mean, squashed.
+pub fn Sac.act(s: Sac, state: [f32]) -> Vec<f32> needs { std.tasks.Tasks } {
+    let out = s.actor.predict(state, state.len())
+    let actions = s.buffer.action_width
+    let action: Vec<f32> = []
+    for k in 0..actions { action.push(std.f32.tanh(out.data[k])) }
+    action
+}
+
+/// The action in `[-1, 1]` to take while learning.
+fn Sac.explore(mut s: Sac, state: [f32]) -> Vec<f32> needs { std.tasks.Tasks } {
+    let actions = s.buffer.action_width
+    let action: Vec<f32> = []
+    if s.steps < s.warmup {
+        for _k in 0..actions { action.push(2.0 * s.rng.uniform() - 1.0) }
+        return action
+    }
+    let out = s.actor.predict(state, state.len())
+    for k in 0..actions {
+        if s.deterministic {
+            action.push(clamp_unit(std.f32.tanh(out.data[k]) + 0.1 * s.rng.normal(), 1.0))
+        } else {
+            let log_std = within(out.data[actions + k].to_f64(), LOG_STD_LOW.to_f64(), LOG_STD_HIGH.to_f64()).to_f32()
+            let (a, _) = squashed_gaussian(out.data[k], log_std, s.rng.normal())
+            action.push(a)
+        }
+    }
+    action
+}
+
+/// Plays one episode, making one update per step after the warmup, and returns
+/// its total reward.
+pub fn Sac.episode<E: ContinuousEnvironment>(mut s: Sac, mut env: E) -> f32 needs { std.tasks.Tasks } {
+    let state = env.reset(mut s.rng)
+    let total: f32 = 0.0
+    let bound = env.action_bound()
+    while true {
+        let action = s.explore(state.view_of())
+        let scaled: Vec<f32> = []
+        for a in action { scaled.push(a * bound) }
+        let t = env.step(scaled.view_of())
+        total += t.reward
+        s.buffer.push(state.view_of(), action.view_of(), t.state.view_of(), t.reward * s.reward_scale, t.terminated)
+        s.steps += 1
+        if s.steps >= s.warmup && s.buffer.len() >= s.batch_size { s.learn() }
+        let Transition { state: next, terminated, truncated, .. } = move t
+        state = next
+        if terminated || truncated { break }
+    }
+    total
+}
+
+/// Rows of `[state, action]`.
+fn join_rows(states: [f32], width: u64, actions: [f32], action_width: u64) -> Vec<f32> {
+    let out: Vec<f32> = []
+    for i in 0..(states.len() / width) {
+        for x in states[(i * width)..((i + 1) * width)] { out.push(x) }
+        for x in actions[(i * action_width)..((i + 1) * action_width)] { out.push(x) }
+    }
+    out
+}
+
+/// The critics' targets for a batch of next states.
+fn Sac.targets(mut s: Sac, next_states: [f32], rewards: [f32], terminated: [bool]) -> Vec<f32>
+    needs { std.tasks.Tasks } {
+    let width = s.buffer.width
+    let actions = s.buffer.action_width
+    let rows = rewards.len()
+    let source = if s.deterministic { s.actor_target.predict(next_states, width) }
+        else { s.actor.predict(next_states, width) }
+    let next_actions: Vec<f32> = []
+    let log_probs: Vec<f32> = Vec.filled(rows, 0.0)
+    for i in 0..rows {
+        for k in 0..actions {
+            if s.deterministic {
+                let noise = clamp_unit(0.2 * s.rng.normal(), 0.5)
+                next_actions.push(clamp_unit(std.f32.tanh(source.data[i * actions + k]) + noise, 1.0))
+            } else {
+                let raw = source.data[i * 2 * actions + actions + k]
+                let log_std = within(raw.to_f64(), LOG_STD_LOW.to_f64(), LOG_STD_HIGH.to_f64()).to_f32()
+                let (a, log_prob) = squashed_gaussian(source.data[i * 2 * actions + k], log_std, s.rng.normal())
+                next_actions.push(a)
+                log_probs[i] += log_prob
+            }
+        }
+    }
+    let joined = join_rows(next_states, width, next_actions.view_of(), actions)
+    let first = s.q1_target.predict(joined.view_of(), width + actions)
+    let second = s.q2_target.predict(joined.view_of(), width + actions)
+    let alpha: f32 = if s.deterministic { 0.0 } else { s.alpha() }
+    let out: Vec<f32> = []
+    for i in 0..rows {
+        let value = if first.data[i] < second.data[i] { first.data[i] } else { second.data[i] }
+        let future: f32 = if terminated[i] { 0.0 } else { s.gamma * (value - alpha * log_probs[i]) }
+        out.push(rewards[i] + future)
+    }
+    out
+}
+
+/// One update of the critics and, for TD3 every second time, of the actor.
+pub fn Sac.learn(mut s: Sac) needs { std.tasks.Tasks } {
+    let width = s.buffer.width
+    let actions = s.buffer.action_width
+    let states: Vec<f32> = []
+    let next_states: Vec<f32> = []
+    let taken: Vec<f32> = []
+    let rewards: Vec<f32> = []
+    let terminated: Vec<bool> = []
+    for _i in 0..s.batch_size {
+        let at = s.rng.below(s.buffer.len())
+        for k in 0..width {
+            states.push(s.buffer.states[at * width + k])
+            next_states.push(s.buffer.next_states[at * width + k])
+        }
+        for k in 0..actions { taken.push(s.buffer.actions[at * actions + k]) }
+        rewards.push(s.buffer.rewards[at])
+        terminated.push(s.buffer.terminated[at])
+    }
+    let goals = s.targets(next_states.view_of(), rewards.view_of(), terminated.view_of())
+    let joined = join_rows(states.view_of(), width, taken.view_of(), actions)
+    fit_values(mut s.q1, mut s.q1_optimizer, joined.view_of(), goals.clone())
+    fit_values(mut s.q2, mut s.q2_optimizer, joined.view_of(), move goals)
+    s.updates += 1
+    if s.deterministic {
+        if s.updates % 2 != 0 { return }
+        s.improve_deterministic(states.view_of())
+        s.actor_target.follow(s.actor, s.tau)
+    } else {
+        s.improve_stochastic(states.view_of())
+    }
+    s.q1_target.follow(s.q1, s.tau)
+    s.q2_target.follow(s.q2, s.tau)
+}
+
+/// Raises `Q1(s, actor(s))`.
+fn Sac.improve_deterministic(mut s: Sac, states: [f32]) needs { std.tasks.Tasks } {
+    let g = Graph.new()
+    let vars = s.actor.params.bind(mut g)
+    let critic = s.q1.params.freeze(mut g)
+    let x = g.input(Tensor.from_vec([s.batch_size, s.buffer.width], states.to_vec()))
+    let out = s.actor.forward(mut g, vars.view_of(), x)
+    let action = g.tanh(out)
+    let joined = g.concat([x, action], 1)
+    let q = s.q1.forward(mut g, critic.view_of(), joined)
+    let mean = g.mean(q)
+    let loss = g.scale(mean, -1.0)
+    apply_gradients(mut g, loss, vars.view_of(), mut s.actor.params, mut s.actor_optimizer, 5.0)
+}
+
+/// Lowers `alpha * ln pi(a|s) - min Q(s, a)` with reparameterized actions, then
+/// moves the temperature towards an entropy of `-actions`.
+fn Sac.improve_stochastic(mut s: Sac, states: [f32]) needs { std.tasks.Tasks } {
+    let rows = s.batch_size
+    let actions = s.buffer.action_width
+    let noise: Vec<f32> = []
+    for _i in 0..(rows * actions) { noise.push(s.rng.normal()) }
+    let g = Graph.new()
+    let vars = s.actor.params.bind(mut g)
+    let first = s.q1.params.freeze(mut g)
+    let second = s.q2.params.freeze(mut g)
+    let x = g.input(Tensor.from_vec([rows, s.buffer.width], states.to_vec()))
+    let out = s.actor.forward(mut g, vars.view_of(), x)
+    let mean = g.narrow(out, 1, 0, actions)
+    let raw = g.narrow(out, 1, actions, 2 * actions)
+    let low = g.input(Tensor.scalar(LOG_STD_LOW))
+    let high = g.input(Tensor.scalar(LOG_STD_HIGH))
+    let floored = g.zip(raw, low, .Max)
+    let log_std = g.zip(floored, high, .Min)
+    let deviation = g.exp(log_std)
+    let epsilon = g.input(Tensor.from_vec([rows, actions], noise.clone()))
+    let spread = g.mul(deviation, epsilon)
+    let u = g.add(mean, spread)
+    let action = g.tanh(u)
+    let log_prob = squashed_log_prob(mut g, u, log_std, noise.view_of())
+    let joined = g.concat([x, action], 1)
+    let q1 = s.q1.forward(mut g, first.view_of(), joined)
+    let q2 = s.q2.forward(mut g, second.view_of(), joined)
+    let q = g.zip(q1, q2, .Min)
+    let cost = g.scale(log_prob, s.alpha())
+    let difference = g.sub(cost, q)
+    let loss = g.mean(difference)
+    let entropy_gap: f32 = g.values[log_prob.id].mean() - actions.to_f32()
+    apply_gradients(mut g, loss, vars.view_of(), mut s.actor.params, mut s.actor_optimizer, 5.0)
+    // d/d(ln alpha) of -ln(alpha) * (ln pi + target entropy), target = -actions.
+    s.alpha_optimizer.step(mut s.log_alpha, [Tensor.full([1], 0.0 - entropy_gap)])
+}
+
+/// The total reward of one episode acting without exploration.
+pub fn Sac.evaluate<E: ContinuousEnvironment>(s: Sac, mut env: E, mut rng: Rng) -> f32 needs { std.tasks.Tasks } {
+    let state = env.reset(mut rng)
+    let total: f32 = 0.0
+    let bound = env.action_bound()
+    while true {
+        let action = s.act(state.view_of())
+        for k in 0..action.len() { action[k] *= bound }
+        let t = env.step(action.view_of())
+        total += t.reward
+        let Transition { state: next, terminated, truncated, .. } = move t
+        state = next
+        if terminated || truncated { break }
+    }
+    total
+}

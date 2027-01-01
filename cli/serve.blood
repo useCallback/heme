@@ -209,7 +209,7 @@ fn Server.stream_text(s: Server, job: Job, text: [u8], finish: str) -> (bool, u6
     if bytes.len() <= job.sent && finish == "null" { return (true, job.sent) }
     let from = if job.sent < bytes.len() { job.sent } else { bytes.len() }
     let added = std.sys.decode_utf8_lossy(bytes[from..bytes.len()].to_vec())
-    let chunk = answer_json(job, s.model, added, Ending { finish, usage: "" })
+    let chunk = answer_json(job, s.model, added, Ending { finish: finish.clone(), usage: "" })
     (send(job.fd, "data: $chunk\n\n"), bytes.len())
 }
 

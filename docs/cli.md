@@ -48,6 +48,7 @@ Exit status: 0 success, 1 failure, 2 wrong usage.
 | `--top-k N`, `--top-p P`, `--min-p P` | Limit which tokens can be drawn. |
 | `--repeat-penalty R` | Above 1.0, discourages repeats. |
 | `--seed N` | Same seed, same text (default 11). |
+| `--lora DIR` | Add a PEFT LoRA adapter to the model as it loads. |
 | `--speculate` | Speculative decoding by prompt lookup, see below. |
 | `--json` | The generated text is a JSON object. |
 | `--choice TEXT` | The generated text is one of the choices; repeat the option. |
@@ -64,8 +65,8 @@ each other or with `--speculate`.
 
 ## Server
 
-`heme serve <model dir> [port] [--int8]`: see [serving.md](serving.md). `--int8`
-must come last.
+`heme serve <model dir> [port] [--int8] [--lora DIR]`: see
+[serving.md](serving.md).
 
 ## Converting
 

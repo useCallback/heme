@@ -163,7 +163,6 @@ another library, compared with it.
 | P2.5 | A Jinja subset for chat templates | L | `text/chat.blood` |
 | P2.6 | JSON schemas and grammars (choices and JSON objects are done) | L | `infer/sampling.blood` |
 | P2.7 | `logprobs` and `n` in the server | S | `cli/serve.blood`, `cli/http.blood` |
-| P2.8 | Load LoRA adapters in `generate` and `serve` | S | `cli/`, `train/lora.blood` |
 | P2.9 | Group norm, transposed convolution, bidirectional recurrence | S each | `heme/nn/` |
 | P2.10 | DoRA and adapter dropout | M | `train/lora.blood` |
 | P2.11 | Prebuilt Linux and Windows binaries on each release | S | `.github/workflows/` |

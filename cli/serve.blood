@@ -374,11 +374,61 @@ fn Server.shutdown(move s: Server) needs { std.sys.Net } {
     }
 }
 
-/// Serves `dir` on `127.0.0.1:port` until the process is stopped.
-pub fn serve(dir: str, port: u16, int8: bool)
+/// What `heme serve` was asked for.
+pub struct ServeRequest {
+    pub dir: str
+    pub port: u16
+    /// Hold the weights as int8.
+    pub int8: bool
+    /// A PEFT LoRA adapter directory to add to the model; empty for none.
+    pub adapter: str
+}
+
+/// Reads `<model dir> [port] [--int8] [--lora DIR]`.
+pub fn parse_serve(args: [str]) -> ServeRequest fails { heme_cli.UsageError } {
+    let positional: Vec<str> = []
+    let int8 = false
+    let adapter = ""
+    let i: u64 = 1
+    while i < args.len() {
+        let flag = args[i].clone()
+        if flag == "--int8" {
+            int8 = true
+            i += 1
+        } else if flag == "--lora" {
+            if i + 1 >= args.len() { fail heme_cli.UsageError { message: "--lora needs a value" } }
+            adapter = args[i + 1].clone()
+            i += 2
+        } else if flag.starts_with("--") {
+            fail heme_cli.UsageError { message: "unknown option $flag" }
+        } else {
+            positional.push(flag)
+            i += 1
+        }
+    }
+    if positional.len() == 0 || positional.len() > 2 {
+        fail heme_cli.UsageError { message: "serve needs <model dir> [port]" }
+    }
+    let port = if positional.len() == 2 {
+        let text = positional[1].clone()
+        std.num.parse_u64(text) catch {
+            _ => { fail heme_cli.UsageError { message: "not a port: $text" } }
+        }
+    } else {
+        8080
+    }
+    if port == 0 || port > 65535 { fail heme_cli.UsageError { message: "not a port: $port" } }
+    ServeRequest { dir: positional[0].clone(), port: port.to_u16(), int8, adapter }
+}
+
+/// Serves a model on `127.0.0.1` until the process is stopped.
+pub fn serve(request: ServeRequest)
     needs { std.tasks.Tasks, std.sys.Fs, std.sys.Stdio, std.sys.Net, std.sys.Clock }
     fails { std.sys.IoError, heme.FormatError, heme.ModelError } {
-    let engine = heme.Engine.new(heme.load_model(dir)?)
+    let dir = request.dir.clone()
+    let port = request.port
+    let int8 = request.int8
+    let engine = heme.Engine.new(load_adapted(dir, request.adapter)?)
     if int8 { engine.quantize() }
     let tokenizer = heme.Tokenizer.load("${model_folder(dir)}/tokenizer.json")?
     let stop = heme.load_stop_tokens(model_folder(dir))?

@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+- `--lora DIR` for `generate` and `serve` adds a PEFT adapter at load time.
+  `serve` now takes its options in any order.
 - Constrained output: `heme generate --json` and `--choice`, the server's
   `response_format` and `guided_choice`, and `Engine.generate_constrained` in
   the library. `Tokenizer.pieces` gives the bytes of every token.

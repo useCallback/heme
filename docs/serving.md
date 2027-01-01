@@ -5,11 +5,13 @@ clients use: completions and chat, with streaming. Requests that are in flight
 share each forward pass (continuous batching).
 
 ```sh
-heme serve <model dir> [port] [--int8]      # port 8080; --int8 goes last
+heme serve <model dir> [port] [--int8] [--lora DIR]      # port 8080
 ```
 
 The directory needs `config.json`, the weights and a `tokenizer.json`. `--int8`
-holds weights as int8: less memory and faster, slightly less exact.
+holds weights as int8: less memory and faster, slightly less exact. `--lora`
+adds a PEFT LoRA adapter, such as one from `heme finetune`, to the model as it
+loads.
 
 ```sh
 curl http://127.0.0.1:8080/v1/completions \

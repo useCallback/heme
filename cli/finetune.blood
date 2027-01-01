@@ -205,14 +205,23 @@ pub fn finetune(request: FinetuneRequest)
     }
 }
 
+/// Loads a model and, unless `adapter` is empty, adds that PEFT LoRA adapter
+/// into its weights.
+pub fn load_adapted(source: str, adapter: str) -> heme.CausalLm
+    needs { std.tasks.Tasks, std.sys.Fs }
+    fails { std.sys.IoError, heme.FormatError, heme.ModelError } {
+    if adapter.is_empty() { return heme.load_model(source)? }
+    let (model, params) = heme.load_model(source)?.take_params()
+    let (lora, weights) = heme.load_lora(adapter, model, params)?
+    lora.merge(weights, mut params)
+    model.with_params(move params)
+}
+
 /// Adds a PEFT LoRA adapter into its base model and writes the result.
 pub fn merge(source: str, adapter: str, out: str)
     needs { std.tasks.Tasks, std.sys.Fs, std.sys.Stdio }
     fails { std.sys.IoError, heme.FormatError, heme.ModelError, heme_cli.UsageError } {
     check_output(out, source, false)?
-    let (model, params) = heme.load_model(source)?.take_params()
-    let (lora, weights) = heme.load_lora(adapter, model, params)?
-    lora.merge(weights, mut params)
-    write_model(out, source, model.with_params(move params))?
+    write_model(out, source, load_adapted(source, adapter)?)?
     std.sys.Stdio.write_out("saved the merged model to $out\n")?
 }

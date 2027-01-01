@@ -83,3 +83,14 @@ test "response_format and guided_choice" {
         assert refused
     }
 }
+
+test "serve arguments in any order" {
+    try {
+        let plain = parse_serve(["serve", "m"])?
+        assert plain.port == 8080 && !plain.int8 && plain.adapter.is_empty()
+        let full = parse_serve(["serve", "--lora", "a", "m", "--int8", "9000"])?
+        assert full.port == 9000 && full.int8 && full.adapter == "a" && full.dir == "m"
+    } catch {
+        UsageError { .. } => assert false
+    }
+}

@@ -15,7 +15,7 @@ section describes working code. Website: https://usecallback.github.io/heme/
 heme train text.txt model-dir 500        # resumes if model-dir holds a model
 heme finetune model-dir data.jsonl out --lora 8 --merge   # without --lora: all weights
 heme merge model-dir adapter-dir out     # adapter into its base model
-heme generate model-dir "prompt" 100     # --int8 --speculate --json --choice yes --choice no
+heme generate model-dir "prompt" 100     # --int8 --lora DIR --speculate --json --choice yes --choice no
 heme serve model-dir 8080 --int8         # OpenAI-style API on 127.0.0.1, no auth
 heme info <file|dir>
 heme convert <file|dir> out.safetensors  # or .pt .gguf .npz

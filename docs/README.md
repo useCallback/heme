@@ -37,3 +37,4 @@ Heme is a machine learning library and command written in
 - [Architecture](architecture.md): how the code is organised
 - [Testing](testing.md): the checks against other libraries
 - [Changelog](../CHANGELOG.md)
+- [Self-play and LLM reinforcement learning](rl-selfplay.md): MCTS, AlphaZero, DPO, GRPO.

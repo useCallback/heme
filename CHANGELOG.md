@@ -2,6 +2,11 @@
 
 ## Unreleased
 
+- Self-play: a `BoardGame` trait, Tic-tac-toe and Connect Four, MCTS, AlphaZero
+  training with parallel game generation, an Elo-rated opponent league and
+  evolution strategies.
+- Reinforcement learning for language models: DPO, GRPO, a reward model from
+  preference pairs and JSONL preference loading, with LoRA support.
 - `heme generate` and `serve` accept a `.gguf` file, with `tokenizer.json` beside it.
 - Release binaries for Linux and Windows, with checksums.
 - `heme serve` supports `stop` and reports `usage`.

@@ -1,0 +1,36 @@
+---
+import Default from '@astrojs/starlight/components/Search.astro';
+---
+
+<Default />
+<!-- Phones: the theme menu is inside the sidebar menu, which the landing page lacks. -->
+<button type="button" class="theme-toggle md:sl-hidden" aria-label="Switch between dark and light theme">
+  <svg viewBox="0 0 24 24" aria-hidden="true"><circle cx="12" cy="12" r="8" /><path d="M12 4a8 8 0 0 1 0 16z" /></svg>
+</button>
+
+<script>
+  document.querySelector('.theme-toggle')?.addEventListener('click', () => {
+    const theme = document.documentElement.dataset.theme === 'light' ? 'dark' : 'light';
+    document.documentElement.dataset.theme = theme;
+    localStorage.setItem('starlight-theme', theme);
+    for (const select of document.querySelectorAll<HTMLSelectElement>('starlight-theme-select select')) select.value = theme;
+  });
+
+  // "/" opens search, as Ctrl+K already does.
+  document.addEventListener('keydown', (event) => {
+    if (event.key !== '/' || event.ctrlKey || event.metaKey || event.altKey) return;
+    const target = event.target as HTMLElement;
+    if (target.isContentEditable || /^(INPUT|TEXTAREA|SELECT)$/.test(target.tagName)) return;
+    const open = document.querySelector<HTMLButtonElement>('site-search button[data-open-modal]');
+    if (!open || open.disabled) return;
+    event.preventDefault();
+    open.click();
+  });
+</script>
+
+<style>
+  .theme-toggle { display: flex; align-self: center; padding: 0.4rem; border: 0; background: none; color: var(--sl-color-gray-1); cursor: pointer; }
+  @media (min-width: 50rem) { .theme-toggle { display: none; } }
+  svg { width: 1.2rem; height: 1.2rem; stroke: currentColor; stroke-width: 2; fill: none; }
+  svg path { fill: currentColor; }
+</style>

@@ -26,10 +26,10 @@ const write = (file, text) => {
 // Sidebar order. A docs/*.md not listed here still gets a page, under "More".
 const groups = [
   ['Start', ['docs/README.md', 'README.md', 'docs/getting-started.md', 'docs/cli.md']],
-  ['Guides', ['docs/training.md', 'docs/serving.md', 'docs/custom-model.md', 'docs/library.md', 'docs/bindings.md']],
+  ['Guides', ['docs/training.md', 'docs/rl.md', 'docs/rl-selfplay.md', 'docs/serving.md', 'docs/custom-model.md', 'docs/library.md', 'docs/bindings.md']],
   ['Reference', ['docs/formats.md', 'docs/roadmap.md', 'CHANGELOG.md']],
   ['Examples', ['examples/README.md']],
-  ['For AI agents', ['website/pages/ai-agents.md', 'AGENTS.md', 'skills/heme/SKILL.md', 'skills/heme-dev/SKILL.md']],
+  ['For AI agents', ['website/pages/agent-skills.md', 'website/pages/ai-agents.md', 'AGENTS.md', 'skills/heme/SKILL.md', 'skills/heme-dev/SKILL.md']],
   ['Project', ['docs/architecture.md', 'docs/testing.md', 'CONTRIBUTING.md', 'SECURITY.md']],
 ];
 const overrides = {
@@ -43,6 +43,7 @@ const overrides = {
   'skills/heme/SKILL.md': { slug: 'skills/heme', title: 'Skill: using Heme' },
   'skills/heme-dev/SKILL.md': { slug: 'skills/heme-dev', title: 'Skill: developing Heme' },
   'website/pages/ai-agents.md': { slug: 'ai-agents' },
+  'website/pages/agent-skills.md': { slug: 'agent-skills' },
 };
 
 const pages = new Map(); // source path -> page
@@ -176,7 +177,7 @@ function load(page) {
   let title = page.title;
   text = text.replace(/^\s*# (.+)\n/, (_, h) => ((title ??= plain(h)), ''));
   title ??= page.slug;
-  const description = front.match(/^description:\s*(.+)$/m)?.[1] ?? describe(text);
+  const description = front.match(/^description:\s*(.+)$/m)?.[1]?.replace(/^(["'])(.*)\1$/, '$2') ?? describe(text);
   return { ...page, title, body: `${text.trim()}\n`, description };
 }
 
@@ -238,13 +239,87 @@ const need = (value, what) => {
   return value;
 };
 
+// The README is required to have these. Everything read from other files is
+// optional: if it moves, the tab or block is left out with a warning.
+const optional = (value, what) => {
+  if (!value?.length) console.warn(`warning: ${what} not found; left off the landing page`);
+  return value?.length ? value : undefined;
+};
+const firstFence = (file, lang, what) => optional(exists(file) ? fences(read(file), lang)[0] : undefined, what);
+
 const quick = section('quick-start').body;
+const install = need(fences(quick, 'sh')[0], 'install commands');
+
+// "./scripts/install.sh   # Windows PowerShell: .\scripts\install.ps1" becomes
+// one tab per operating system.
+function installTabs(code) {
+  const match = code.match(/^(.*?\S)[ \t]+# Windows PowerShell: (.+)$/m);
+  if (!match) return [{ label: 'Linux and Windows', lang: 'sh', code }];
+  const windows = code.replace(match[0], match[2]).replace(/ && /g, '\n');
+  return [
+    { label: 'Linux', lang: 'sh', code: code.replace(match[0], match[1]).replace(/ && /g, '\n') },
+    { label: 'Windows', lang: 'powershell', code: windows },
+  ];
+}
+
+const tab = (label, lang, code, href, link) => code && { label, lang, code, href, link };
+const page = (slug) => [...pages.values()].some((p) => p.slug === slug) ? `${BASE}/${slug}/` : undefined;
+const example = (name) => (exists(`examples/${name}.blood`) ? read(`examples/${name}.blood`).trimEnd() : undefined);
+
+const build = [
+  tab('Command line', 'sh', need(fences(quick, 'sh')[1], 'workflow commands'), page('cli'), 'Every command'),
+  tab('Training step', 'blood', need(fences(section('use-it-as-a-library').body, 'blood')[0], 'library sample'), page('custom-model'), 'Build your own model'),
+  tab('Character GPT', 'blood', optional(example('char_gpt'), 'examples/char_gpt.blood'), page('examples/char-gpt'), 'This example'),
+  tab('Reinforcement learning', 'blood', optional(example('rl'), 'examples/rl.blood'), page('rl') ?? page('examples/rl'), 'Reinforcement learning'),
+  tab('API server', 'sh', firstFence('docs/serving.md', 'sh', 'server command'), page('serving'), 'Serving guide'),
+  tab('Call the server', 'sh', optional(exists('docs/serving.md') ? fences(read('docs/serving.md'), 'sh').find((c) => c.includes('curl ')) : undefined, 'server request'), page('serving'), 'Serving guide'),
+].filter(Boolean);
+
+const bindings = [
+  tab('Python', 'python', firstFence('bindings/python/README.md', 'python', 'Python sample'), page('bindings'), 'All bindings'),
+  tab('Node.js', 'js', firstFence('bindings/node/README.md', 'js', 'Node.js sample'), page('bindings'), 'All bindings'),
+].filter(Boolean);
+
+// ---- speed: the table, chart and caveats exactly as README states them ---
+
+function speedData() {
+  const { body } = section('speed');
+  const prose = body.replace(/```[\s\S]*?```/g, '').replace(/<sub>[\s\S]*?<\/sub>/g, '')
+    .split(/\n\s*\n/).map((p) => p.trim()).filter((p) => p && !p.startsWith('|'));
+  const rows = body.split('\n').filter((l) => l.startsWith('|'))
+    .map((l) => l.split('|').slice(1, -1).map((c) => inline(c.trim())));
+  const names = body.match(/x-axis \[(.+)\]/)?.[1].split(',').map((n) => n.trim().replace(/^"|"$/g, ''));
+  const values = body.match(/^\s*bar \[(.+)\]/m)?.[1].split(',').map(Number);
+  return {
+    intro: inline((prose[0] ?? '').replace(/\n/g, ' ')),
+    after: inline(prose.slice(1).join(' ').replace(/\n/g, ' ')),
+    head: rows[0],
+    rows: rows.slice(2),
+    chartTitle: body.match(/title "(.+)"/)?.[1],
+    bars: names && values?.length === names.length ? names.map((name, i) => ({ name, value: values[i] })) : [],
+    note: inline((body.match(/<sub>([\s\S]*?)<\/sub>/)?.[1] ?? '').replace(/\n/g, ' ').trim()),
+  };
+}
+
+// ---- skill install commands, from the Agent skills page ------------------
+
+const skillsPage = read('website/pages/agent-skills.md');
+const under = (heading, lang = 'sh') => fences(skillsPage.split(new RegExp(`^##+ ${heading}$`, 'm'))[1] ?? '', lang)[0];
+const skills = [
+  tab('skills CLI', 'sh', under('With the skills CLI')),
+  tab('Claude Code', 'sh', under('Claude Code')),
+  tab('Codex and Cursor', 'sh', under('Codex and Cursor')),
+  tab('PowerShell', 'powershell', under('Windows PowerShell', 'powershell')),
+].filter(Boolean);
+
 const home = {
   intro: inline(intro.replace(/\n/g, ' ')),
   status: inline(plain(status.replace(/^> /gm, '').replace('**Project status:**', '')).replace(/^./, (c) => c.toUpperCase())),
-  install: need(fences(quick, 'sh')[0], 'install commands'),
-  workflow: need(fences(quick, 'sh')[1], 'workflow commands'),
-  library: need(fences(section('use-it-as-a-library').body, 'blood')[0], 'library sample'),
+  install: installTabs(install),
+  build,
+  bindings,
+  skills: need(skills, 'skill install commands'),
+  speed: speedData(),
   features: need(table(section('everything').body), 'feature table'),
   checks: need(table(section('verified').body), 'verification table'),
 };

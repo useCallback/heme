@@ -1,9 +1,14 @@
 ---
 import Default from '@astrojs/starlight/components/Footer.astro';
-import { REPO } from '../../site.config.mjs';
+import { REPO, SITE } from '../../site.config.mjs';
 const base = import.meta.env.BASE_URL.replace(/\/$/, '');
+const { id, entry } = Astro.locals.starlightRoute;
+const issue = entry.data.editUrl
+  ? `${REPO}/issues/new?${new URLSearchParams({ title: `Docs: ${entry.data.title}`, body: `Page: ${SITE}${base}/${id}/\n\n` })}`
+  : undefined;
 ---
 
+{issue && <p class="feedback">Something wrong or unclear? <a href={issue}>Report a problem with this page</a></p>}
 <Default><slot /></Default>
 <p class="site-foot">
   Heme is young and moving fast. <a href={REPO}>GitHub</a> · <a href={`${REPO}/blob/main/LICENSE`}>MIT license</a> ·
@@ -59,4 +64,6 @@ const base = import.meta.env.BASE_URL.replace(/\/$/, '');
 <style>
   .site-foot { margin-top: 2rem; font-size: var(--sl-text-xs); color: var(--sl-color-gray-3); text-align: center; }
   .site-foot a { color: inherit; }
+  .feedback a { color: var(--sl-color-text-accent); }
+  .feedback { margin: 1.5rem 0 0; font-size: var(--sl-text-sm); color: var(--sl-color-gray-3); }
 </style>

@@ -32,6 +32,7 @@ struct Job {
     chat: bool
     /// Bytes of generated text already streamed.
     sent: u64
+    stops: Vec<str>
 }
 
 struct Server {
@@ -85,8 +86,18 @@ fn Server.session_for(s: Server, ids: [u64]) -> heme.Session {
     session
 }
 
+/// What follows the text of a response.
+struct Ending {
+    /// A JSON value: `null`, `"stop"` or `"length"`.
+    finish: str
+    /// A whole `usage` member, or empty.
+    usage: str
+}
+
 /// One response or stream chunk, in the completion or the chat shape.
-fn answer_json(job: Job, model: str, text: str, finish: str) -> str {
+fn answer_json(job: Job, model: str, text: str, end: Ending) -> str {
+    let finish = end.finish.clone()
+    let usage = end.usage.clone()
     let safe = escape_json(text)
     let name = escape_json(model)
     let number = job.number
@@ -97,7 +108,7 @@ fn answer_json(job: Job, model: str, text: str, finish: str) -> str {
     } else {
         ("chat.completion", "chatcmpl", "\"message\":{\"role\":\"assistant\",\"content\":\"$safe\"}")
     }
-    "{\"id\":\"$id-$number\",\"object\":\"$kind\",\"model\":\"$name\",\"choices\":[{\"index\":0,$content,\"finish_reason\":$finish}]}"
+    "{\"id\":\"$id-$number\",\"object\":\"$kind\",\"model\":\"$name\",\"choices\":[{\"index\":0,$content,\"finish_reason\":$finish}]$usage}"
 }
 
 fn respond(move fd: std.os.Fd, response: str) needs { std.sys.Net } {
@@ -176,6 +187,7 @@ fn Server.handle(mut s: Server, move fd: std.os.Fd, request: HttpRequest) needs 
         stream: asked.stream,
         chat,
         sent: 0,
+        stops: asked.stop.clone(),
     })
 }
 
@@ -190,15 +202,14 @@ fn Server.text_of(s: Server, session: heme.Session, from: u64) -> str {
     text
 }
 
-/// Sends the text added since the last chunk.
-fn Server.stream_text(s: Server, job: Job, session: heme.Session, finish: str) -> (bool, u64)
+/// Sends the part of `text` added since the last chunk.
+fn Server.stream_text(s: Server, job: Job, text: [u8], finish: str) -> (bool, u64)
     needs { std.sys.Net } {
-    let text = s.text_of(session, job.prompt_length)
-    let bytes: [u8] = text
+    let bytes = text
     if bytes.len() <= job.sent && finish == "null" { return (true, job.sent) }
     let from = if job.sent < bytes.len() { job.sent } else { bytes.len() }
     let added = std.sys.decode_utf8_lossy(bytes[from..bytes.len()].to_vec())
-    let chunk = answer_json(job, s.model, added, finish)
+    let chunk = answer_json(job, s.model, added, Ending { finish, usage: "" })
     (send(job.fd, "data: $chunk\n\n"), bytes.len())
 }
 
@@ -221,16 +232,25 @@ fn Server.step(mut s: Server) needs { std.tasks.Tasks, std.sys.Net } {
         if !stopped { current.tokens.push(id) }
         job.left -= 1
         let done = stopped || job.left == 0 || current.tokens.len() > s.engine.context
+        // Decoding is only needed to stream, to look for a stop string, or at the end.
+        let text = if job.stream || job.stops.len() > 0 || done { s.text_of(current, job.prompt_length) } else { "" }
+        let bytes: [u8] = text
+        let (shown, hit) = visible_length(bytes, job.stops.view_of(), done)
+        if hit {
+            done = true
+            stopped = true
+        }
         let finish = if !done { "null" } else if stopped { "\"stop\"" } else { "\"length\"" }
         let alive = true
         if job.stream {
-            let (ok, sent) = s.stream_text(job, current, finish)
+            let (ok, sent) = s.stream_text(job, bytes[0..shown], finish)
             alive = ok
             job.sent = sent
             if done && ok { alive = send(job.fd, "data: [DONE]\n\n") }
         } else if done {
-            let text = s.text_of(current, job.prompt_length)
-            let body = answer_json(job, s.model, text, finish)
+            let answer = std.sys.decode_utf8_lossy(bytes[0..shown].to_vec())
+            let usage = usage_json(job.prompt_length, current.tokens.len() - job.prompt_length)
+            let body = answer_json(job, s.model, answer, Ending { finish, usage })
             alive = send(job.fd, json_response(200, body))
         }
         if done || !alive {

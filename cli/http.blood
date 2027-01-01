@@ -126,6 +126,8 @@ pub struct CompletionRequest {
     pub options: heme.Sampling
     pub seed: u64
     pub stream: bool
+    /// Generation ends before any of these strings.
+    pub stop: Vec<str>
 }
 
 fn member(root: std.json.Value, key: str) -> Option<std.json.Value> {
@@ -152,6 +154,70 @@ fn object_of(body: str) -> std.json.Value fails { heme_cli.UsageError } {
     }
 }
 
+/// Most stop strings in one request, and the longest of them.
+const MAX_STOPS: u64 = 4
+const MAX_STOP_BYTES: u64 = 256
+
+/// `stop`: one string or a list of them.
+fn stop_member(root: std.json.Value) -> Vec<str> fails { heme_cli.UsageError } {
+    let stops: Vec<str> = []
+    let .Some(value) = member(root, "stop") else { return stops }
+    match value {
+        .List { items } => {
+            if items.len() > MAX_STOPS { fail heme_cli.UsageError { message: "stop takes at most 4 strings" } }
+            for i in 0..items.len() {
+                let .Some(text) = items[i].clone().as_str() else {
+                    fail heme_cli.UsageError { message: "stop must be a string or a list of strings" }
+                }
+                stops.push(text)
+            }
+        }
+        _ => {
+            let .Some(text) = value.as_str() else {
+                fail heme_cli.UsageError { message: "stop must be a string or a list of strings" }
+            }
+            stops.push(text)
+        }
+    }
+    for stop in stops {
+        let bytes: [u8] = stop
+        if bytes.len() == 0 || bytes.len() > MAX_STOP_BYTES {
+            fail heme_cli.UsageError { message: "a stop string has 1 to 256 bytes" }
+        }
+    }
+    stops
+}
+
+/// Whether `stop`, or as much of it as is left of `text`, is at `at`.
+fn matches_at(text: [u8], at: u64, stop: [u8]) -> bool {
+    let n = if text.len() - at < stop.len() { text.len() - at } else { stop.len() }
+    for i in 0..n {
+        if text[at + i] != stop[i] { return false }
+    }
+    true
+}
+
+/// How many bytes of `text` may be shown, and whether a stop string ends it.
+/// While generation goes on, a tail that could still grow into a stop string is
+/// held back.
+pub fn visible_length(text: [u8], stops: [str], finished: bool) -> (u64, bool) {
+    for at in 0..text.len() {
+        for stop in stops {
+            let wanted: [u8] = stop
+            if !matches_at(text, at, wanted) { continue }
+            if text.len() - at >= wanted.len() { return (at, true) }
+            if !finished { return (at, false) }
+        }
+    }
+    (text.len(), false)
+}
+
+/// The `usage` member of a whole response.
+pub fn usage_json(prompt: u64, completion: u64) -> str {
+    let total = prompt + completion
+    ",\"usage\":{\"prompt_tokens\":$prompt,\"completion_tokens\":$completion,\"total_tokens\":$total}"
+}
+
 /// The fields both kinds of request share.
 fn settings(root: std.json.Value, move prompt: str, move messages: Vec<heme.ChatMessage>) -> CompletionRequest
     fails { heme_cli.UsageError } {
@@ -171,6 +237,7 @@ fn settings(root: std.json.Value, move prompt: str, move messages: Vec<heme.Chat
         options,
         seed: whole_member(root, "seed", 0)?,
         stream,
+        stop: stop_member(root)?,
     }
 }
 

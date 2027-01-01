@@ -2,6 +2,7 @@
 
 ## Unreleased
 
+- `heme serve` supports `stop` and reports `usage`.
 - The matrix multiply reads transposed operands through strides and packs across
   threads: matmul gradients no longer copy or transpose their inputs, and
   prompts of 12 tokens or more are processed with it.

@@ -33,8 +33,8 @@ has not been tested against the OpenAI client libraries.
 | `seed` | different for each request |
 | `stream` | false; true sends server-sent events |
 
-Other fields, including `model`, `stop` and `n`, are ignored, and responses carry
-no `usage`. Generation ends at the model's end-of-sequence token, `max_tokens` or
+`stop` takes one string or up to four. Responses that are not streamed carry
+`usage`. Other fields, including `model` and `n`, are ignored. Generation ends at the model's end-of-sequence token, `max_tokens` or
 the context length.
 
 Chat needs a model whose template Heme

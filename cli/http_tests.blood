@@ -49,3 +49,15 @@ test "chat bodies need a list of role and content" {
         assert refused
     }
 }
+
+test "stop strings cut the answer, and a partial one is held back" {
+    let asked = parse_completion("{\"prompt\":\"a\",\"stop\":[\"END\",\"\\n\\n\"]}")?
+    assert asked.stop.len() == 2
+    let stops: [str] = asked.stop.view_of()
+    let (shown, hit) = visible_length("one END two", stops, false)
+    assert shown == 4 && hit
+    let (held, early) = visible_length("one EN", stops, false)
+    assert held == 4 && !early
+    let (all, last) = visible_length("one EN", stops, true)
+    assert all == 6 && !last
+}

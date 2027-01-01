@@ -18,8 +18,7 @@ memory every time. Known costs:
 
 Against llama.cpp and vLLM, generation lacks: 4-bit quantization, memory-mapped
 weights, GPU offload, paged attention, automatic prefix caching, draft-model
-speculation, and constrained output. `serve` ignores `stop` and returns no
-`usage`.
+speculation, and constrained output.
 
 ## Missing, roughly in order of usefulness
 

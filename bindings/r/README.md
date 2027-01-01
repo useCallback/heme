@@ -2,7 +2,9 @@
 
 Tested in the `bindings` CI workflow on Linux. Not yet tried on Windows or macOS.
 
-Build the library first (see [docs/bindings.md](../../docs/bindings.md)), then:
+The release tarball `heme_X.Y.Z.tar.gz` carries the libraries: see
+[installing](../../docs/bindings.md#install-a-released-package). From a
+checkout, build the library first, then:
 
 ```sh
 R CMD INSTALL bindings/r/heme    # needs a C compiler (Rtools on Windows)

@@ -1,12 +1,12 @@
 # Heme for Python
 
-A `ctypes` binding with no dependencies. Build the library
-(see [docs/bindings.md](../../docs/bindings.md)), then:
+A `ctypes` binding to [Heme](https://github.com/useCallback/heme) with no
+dependencies. Release wheels contain the native library; see
+[installing](https://github.com/useCallback/heme/blob/main/docs/bindings.md#install-a-released-package) for the wheel URLs and CPU and
+system requirements.
 
-```sh
-export PYTHONPATH=$PWD/bindings/python   # or: pip install ./bindings/python
-export HEME_LIB=$PWD/build/libheme_c.so  # not needed from a repository checkout
-```
+From a checkout instead, build the library, then
+`export PYTHONPATH=$PWD/bindings/python`.
 
 ```python
 import heme

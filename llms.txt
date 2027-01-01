@@ -1,18 +1,28 @@
 # Heme
 
-> Machine learning library written in the Blood language: tensors, autograd, GPT-2 and LLaMA-family models, training, model formats, ONNX, tokenizer, DataFrame. Early (0.1.0), CPU training, slower than PyTorch.
+> Machine learning library and `heme` command written in the Blood language (not Rust): tensors, autograd, layers, GPT-2 / LLaMA-family / BERT / ViT models, training, LoRA fine-tuning, reinforcement learning, OpenAI-compatible serving, model file formats, ONNX, tokenizers, DataFrame, linear algebra. Early (0.1.0 plus unreleased changes on main). CPU training, slower than PyTorch; CUDA has never run.
 
 ## Docs
-- [README](README.md): overview, install, verified behaviour, speed
-- [Getting started](docs/getting-started.md)
-- [Command line](docs/cli.md)
-- [Library guide](docs/library.md)
+- [README](README.md): install, quick start, speed
+- [Documentation index](docs/README.md)
+- [Getting started](docs/getting-started.md): requirements, build, troubleshooting
+- [Command line](docs/cli.md): train, finetune, merge, generate, serve, info, convert, export
+- [Build a custom model](docs/custom-model.md): complete program, layers
+- [Library guide](docs/library.md): API by area
+- [Fine-tuning and LoRA](docs/training.md): also checkpoints and reinforcement learning
+- [Serving](docs/serving.md): endpoints, request fields, limits
 - [Formats](docs/formats.md): what loads, what is refused
-- [Architecture](docs/architecture.md)
-- [Testing](docs/testing.md)
 - [Roadmap and limitations](docs/roadmap.md)
 
+## Examples
+- [examples/](examples): runnable Blood programs
+
 ## Agents
-- [AGENTS.md](AGENTS.md)
+- [AGENTS.md](AGENTS.md): working in this repository
 - [Skill: using Heme](skills/heme/SKILL.md)
 - [Skill: developing Heme](skills/heme-dev/SKILL.md)
+
+## Optional
+- [Architecture](docs/architecture.md)
+- [Testing](docs/testing.md): checks against PyTorch and others
+- [Changelog](CHANGELOG.md)

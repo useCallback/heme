@@ -1,0 +1,62 @@
+---
+import Default from '@astrojs/starlight/components/Footer.astro';
+import { REPO } from '../../site.config.mjs';
+const base = import.meta.env.BASE_URL.replace(/\/$/, '');
+---
+
+<Default><slot /></Default>
+<p class="site-foot">
+  Heme is young and moving fast. <a href={REPO}>GitHub</a> · <a href={`${REPO}/blob/main/LICENSE`}>MIT license</a> ·
+ 
+  {' '}<a href={`${base}/llms.txt`}>llms.txt</a>
+</p>
+
+<script>
+  // Mermaid is large: load it only on pages that have a diagram.
+  const diagrams = [...document.querySelectorAll<HTMLElement>('pre.mermaid')];
+  if (diagrams.length) {
+    const sources = diagrams.map((d) => d.textContent ?? '');
+    const { default: mermaid } = await import('mermaid');
+    await document.fonts.ready;
+    const render = async () => {
+      const dark = document.documentElement.dataset.theme !== 'light';
+      const accent = dark ? '#ff5a67' : '#b3122f';
+      mermaid.initialize({
+        startOnLoad: false,
+        theme: 'base',
+        fontFamily: 'Inter Variable, sans-serif',
+        themeVariables: {
+          darkMode: dark,
+          background: dark ? '#140c0e' : '#ffffff',
+          primaryColor: dark ? '#2a1218' : '#fff0f1',
+          primaryBorderColor: accent,
+          primaryTextColor: dark ? '#f6eaec' : '#231418',
+          lineColor: dark ? '#b89a9e' : '#6d5358',
+          clusterBkg: dark ? '#1c1013' : '#fbf6f6',
+          clusterBorder: dark ? '#4a2c33' : '#e2cfd2',
+          xyChart: {
+            backgroundColor: 'transparent',
+            plotColorPalette: accent,
+            titleColor: dark ? '#f6eaec' : '#231418',
+            xAxisLabelColor: dark ? '#d5bfc3' : '#4d373c',
+            yAxisLabelColor: dark ? '#d5bfc3' : '#4d373c',
+            yAxisTitleColor: dark ? '#d5bfc3' : '#4d373c',
+          },
+        },
+      });
+      diagrams.forEach((d, i) => {
+        // A left-to-right graph is unreadable on a phone.
+        d.textContent = window.innerWidth < 600 ? sources[i].replace(/^(\s*flowchart )LR/, '$1TB') : sources[i];
+        d.removeAttribute('data-processed');
+      });
+      await mermaid.run({ nodes: diagrams });
+    };
+    await render();
+    new MutationObserver(render).observe(document.documentElement, { attributeFilter: ['data-theme'] });
+  }
+</script>
+
+<style>
+  .site-foot { margin-top: 2rem; font-size: var(--sl-text-xs); color: var(--sl-color-gray-3); text-align: center; }
+  .site-foot a { color: inherit; }
+</style>

@@ -1,0 +1,35 @@
+:root {
+  --sl-font: 'Inter Variable', system-ui, sans-serif;
+  --sl-font-mono: 'JetBrains Mono Variable', ui-monospace, monospace;
+  --sl-color-accent-low: #3d0f18;
+  --sl-color-accent: #d92d46;
+  --sl-color-accent-high: #ffc4c9;
+  --sl-color-white: #ffffff;
+  --sl-color-gray-1: #f2e8e9;
+  --sl-color-gray-2: #cfbec1;
+  --sl-color-gray-3: #a38d91;
+  --sl-color-gray-4: #6b5357;
+  --sl-color-gray-5: #3a272b;
+  --sl-color-gray-6: #221417;
+  --sl-color-black: #120a0c;
+  --heme-surface: #1b1013;
+}
+:root[data-theme='light'] {
+  --sl-color-accent-low: #ffe3e6;
+  --sl-color-accent: #b3122f;
+  --sl-color-accent-high: #6d0a1c;
+  --sl-color-white: #1d1013;
+  --sl-color-gray-1: #2c1b1f;
+  --sl-color-gray-2: #473337;
+  --sl-color-gray-3: #6d595d;
+  --sl-color-gray-4: #96848a;
+  --sl-color-gray-5: #d6c7ca;
+  --sl-color-gray-6: #f1e9ea;
+  --sl-color-gray-7: #f8f3f4;
+  --sl-color-black: #ffffff;
+  --heme-surface: #fbf6f6;
+}
+h1, h2, h3, h4, .site-title { font-family: 'Sora Variable', var(--sl-font); letter-spacing: -0.015em; }
+pre.mermaid { background: transparent; border: 1px solid var(--sl-color-hairline); border-radius: 0.75rem; padding: 1rem; text-align: center; overflow-x: auto; }
+pre.mermaid:not([data-processed]) { color: var(--sl-color-gray-3); text-align: left; }
+pre.mermaid svg { max-width: 100%; height: auto; }

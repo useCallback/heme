@@ -178,10 +178,35 @@ fn task_outputs(outputs: u64, threads: u64) -> u64 {
     if share < 4 { 4 } else { share / 4 * 4 }
 }
 
+/// From this many rows on, an f32 weight is applied with [[gemm_strided]].
+const GEMM_ROWS: u64 = 12
+
+/// [[Dense.apply]] for many rows. The weight is `[outputs, inputs]`, which the
+/// multiply reads as its transpose.
+fn Dense.apply_many(d: Dense, w: [f32], x: [f32], rows: u64) -> Vec<f32> needs { std.tasks.Tasks } {
+    let out: Vec<f32> = Vec.filled(d.outputs * rows, 0.0)
+    gemm_strided(x, 0, d.inputs, 1, w, 0, 1, d.inputs, rows, d.inputs, d.outputs,
+        mut out.items.slice_mut(0, out.len()))
+    if d.bias.len() > 0 {
+        for b in 0..rows {
+            for o in 0..d.outputs { out[b * d.outputs + o] += d.bias[o] }
+        }
+    }
+    out
+}
+
 /// `[rows, outputs]` from `[rows, inputs]`.
 pub fn Dense.apply(d: Dense, x: [f32], rows: u64) -> Vec<f32> needs { std.tasks.Tasks } {
     assert rows > 0 && x.len() == rows * d.inputs
     let width = d.inputs
+    // With several rows, a matrix multiply reuses each part of the weight
+    // instead of reading all of it once per row.
+    if rows >= GEMM_ROWS {
+        match d.weight {
+            .F32(w) => return d.apply_many(w.view_of(), x, rows),
+            .Q8(_, _) => {}
+        }
+    }
     // Computed `[outputs][rows]`, so each task owns whole weight rows.
     let turned: Vec<f32> = Vec.filled(d.outputs * rows, 0.0)
     {

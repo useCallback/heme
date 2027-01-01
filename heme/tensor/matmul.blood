@@ -8,15 +8,21 @@ const NR: u64 = 16
 const KC: u64 = 256
 /// Below this many multiply-adds, threads cost more than they save.
 const PARALLEL_MIN: u64 = 200000
+/// From this many elements of B on, packing is shared between threads.
+const PARALLEL_PACK: u64 = 65536
+
+// Operands are read through two strides: element `(r, c)` is at
+// `at + r * down + c * across`. A transposed operand is then only a swap of the
+// strides, with no transposed copy.
 
 /// Copies `rows x depth` of A into strips of `MR` rows, padding with zeros.
-fn pack_a(a: [f32], at: u64, lda: u64, rows: u64, depth: u64, mut out: Vec<f32>) {
+fn pack_a(a: [f32], at: u64, down: u64, across: u64, rows: u64, depth: u64, mut out: Vec<f32>) {
     out.clear()
     let strip: u64 = 0
     while strip < rows {
         for p in 0..depth {
             for r in 0..MR {
-                let value: f32 = if strip + r < rows { a[at + (strip + r) * lda + p] } else { 0.0 }
+                let value: f32 = if strip + r < rows { a[at + (strip + r) * down + p * across] } else { 0.0 }
                 out.push(value)
             }
         }
@@ -24,23 +30,37 @@ fn pack_a(a: [f32], at: u64, lda: u64, rows: u64, depth: u64, mut out: Vec<f32>)
     }
 }
 
-/// Copies `depth x cols` of B into strips of `NR` columns. `out` starts zeroed.
-fn pack_b(b: [f32], at: u64, ldb: u64, depth: u64, cols: u64, mut out: [f32]) {
-    let strip: u64 = 0
-    while strip < cols {
-        let used = if cols - strip < NR { cols - strip } else { NR }
-        let base = strip * depth
-        for p in 0..depth {
-            let from = at + p * ldb + strip
-            if used == NR {
-                std.simd.f32x8.store_slice(std.simd.f32x8.load_slice(b, from), mut out, base + p * NR)
-                std.simd.f32x8.store_slice(std.simd.f32x8.load_slice(b, from + 8), mut out, base + p * NR + 8)
-            } else {
-                for j in 0..used { out[base + p * NR + j] = b[from + j] }
-            }
+/// One strip of `used <= NR` columns of B, `depth` deep. `out` starts zeroed.
+fn pack_b_strip(b: [f32], at: u64, down: u64, across: u64, depth: u64, used: u64, mut out: [f32]) {
+    for p in 0..depth {
+        let from = at + p * down
+        if used == NR && across == 1 {
+            std.simd.f32x8.store_slice(std.simd.f32x8.load_slice(b, from), mut out, p * NR)
+            std.simd.f32x8.store_slice(std.simd.f32x8.load_slice(b, from + 8), mut out, p * NR + 8)
+        } else {
+            for j in 0..used { out[p * NR + j] = b[from + j * across] }
         }
-        strip += NR
     }
+}
+
+/// `depth x cols` of B in strips of `NR` columns.
+fn pack_b(b: [f32], at: u64, down: u64, across: u64, depth: u64, cols: u64) -> Vec<f32> needs { std.tasks.Tasks } {
+    let packed: Vec<f32> = Vec.filled((cols + NR - 1) / NR * NR * depth, 0.0)
+    let size = NR * depth
+    if cols * depth < PARALLEL_PACK {
+        for strip in 0..(packed.len() / size) {
+            let used = if cols - strip * NR < NR { cols - strip * NR } else { NR }
+            pack_b_strip(b, at + strip * NR * across, down, across, depth, used,
+                mut packed.items.slice_mut(strip * size, (strip + 1) * size))
+        }
+    } else {
+        std.tasks.par_for_chunks_mut(mut packed.items.slice_mut(0, packed.len()), size,
+            |strip: u64, mut chunk: [f32]| -> () {
+                let used = if cols - strip * NR < NR { cols - strip * NR } else { NR }
+                pack_b_strip(b, at + strip * NR * across, down, across, depth, used, mut chunk)
+            })
+    }
+    packed
 }
 
 /// Adds `v` to `c[at..at + 8]`.
@@ -131,10 +151,11 @@ fn kernel(a: [f32], a_at: u64, b: [f32], b_at: u64, depth: u64, mut c: [f32], at
 }
 
 /// Adds the product of the rows in `chunk` (starting at row `first`) with a packed block of B.
-fn block_rows(a: [f32], a_at: u64, k: u64, packed_b: [f32], depth: u64, n: u64, first: u64, mut chunk: [f32]) {
+fn block_rows(a: [f32], a_at: u64, down: u64, across: u64, packed_b: [f32], depth: u64, n: u64, first: u64,
+    mut chunk: [f32]) {
     let rows = chunk.len() / n
     let packed_a: Vec<f32> = Vec.with_capacity<f32>((rows + MR - 1) / MR * MR * depth)
-    pack_a(a, a_at + first * k, k, rows, depth, mut packed_a)
+    pack_a(a, a_at + first * down, down, across, rows, depth, mut packed_a)
     let strip: u64 = 0
     while strip < n {
         let cols = if n - strip < NR { n - strip } else { NR }
@@ -151,33 +172,47 @@ fn block_rows(a: [f32], a_at: u64, k: u64, packed_b: [f32], depth: u64, n: u64, 
 /// [[gemm]] on the calling thread.
 fn gemm_serial(a: [f32], a_base: u64, b: [f32], b_base: u64, m: u64, k: u64, n: u64, mut out: [f32]) {
     if m == 0 || n == 0 { return }
+    let size = NR * KC
+    let packed: Vec<f32> = Vec.filled((n + NR - 1) / NR * size, 0.0)
     let k0: u64 = 0
     while k0 < k {
         let depth = if k - k0 < KC { k - k0 } else { KC }
-        let packed: Vec<f32> = Vec.filled((n + NR - 1) / NR * NR * depth, 0.0)
-        pack_b(b, b_base + k0 * n, n, depth, n, mut packed.items.slice_mut(0, packed.len()))
-        block_rows(a, a_base + k0, k, packed.view_of(), depth, n, 0, mut out)
+        for strip in 0..((n + NR - 1) / NR) {
+            let used = if n - strip * NR < NR { n - strip * NR } else { NR }
+            let from = strip * NR * depth
+            // A shorter last block must not keep the previous one's padding.
+            for x in from..(from + NR * depth) { packed[x] = 0.0 }
+            pack_b_strip(b, b_base + k0 * n + strip * NR, n, 1, depth, used,
+                mut packed.items.slice_mut(from, from + NR * depth))
+        }
+        block_rows(a, a_base + k0, k, 1, packed.view_of(), depth, n, 0, mut out)
         k0 += depth
     }
 }
 
-/// One `m x k` by `k x n` product added into `out[0..m*n]`.
+/// One `m x k` by `k x n` product added into `out[0..m*n]`, both row-major.
 fn gemm(a: [f32], a_base: u64, b: [f32], b_base: u64, m: u64, k: u64, n: u64, mut out: [f32]) needs { std.tasks.Tasks } {
+    gemm_strided(a, a_base, k, 1, b, b_base, n, 1, m, k, n, mut out)
+}
+
+/// [[gemm]] with each operand read through its own row and column strides.
+fn gemm_strided(a: [f32], a_base: u64, a_down: u64, a_across: u64, b: [f32], b_base: u64, b_down: u64, b_across: u64,
+    m: u64, k: u64, n: u64, mut out: [f32]) needs { std.tasks.Tasks } {
     if m == 0 || n == 0 { return }
     let k0: u64 = 0
     while k0 < k {
         let depth = if k - k0 < KC { k - k0 } else { KC }
-        let packed: Vec<f32> = Vec.filled((n + NR - 1) / NR * NR * depth, 0.0)
-        pack_b(b, b_base + k0 * n, n, depth, n, mut packed.items.slice_mut(0, packed.len()))
+        let packed = pack_b(b, b_base + k0 * b_down, b_down, b_across, depth, n)
         let packed_b: [f32] = packed.view_of()
+        let at = a_base + k0 * a_across
         if m * k * n < PARALLEL_MIN {
-            block_rows(a, a_base + k0, k, packed_b, depth, n, 0, mut out)
+            block_rows(a, at, a_down, a_across, packed_b, depth, n, 0, mut out)
         } else {
             // About four tasks per thread, in whole strips of `MR` rows.
             let share = m / (4 * std.tasks.Tasks.width())
             let rows = if share < MR { MR } else { share / MR * MR }
             std.tasks.par_for_chunks_mut(mut out, rows * n, |index: u64, mut chunk: [f32]| -> () {
-                block_rows(a, a_base + k0, k, packed_b, depth, n, index * rows, mut chunk)
+                block_rows(a, at, a_down, a_across, packed_b, depth, n, index * rows, mut chunk)
             })
         }
         k0 += depth

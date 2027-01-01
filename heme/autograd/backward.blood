@@ -142,7 +142,16 @@ fn propagate(values: [Tensor], op: Op, i: u64, grad: Tensor, needs_grad: [bool],
             accumulate(needs_grad, mut grads, a, d)
         }
         .MatMul(a, b) => {
-            if needs_grad[a] {
+            if needs_grad[a] && values[b].rank() == 2 {
+                // `grad @ b^T`, reading `b` through swapped strides.
+                let k = values[b].shape[0]
+                let n = values[b].shape[1]
+                let m = grad.len() / n
+                let d = take_zeros(mut spare, values[a].shape)
+                gemm_strided(grad.data.view_of(), 0, n, 1, values[b].data.view_of(), 0, 1, n, m, n, k,
+                    mut d.data.items.slice_mut(0, d.data.len()))
+                accumulate(needs_grad, mut grads, a, d)
+            } else if needs_grad[a] {
                 let d = {
                     let flipped = transpose_parallel(values[b], mut spare)
                     let out = take_zeros(mut spare, matmul_shape(grad, flipped).view_of())
@@ -154,18 +163,14 @@ fn propagate(values: [Tensor], op: Op, i: u64, grad: Tensor, needs_grad: [bool],
             }
             if needs_grad[b] {
                 // A 2-D weight under batched input: fold the batch into rows.
-                if values[b].rank() == 2 && values[a].rank() > 2 {
-                    let k = values[a].shape[values[a].rank() - 1]
-                    let n = grad.shape[grad.rank() - 1]
+                if values[b].rank() == 2 {
+                    // `a^T @ grad`, with the batch folded into the rows.
+                    let k = values[b].shape[0]
+                    let n = values[b].shape[1]
                     let rows = values[a].len() / k
-                    let flat_a = take_copy(mut spare, values[a], [rows, k])
-                    let flat_g = take_copy(mut spare, grad, [rows, n])
-                    let flipped = transpose_parallel(flat_a, mut spare)
-                    let out = take_zeros(mut spare, [k, n])
-                    matmul_add(flipped, flat_g, mut out)
-                    keep_buffer(mut spare, flat_a)
-                    keep_buffer(mut spare, flat_g)
-                    keep_buffer(mut spare, flipped)
+                    let out = take_zeros(mut spare, values[b].shape)
+                    gemm_strided(values[a].data.view_of(), 0, 1, k, grad.data.view_of(), 0, n, 1, k, rows, n,
+                        mut out.data.items.slice_mut(0, out.data.len()))
                     accumulate(needs_grad, mut grads, b, out)
                 } else {
                     let flipped = transpose_parallel(values[a], mut spare)

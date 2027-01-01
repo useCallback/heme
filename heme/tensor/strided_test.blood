@@ -1,0 +1,21 @@
+namespace heme
+
+/// `gemm_strided` with both operands transposed matches transposing first.
+test "gemm reads transposed operands through strides" {
+    provide { std.tasks.PoolTasks } {
+        let rng = Rng.new(11)
+        // Odd sizes, deeper than one packed block, with and without threads.
+        for shape in [[5u64, 3, 7], [13, 301, 19], [70, 260, 97]] {
+            let m = shape[0]
+            let k = shape[1]
+            let n = shape[2]
+            let a = Tensor.randn([k, m], 1.0, mut rng)
+            let b = Tensor.randn([n, k], 1.0, mut rng)
+            let got = Tensor.zeros([m, n])
+            gemm_strided(a.data.view_of(), 0, 1, m, b.data.view_of(), 0, 1, k, m, k, n,
+                mut got.data.items.slice_mut(0, got.data.len()))
+            let want = a.t().matmul(b.t())
+            for i in 0..got.len() { assert std.f32.abs(got.data[i] - want.data[i]) < 1.0e-3 }
+        }
+    }
+}

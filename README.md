@@ -149,12 +149,12 @@ xychart-beta
 
 | Training step, CPU | Heme | PyTorch |
 |---|---|---|
-| 3.3M-parameter GPT, batch 8×128 | **409–485 ms** | 481–702 ms |
-| 11M parameters, 32k vocabulary, batch 4×128 | 707–872 ms | **646–812 ms** |
+| 3.3M-parameter GPT, batch 8×128 | **384–410 ms** | 440–449 ms |
+| 11M parameters, 32k vocabulary, batch 4×128 | 645–954 ms | 733–811 ms |
 
-<sub>Four back-to-back alternating runs; this laptop varies a lot from run to run.
-Large matrix multiplies reach 128–137 GFLOP/s against PyTorch's 150–153, and
-PyTorch is clearly ahead on small ones. Heme has not yet been compared with
+<sub>Three back-to-back alternating runs; this laptop varies from run to run, and
+the large-vocabulary case is a toss-up. On other workloads PyTorch can be ahead,
+clearly so on small matrix multiplies. Heme has not yet been compared with
 llama.cpp or vLLM. Reproduce with `heme-checks bench` and
 [`tools/bench.py`](tools/bench.py).</sub>
 

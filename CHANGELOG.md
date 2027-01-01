@@ -2,6 +2,11 @@
 
 ## Unreleased
 
+- The matrix multiply reads transposed operands through strides and packs across
+  threads: matmul gradients no longer copy or transpose their inputs, and
+  prompts of 12 tokens or more are processed with it.
+- Examples for LoRA, custom models and sampling; `scripts/check.sh` and
+  `check.ps1`; issue and pull request templates.
 - A C ABI (`capi/`) with Python, Node.js, C# and R bindings.
 - Cross entropy is one fused op, and layer norm, RMS norm and AdamW run across
   threads. With a 32k vocabulary a training step takes about half as long.

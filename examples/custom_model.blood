@@ -1,0 +1,122 @@
+namespace heme_examples.custom_model
+
+// A model of your own: a struct of layers that keep indices into a `Params`,
+// and a `forward` function. It learns to tell two interleaved spirals apart,
+// then saves its weights and loads them into a fresh copy.
+//
+//     blood run heme_examples.custom_model.main
+
+@derive(Copy)
+struct Block {
+    norm: heme.LayerNorm
+    up: heme.DenseLayer
+    down: heme.DenseLayer
+}
+
+struct Net {
+    params: heme.Params
+    input: heme.DenseLayer
+    blocks: Vec<Block>
+    output: heme.DenseLayer
+}
+
+fn Net.new(width: u64, depth: u64, seed: u64) -> Net {
+    let params = heme.Params.new()
+    let rng = heme.Rng.new(seed)
+    let input = heme.DenseLayer.new(mut params, "input", 2, width, heme.fan_in_std(2), mut rng)
+    let blocks: Vec<Block> = []
+    for i in 0..depth {
+        let norm = heme.LayerNorm.new(mut params, "blocks.$i.norm", width)
+        let up = heme.DenseLayer.new(mut params, "blocks.$i.up", width, 2 * width, heme.fan_in_std(width), mut rng)
+        let down = heme.DenseLayer.new(mut params, "blocks.$i.down", 2 * width, width, heme.fan_in_std(2 * width), mut rng)
+        blocks.push(Block { norm, up, down })
+    }
+    let output = heme.DenseLayer.new(mut params, "output", width, 2, heme.fan_in_std(width), mut rng)
+    Net { params, input, blocks, output }
+}
+
+/// `points` is `[n, 2]`; the result is `[n, 2]` class logits.
+fn Net.forward(net: Net, mut g: heme.Graph, vars: [heme.Var], points: heme.Var) -> heme.Var
+    needs { std.tasks.Tasks } {
+    let x = net.input.forward(mut g, vars, points)
+    for i in 0..net.blocks.len() {
+        let h = net.blocks[i].norm.forward(mut g, vars, x)
+        h = net.blocks[i].up.forward(mut g, vars, h)
+        h = g.gelu(h)
+        h = net.blocks[i].down.forward(mut g, vars, h)
+        x = g.add(x, h)
+    }
+    net.output.forward(mut g, vars, x)
+}
+
+/// `count` points on two spirals and the spiral each is on.
+fn spirals(count: u64) -> (heme.Tensor, Vec<u64>) {
+    let points = heme.Tensor.zeros([count, 2])
+    let labels: Vec<u64> = []
+    for i in 0..count {
+        let label = i % 2
+        let radius = (i / 2).to_f32() / (count / 2).to_f32()
+        let angle = radius * 9.0 + label.to_f32() * 3.14159265
+        points.data[2 * i] = radius * std.f32.cos(angle)
+        points.data[2 * i + 1] = radius * std.f32.sin(angle)
+        labels.push(label)
+    }
+    (points, labels)
+}
+
+fn accuracy(net: Net, points: heme.Tensor, labels: [u64]) -> f32 needs { std.tasks.Tasks } {
+    let g = heme.Graph.new()
+    let vars = net.params.freeze(mut g)
+    let inputs = g.input(points.dup())
+    let logits = net.forward(mut g, vars.view_of(), inputs)
+    let guesses = g.values[logits.id].argmax()
+    let right: u64 = 0
+    for i in 0..labels.len() {
+        if guesses[i] == labels[i] { right += 1 }
+    }
+    right.to_f32() / labels.len().to_f32()
+}
+
+fn run() needs { std.tasks.Tasks, std.sys.Stdio, std.sys.Fs }
+    fails { std.sys.IoError, heme.FormatError } {
+    let (points, labels) = spirals(200)
+    let net = Net.new(32, 2, 1)
+    let optimizer = heme.AdamW.new(net.params, 0.01)
+    std.sys.Stdio.write_out("parameters: ${net.params.count()}\n")?
+
+    let g = heme.Graph.new()
+    for step in 0..201u64 {
+        g.reset()
+        let vars = net.params.bind(mut g)
+        let inputs = g.input(points.dup())
+        let logits = net.forward(mut g, vars.view_of(), inputs)
+        let loss = g.cross_entropy(logits, labels.view_of())
+        g.backward(loss)
+        let gradients = g.grads_of(vars.view_of())
+        optimizer.step(mut net.params, gradients.view_of())
+        if step % 50 == 0 {
+            let value = g.value(loss).item()
+            std.sys.Stdio.write_out("step $step loss $value\n")?
+        }
+    }
+    let trained = accuracy(net, points, labels.view_of())
+    std.sys.Stdio.write_out("accuracy: $trained\n")?
+
+    // Weights are saved by name; any model with the same layers can load them.
+    std.sys.Fs.make_dir_all("build")?
+    heme.save_safetensors("build/custom_model.safetensors", net.params)?
+    let copy = Net.new(32, 2, 2)
+    copy.params.load_from(heme.load_safetensors("build/custom_model.safetensors")?, "")?
+    let reloaded = accuracy(copy, points, labels.view_of())
+    std.sys.Stdio.write_out("accuracy after reloading: $reloaded\n")?
+}
+
+pub fn main() -> u8 needs { std.sys.Stdio, std.sys.Fs } {
+    try {
+        provide { std.tasks.PoolTasks } { run()? }
+    } catch {
+        std.sys.IoError { .. } => return 1
+        heme.FormatError { message } => { std.sys.Stdio.eprintln(message); return 1 }
+    }
+    0
+}

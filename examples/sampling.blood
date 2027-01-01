@@ -1,0 +1,52 @@
+namespace heme_examples.sampling
+
+// Text generation: trains a tiny tokenizer and GPT, then samples from it with
+// the inference engine under different settings.
+//
+//     blood run heme_examples.sampling.main
+//
+// For a model of your own, replace the training with
+// `heme.load_model("path/to/model")?` and `heme.Tokenizer.load(...)?`.
+
+const TEXT: str = "the cat sat on the mat. the dog sat on the log. the cat saw the dog. the dog saw the cat. a frog sat on a log in the fog. the cat ran to the mat. the dog ran to the log. "
+
+/// Completes `prompt` and prints the result.
+fn show(engine: heme.Engine, tokenizer: heme.Tokenizer, label: str, prompt: str, options: heme.Sampling)
+    needs { std.tasks.Tasks, std.sys.Stdio } fails { std.sys.IoError } {
+    let ids = tokenizer.encode(prompt)
+    let session = heme.Session.new(ids.view_of())
+    // The same seed for each setting, so only the setting differs.
+    let rng = heme.Rng.new(3)
+    let _stopped = engine.generate(mut session, 40, options, [], mut rng)
+    let text = tokenizer.decode(session.tokens.view_of())
+    std.sys.Stdio.write_out("$label: $text\n")?
+}
+
+fn run() needs { std.tasks.Tasks, std.sys.Stdio } fails { std.sys.IoError } {
+    let tokenizer = heme.Tokenizer.train(TEXT, 300)
+    let ids = tokenizer.encode(TEXT)
+    let data = heme.Dataset.from_tokens(ids.view_of(), 32)
+    let model = heme.Gpt.new(.{ vocab: 300, context: 64, width: 64, heads: 4, layers: 2 }, 1)
+    let trainer = heme.Trainer.full(heme.CausalLm.Gpt2(model),
+        heme.TrainConfig { steps: 60, batch_size: 4, lr: 0.005 })
+    for _step in 0..trainer.config.steps {
+        let _loss = trainer.train_step(data)
+    }
+
+    // The engine takes the weights and generates without the autograd graph.
+    let engine = heme.Engine.new(trainer.into_model())
+    show(engine, tokenizer, "greedy          ", "the cat", .{})?
+    show(engine, tokenizer, "temperature 0.8 ", "the cat", .{ temperature: 0.8 })?
+    show(engine, tokenizer, "top-k 5         ", "the cat", .{ temperature: 1.0, top_k: 5 })?
+    show(engine, tokenizer, "top-p 0.9       ", "the cat", .{ temperature: 1.0, top_p: 0.9 })?
+    show(engine, tokenizer, "no repeats      ", "the cat", .{ temperature: 0.8, repetition_penalty: 1.3 })?
+}
+
+pub fn main() -> u8 needs { std.sys.Stdio } {
+    try {
+        provide { std.tasks.PoolTasks } { run()? }
+    } catch {
+        std.sys.IoError { .. } => return 1
+    }
+    0
+}

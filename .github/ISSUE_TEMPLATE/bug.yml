@@ -1,0 +1,28 @@
+name: Bug report
+description: Something crashes, gives wrong results, or does not build.
+labels: [bug]
+body:
+  - type: markdown
+    attributes:
+      value: A crash or hang caused by a crafted model file is a security bug; report it privately (see SECURITY.md).
+  - type: textarea
+    id: what
+    attributes:
+      label: What happened, and what you expected
+    validations:
+      required: true
+  - type: textarea
+    id: repro
+    attributes:
+      label: How to reproduce
+      description: Commands or a short program, and the full output. For wrong numbers, say what the reference library gives.
+      render: shell
+    validations:
+      required: true
+  - type: textarea
+    id: env
+    attributes:
+      label: Environment
+      description: Heme version or commit, `blood --version`, clang version, OS and CPU.
+    validations:
+      required: true

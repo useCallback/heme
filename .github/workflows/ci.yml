@@ -39,6 +39,10 @@ jobs:
           blood run heme_examples.dataframe.main
           blood run heme_examples.models.main
           blood run heme_examples.rl.main
+          blood run heme_examples.custom_model.main
+          blood run heme_examples.sampling.main
+          blood run heme_examples.lora.main
+          blood run heme_examples.char_gpt.main
       - name: Train and generate
         run: |
           "$HOME/.local/bin/heme" train README.md build/smoke 20

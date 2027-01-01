@@ -1,0 +1,76 @@
+namespace heme_examples.lora
+
+// Fine-tuning with LoRA: trains a tiny GPT on one text, then teaches it another
+// by training small adapters while its weights stay frozen. The adapters are
+// saved in Hugging Face PEFT's format.
+//
+//     blood run heme_examples.lora.main
+//
+// To adapt a model you already have, use `heme.load_model("path/to/model")?`
+// with its tokenizer, or the `heme finetune` command.
+
+const BASE: str = "the cat sat on the mat. the dog sat on the log. the cat saw the dog. the dog saw the cat. "
+
+const NEW: str = "the red fox sat on the log. the red fox saw the cat. the cat saw the red fox. "
+
+fn dataset(tokenizer: heme.Tokenizer, text: str) -> heme.Dataset {
+    let ids = tokenizer.encode(text)
+    heme.Dataset.from_tokens(ids.view_of(), 32)
+}
+
+/// The loss over the whole of a small dataset.
+fn loss_on(trainer: heme.Trainer, data: heme.Dataset) -> f32 needs { std.tasks.Tasks } {
+    trainer.loss(data.batch_at(data.len(), 0, 0, 0))
+}
+
+fn run() needs { std.tasks.Tasks, std.sys.Stdio, std.sys.Fs }
+    fails { std.sys.IoError, heme.ModelError } {
+    let tokenizer = heme.Tokenizer.train("$BASE$NEW", 300)
+
+    // A stand-in for a pretrained model.
+    let model = heme.Gpt.new(.{ vocab: 300, context: 64, width: 64, heads: 4, layers: 2 }, 1)
+    let pretrain = heme.Trainer.full(heme.CausalLm.Gpt2(model),
+        heme.TrainConfig { steps: 60, batch_size: 4, lr: 0.005 })
+    let base_data = dataset(tokenizer, BASE)
+    for _step in 0..pretrain.config.steps {
+        let _loss = pretrain.train_step(base_data)
+    }
+    let base = pretrain.into_model()
+
+    // GPT-2 adapts `c_attn` by default, LLaMA `q_proj` and `v_proj`.
+    let config = heme.LoraConfig { rank: 8, alpha: 8.0, targets: heme.default_lora_targets(base) }
+    let trainer = heme.Trainer.adapters(base, move config,
+        heme.TrainConfig { steps: 300, batch_size: 4, lr: 0.02 })?
+    std.sys.Stdio.write_out("trainable: ${trainer.weights.count()}, frozen: ${trainer.frozen.count()}\n")?
+
+    let new_data = dataset(tokenizer, NEW)
+    let before = loss_on(trainer, new_data)
+    for _step in 0..trainer.config.steps {
+        let _loss = trainer.train_step(new_data)
+    }
+    let after = loss_on(trainer, new_data)
+    std.sys.Stdio.write_out("loss on the new text: $before before, $after after\n")?
+
+    if trainer.lora is .Some(adapters) {
+        adapters.save(trainer.weights, "build/lora-adapter", "tiny-gpt")?
+        std.sys.Stdio.write_out("saved build/lora-adapter\n")?
+    }
+
+    // `into_model` merges the adapters into the weights.
+    let engine = heme.Engine.new(trainer.into_model())
+    let prompt = tokenizer.encode("the red")
+    let session = heme.Session.new(prompt.view_of())
+    let _stopped = engine.generate(mut session, 30, .{}, [], mut heme.Rng.new(1))
+    let text = tokenizer.decode(session.tokens.view_of())
+    std.sys.Stdio.write_out("merged model: $text\n")?
+}
+
+pub fn main() -> u8 needs { std.sys.Stdio, std.sys.Fs } {
+    try {
+        provide { std.tasks.PoolTasks } { run()? }
+    } catch {
+        std.sys.IoError { .. } => return 1
+        heme.ModelError { message } => { std.sys.Stdio.eprintln(message); return 1 }
+    }
+    0
+}

@@ -1,0 +1,15 @@
+name: Feature request
+description: A model, operation, format or command that is missing.
+labels: [enhancement]
+body:
+  - type: textarea
+    id: need
+    attributes:
+      label: What you are trying to do
+    validations:
+      required: true
+  - type: textarea
+    id: reference
+    attributes:
+      label: How another library does it
+      description: A link or a snippet. Behaviour that mirrors a library is compared against it.

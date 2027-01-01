@@ -19,8 +19,12 @@ pub struct Gpt {
     pub ln_f: LayerNorm
 }
 
-pub fn Gpt.new(config: GptConfig, seed: u64) -> Gpt {
-    let rng = Rng.new(seed)
+pub fn Gpt.new(config: GptConfig, seed: u64) -> Gpt { Gpt.build(config, mut Rng.new(seed)) }
+
+/// The architecture with zero weights, for a loader to fill.
+fn Gpt.blank(config: GptConfig) -> Gpt { Gpt.build(config, mut Rng.blank()) }
+
+fn Gpt.build(config: GptConfig, mut rng: Rng) -> Gpt {
     let params = Params.new()
     let wte = params.add("wte.weight", Tensor.randn([config.vocab, config.width], 0.02, mut rng))
     let wpe = params.add("wpe.weight", Tensor.randn([config.context, config.width], 0.01, mut rng))

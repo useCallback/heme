@@ -35,6 +35,10 @@ Exit status: 0 success, 1 failure, 2 wrong usage.
 
 Generation stops at the model's end-of-sequence token or its context length.
 
+`--speculate` guesses the next tokens from earlier repeats in the text and
+checks several in one pass. The output is unchanged; it helps when the text
+repeats itself, and costs a little when it does not.
+
 ## Server
 
 ```sh

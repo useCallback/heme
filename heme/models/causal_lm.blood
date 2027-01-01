@@ -65,12 +65,12 @@ pub fn CausalLm.generate(m: CausalLm, prompt: [u64], count: u64, options: Sampli
 pub fn CausalLm.dup(m: CausalLm) -> CausalLm {
     match m {
         .Gpt2(gpt) => {
-            let copy = Gpt.new(gpt.config, 0)
+            let copy = Gpt.blank(gpt.config)
             for i in 0..gpt.params.tensors.len() { copy.params.tensors[i] = gpt.params.tensors[i].dup() }
             .Gpt2(copy)
         }
         .Llama(llama) => {
-            let copy = Llama.new(llama.config, 0)
+            let copy = Llama.blank(llama.config)
             for i in 0..llama.params.tensors.len() { copy.params.tensors[i] = llama.params.tensors[i].dup() }
             .Llama(copy)
         }

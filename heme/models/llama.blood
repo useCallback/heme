@@ -59,10 +59,14 @@ fn projection(mut p: Params, name: str, outputs: u64, inputs: u64, bias: bool, m
     Projection { weight, bias: offset }
 }
 
-pub fn Llama.new(config: LlamaConfig, seed: u64) -> Llama {
+pub fn Llama.new(config: LlamaConfig, seed: u64) -> Llama { Llama.build(config, mut Rng.new(seed)) }
+
+/// The architecture with zero weights, for a loader to fill.
+fn Llama.blank(config: LlamaConfig) -> Llama { Llama.build(config, mut Rng.blank()) }
+
+fn Llama.build(config: LlamaConfig, mut rng: Rng) -> Llama {
     assert config.heads > 0 && config.kv_heads > 0 && config.heads % config.kv_heads == 0
     assert config.head_width % 2 == 0
-    let rng = Rng.new(seed)
     let p = Params.new()
     let embed = p.add("model.embed_tokens.weight", Tensor.randn([config.vocab, config.width], 0.02, mut rng))
     let layers: Vec<LlamaLayer> = []

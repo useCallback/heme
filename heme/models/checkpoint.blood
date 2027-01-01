@@ -174,7 +174,7 @@ pub fn parse_gguf_model(bytes: [u8]) -> CausalLm fails { FormatError, ModelError
     let config = gguf_llama_config(meta, stored)?
     let weights = gguf_llama_weights(meta, stored, config)?
     check_llama_size(config, weights.names.len(), weights.count())?
-    let model = Llama.new(config, 0)
+    let model = Llama.blank(config)
     model.params.load_from(weights, "")?
     .Llama(model)
 }
@@ -192,7 +192,7 @@ pub fn load_model(dir: str) -> CausalLm needs { std.sys.Fs } fails { std.sys.IoE
             let config = gpt_config(root)?
             let weights = load_checkpoint(dir)?
             check_gpt_size(config, weights.names.len(), weights.count())?
-            let model = Gpt.new(config, 0)
+            let model = Gpt.blank(config)
             let prefix = if weights.find("transformer.wte.weight") is .Some(_) { "transformer." } else { "" }
             model.params.load_from(weights, prefix)?
             .Gpt2(model)
@@ -201,7 +201,7 @@ pub fn load_model(dir: str) -> CausalLm needs { std.sys.Fs } fails { std.sys.IoE
             let config = llama_config(root, kind)?
             let weights = load_checkpoint(dir)?
             check_llama_size(config, weights.names.len(), weights.count())?
-            let model = Llama.new(config, 0)
+            let model = Llama.blank(config)
             model.params.load_from(weights, "")?
             .Llama(model)
         }

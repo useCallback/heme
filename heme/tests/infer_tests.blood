@@ -114,3 +114,23 @@ test "sampling filters only ever pick kept tokens" {
     heme.penalize_repeats(mut row, seen, 2.0)
     assert row[0] == 1.0 && row[1] == -4.0 && row[2] == 1.0
 }
+
+test "speculative decoding gives the same tokens, greedy or sampled" {
+    provide { std.tasks.PoolTasks } {
+        let engine = heme.Engine.new(small(1))
+        let prompt: [u64; 6] = [3, 9, 27, 3, 9, 27]
+        let stop: [u64; 0] = []
+        let greedy = heme.Sampling {}
+        let hot = heme.Sampling { temperature: 0.9 }
+        for options in [greedy, hot] {
+            let plain = heme.Session.new(prompt)
+            let first = heme.Rng.new(4)
+            let _ = engine.generate(mut plain, 12, options, stop, mut first)
+            let guessed = heme.Session.new(prompt)
+            let second = heme.Rng.new(4)
+            let _ = engine.generate_speculative(mut guessed, 12, options, stop, mut second)
+            assert plain.tokens.len() == guessed.tokens.len()
+            for i in 0..plain.tokens.len() { assert plain.tokens[i] == guessed.tokens[i] }
+        }
+    }
+}

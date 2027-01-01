@@ -3,10 +3,12 @@ namespace heme
 /// A seeded PCG32 generator, so runs repeat exactly.
 pub struct Rng {
     pub state: u64
+    /// Normal draws are zero: for weights that are about to be overwritten.
+    blank: bool
 }
 
 pub fn Rng.new(seed: u64) -> Rng {
-    let rng = Rng { state: seed.wrapping_add(0x853c49e6748fea9b) }
+    let rng = Rng { state: seed.wrapping_add(0x853c49e6748fea9b), blank: false }
     let _ = rng.next_u32()
     rng
 }
@@ -21,6 +23,10 @@ pub fn Rng.next_u32(mut rng: Rng) -> u32 {
     (out & 0xffffffff).to_u32()
 }
 
+/// A generator whose normal draws are all zero. Loading builds a model's shape
+/// with it, because drawing millions of values only to replace them is slow.
+fn Rng.blank() -> Rng { Rng { state: 0, blank: true } }
+
 /// Uniform in `[0, 1)`.
 pub fn Rng.uniform(mut rng: Rng) -> f32 {
     (rng.next_u32() >> 8).to_f32() * 0.000000059604645
@@ -34,6 +40,7 @@ pub fn Rng.below(mut rng: Rng, n: u64) -> u64 {
 
 /// Standard normal (Box-Muller).
 pub fn Rng.normal(mut rng: Rng) -> f32 {
+    if rng.blank { return 0.0 }
     let u = 1.0 - rng.uniform()
     let v = rng.uniform()
     (0.0 - 2.0 * std.f32.ln(u)).sqrt() * std.f32.cos(6.2831855 * v)
@@ -42,6 +49,7 @@ pub fn Rng.normal(mut rng: Rng) -> f32 {
 /// Normal values with standard deviation `std_dev`.
 pub fn Tensor.randn(shape: [u64], std_dev: f32, mut rng: Rng) -> Tensor {
     let n = numel(shape)
+    if rng.blank { return Tensor { shape: shape.to_vec(), data: Vec.filled(n, 0.0) } }
     let data: Vec<f32> = Vec.with_capacity<f32>(n)
     for _i in 0..n { data.push(rng.normal() * std_dev) }
     Tensor { shape: shape.to_vec(), data }

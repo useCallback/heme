@@ -9,6 +9,8 @@ pub struct GenerateRequest {
     pub seed: u64
     /// Hold the weights as int8.
     pub int8: bool
+    /// Speculative decoding by prompt lookup.
+    pub speculate: bool
 }
 
 fn whole(flag: str, text: str) -> u64 fails { heme_cli.UsageError } {
@@ -31,9 +33,15 @@ pub fn parse_generate(args: [str]) -> GenerateRequest fails { heme_cli.UsageErro
     let options = heme.Sampling { temperature: 0.8, top_k: 40 }
     let seed: u64 = 11
     let int8 = false
+    let speculate = false
     let i: u64 = 1
     while i < args.len() {
         let flag = args[i].clone()
+        if flag == "--speculate" {
+            speculate = true
+            i += 1
+            continue
+        }
         if flag == "--int8" {
             int8 = true
             i += 1
@@ -59,7 +67,7 @@ pub fn parse_generate(args: [str]) -> GenerateRequest fails { heme_cli.UsageErro
         fail heme_cli.UsageError { message: "generate needs <model dir> <prompt> [tokens]" }
     }
     let count = if positional.len() == 3 { whole("tokens", positional[2].clone())? } else { 100 }
-    GenerateRequest { dir: positional[0].clone(), prompt: positional[1].clone(), count, options, seed, int8 }
+    GenerateRequest { dir: positional[0].clone(), prompt: positional[1].clone(), count, options, seed, int8, speculate }
 }
 
 pub fn generate(request: GenerateRequest)
@@ -77,8 +85,12 @@ pub fn generate(request: GenerateRequest)
     if ids.len() > engine.context { fail heme_cli.UsageError { message: "the prompt is longer than the model context" } }
     let stop = heme.load_stop_tokens(dir)?
     let session = heme.Session.new(ids.view_of())
-    let _stopped = engine.generate(mut session, request.count, request.options, stop.view_of(),
-        mut heme.Rng.new(request.seed))
+    let rng = heme.Rng.new(request.seed)
+    let _stopped = if request.speculate {
+        engine.generate_speculative(mut session, request.count, request.options, stop.view_of(), mut rng)
+    } else {
+        engine.generate(mut session, request.count, request.options, stop.view_of(), mut rng)
+    }
     let text = tokenizer.decode_text(session.tokens.view_of())
     std.sys.Stdio.write_out("$text\n")?
 }

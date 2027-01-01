@@ -2,6 +2,9 @@
 
 ## Unreleased
 
+- Models load several times faster (no throwaway random initialisation).
+- Speculative decoding by prompt lookup (`heme generate --speculate`,
+  `Engine.generate_speculative`).
 - Training is much faster: `Graph.reset` reuses the buffers of the last step,
   attention is one fused operation, and transposes, slices and activations run
   across threads. Several graph ops now need `std.tasks.Tasks`.

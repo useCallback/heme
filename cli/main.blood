@@ -10,7 +10,7 @@ usage: heme <command>
       --length N --save-every N --stop-after N
   merge <model dir> <adapter dir> <out dir>  add a PEFT LoRA adapter into its model
   generate <model dir> <prompt> [tokens]    continue a prompt (GPT-2, LLaMA, Mistral, Qwen2)
-      --int8 --temperature T --top-k N --top-p P --min-p P --repeat-penalty R --seed N
+      --int8 --speculate --temperature T --top-k N --top-p P --min-p P --repeat-penalty R --seed N
   serve <model dir> [port] [--int8]         OpenAI-compatible server on 127.0.0.1
   info <file or model dir>                  list the tensors in a model
   convert <file or model dir> <out>         convert weights; the extension picks the format

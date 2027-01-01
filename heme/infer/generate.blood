@@ -43,6 +43,70 @@ pub fn Engine.generate(e: Engine, mut s: Session, count: u64, options: Sampling,
     stopped
 }
 
+/// Tokens that followed the latest earlier occurrence of the text's last few.
+fn lookup_draft(tokens: [u64], longest: u64) -> Vec<u64> {
+    let n = tokens.len()
+    let size: u64 = 3
+    while size > 0 {
+        if n > size {
+            let at = n - size
+            while at > 0 {
+                at -= 1
+                let same = for i in 0..size {
+                    if tokens[at + i] != tokens[n - size + i] { break false }
+                } else {
+                    true
+                }
+                if same {
+                    let draft: Vec<u64> = []
+                    let next = at + size
+                    while next < n && draft.len() < longest {
+                        draft.push(tokens[next])
+                        next += 1
+                    }
+                    return draft
+                }
+            }
+        }
+        size -= 1
+    }
+    []
+}
+
+/// [[Engine.generate]] with speculative decoding by prompt lookup: guesses taken
+/// from earlier in the text are checked several at a time. Each token is still
+/// sampled from the model's own distribution, so the output is what `generate`
+/// gives; it is faster when the text repeats itself (editing, code, quoting).
+pub fn Engine.generate_speculative(e: Engine, mut s: Session, count: u64, options: Sampling, stop: [u64],
+    mut rng: Rng) -> bool needs { std.tasks.Tasks } {
+    let batch: Vec<Session> = [std.mem.replace(mut s, Session.new([]))]
+    let stopped = false
+    let made: u64 = 0
+    while made < count && !stopped {
+        let base = batch[0].tokens.len()
+        if base > e.context || batch[0].cached >= base { break }
+        let room = if count - made - 1 < e.context - base { count - made - 1 } else { e.context - base }
+        let draft = lookup_draft(batch[0].tokens.view_of(), if room < 8 { room } else { 8 })
+        for id in draft.view_of() { batch[0].tokens.push(id) }
+        let checked: Vec<u64> = [draft.len() + 1]
+        let logits = e.forward_rows(mut batch, checked.view_of())
+        batch[0].tokens.truncate(base)
+        for i in 0..(draft.len() + 1) {
+            let id = e.extend(mut batch[0], logits[(i * e.vocab)..((i + 1) * e.vocab)], options, mut rng)
+            made += 1
+            if is_one_of(stop, id) {
+                stopped = true
+                break
+            }
+            if i == draft.len() || id != draft[i] { break }
+        }
+        // Forget what was cached for guesses that were not taken.
+        batch[0].drop_cache_after(batch[0].tokens.len() - 1, e.head_width)
+    }
+    for done in move batch { s = done }
+    stopped
+}
+
 /// Completes many prompts at once, at most `max_batch` in each forward pass. A
 /// finished sequence frees its place for the next one immediately (continuous
 /// batching). Results are in the order of `prompts`.

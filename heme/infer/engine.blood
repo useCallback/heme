@@ -56,16 +56,21 @@ pub struct Session {
 
 pub fn Session.new(prompt: [u64]) -> Session { Session { tokens: prompt.to_vec(), cached: 0, keys: [], values: [] } }
 
-/// Keeps only the first `length` tokens and their cache, to reuse a prefix.
-pub fn Session.truncate(mut s: Session, length: u64, head_width: u64) {
-    if length >= s.tokens.len() { return }
-    s.tokens.truncate(length)
+/// Keeps the cache of at most the first `length` positions.
+fn Session.drop_cache_after(mut s: Session, length: u64, head_width: u64) {
     if s.cached <= length { return }
     s.cached = length
     for i in 0..s.keys.len() {
         s.keys[i].truncate(length * head_width)
         s.values[i].truncate(length * head_width)
     }
+}
+
+/// Keeps only the first `length` tokens and their cache, to reuse a prefix.
+pub fn Session.truncate(mut s: Session, length: u64, head_width: u64) {
+    if length >= s.tokens.len() { return }
+    s.tokens.truncate(length)
+    s.drop_cache_after(length, head_width)
 }
 
 /// A copy that shares nothing, so one prompt can continue several ways.
@@ -307,6 +312,13 @@ fn self_attention(e: Engine, layer: u64, q: [f32], sessions: [Session], owner: [
 /// logits after each session's last token, `[sessions, vocab]`. A session must
 /// have uncached tokens and fit the context.
 pub fn Engine.forward(e: Engine, mut sessions: Vec<Session>) -> Vec<f32> needs { std.tasks.Tasks } {
+    let wanted: Vec<u64> = Vec.filled(sessions.len(), 1)
+    e.forward_rows(mut sessions, wanted.view_of())
+}
+
+/// [[Engine.forward]] returning logits for the last `wanted[s]` positions of
+/// each session, in order. Those positions must not be cached yet.
+pub fn Engine.forward_rows(e: Engine, mut sessions: Vec<Session>, wanted: [u64]) -> Vec<f32> needs { std.tasks.Tasks } {
     let owner: Vec<u64> = []
     let place: Vec<u64> = []
     let x: Vec<f32> = []
@@ -380,15 +392,17 @@ pub fn Engine.forward(e: Engine, mut sessions: Vec<Session>) -> Vec<f32> needs {
         }
     }
 
-    // Only the last row of each session needs logits.
+    // Only the rows asked for need logits.
     let last: Vec<f32> = []
+    let count: u64 = 0
     for r in 0..rows {
-        if r + 1 == rows || owner[r + 1] != owner[r] {
+        let session = owner[r]
+        if place[r] + wanted[session] >= sessions[session].tokens.len() {
             for j in 0..width { last.push(x[r * width + j]) }
-            sessions[owner[r]].cached = place[r] + 1
+            count += 1
         }
+        if r + 1 == rows || owner[r + 1] != session { sessions[session].cached = place[r] + 1 }
     }
-    let count = sessions.len()
     let normed = normalize(e.final_norm, last.view_of(), count)
     e.head.apply(normed.view_of(), count)
 }

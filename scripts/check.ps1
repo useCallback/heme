@@ -13,7 +13,7 @@ try {
     . .\scripts\preflight.ps1
     Invoke-Blood check
     Invoke-Blood lint
-    Invoke-Blood test
+    Invoke-Blood test --timeout 180
     if (-not $Quick) {
         foreach ($name in 'autograd', 'dataframe', 'custom_model', 'sampling', 'lora', 'models', 'rl', 'rl_pendulum', 'rl_distributed', 'selfplay', 'llm_rl', 'char_gpt') {
             Write-Output "== example: $name"

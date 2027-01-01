@@ -30,9 +30,9 @@ pub fn Params.count(p: Params) -> u64 {
 }
 
 /// Records every parameter in `g`. Element `i` of the result is parameter `i`.
-pub fn Params.bind(p: Params, mut g: Graph) -> Vec<Var> {
+pub fn Params.bind(p: Params, mut g: Graph) -> Vec<Var> needs { std.tasks.Tasks } {
     let vars: Vec<Var> = []
-    for i in 0..p.tensors.len() { vars.push(g.param(p.tensors[i].dup())) }
+    for i in 0..p.tensors.len() { vars.push(g.param_copy(p.tensors[i])) }
     vars
 }
 

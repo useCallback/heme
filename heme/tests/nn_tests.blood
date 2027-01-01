@@ -119,11 +119,13 @@ test "network ops match finite differences" {
 }
 
 test "softplus and the losses stay finite far from zero" {
-    let g = Graph.new()
-    let logits = g.param(Tensor.from_vec([2], [200.0f32, -200.0].to_vec()))
-    let targets = g.input(Tensor.from_vec([2], [0.0f32, 1.0].to_vec()))
-    let loss = g.bce_with_logits(logits, targets)
-    assert g.values[loss.id].item() == 200.0
+    provide { std.tasks.PoolTasks } {
+        let g = Graph.new()
+        let logits = g.param(Tensor.from_vec([2], [200.0f32, -200.0].to_vec()))
+        let targets = g.input(Tensor.from_vec([2], [0.0f32, 1.0].to_vec()))
+        let loss = g.bce_with_logits(logits, targets)
+        assert g.values[loss.id].item() == 200.0
+    }
 }
 
 test "dropout drops about p and keeps the mean" {
@@ -279,6 +281,37 @@ test "a CNN learns and its evaluation graph exports to ONNX" {
         for i in 0..16u64 {
             let d = out[0].tensor.data[i] - g.values[logits.id].data[i]
             assert d < 0.0001 && d > -0.0001
+        }
+    }
+}
+
+test "fused attention matches the unfused operations, with cached keys too" {
+    provide { std.tasks.PoolTasks } {
+        let rng = heme.Rng.new(5)
+        let q = heme.Tensor.randn([2, 3, 4, 10], 1.0, mut rng)
+        let k = heme.Tensor.randn([2, 3, 6, 10], 1.0, mut rng)
+        let v = heme.Tensor.randn([2, 3, 6, 10], 1.0, mut rng)
+        let weights = heme.Tensor.randn([2, 4, 30], 1.0, mut rng)
+        let out: Vec<heme.Tensor> = []
+        for fused in [true, false] {
+            let g = heme.Graph.new()
+            g.fused = fused
+            let a = g.param(q.dup())
+            let b = g.param(k.dup())
+            let c = g.param(v.dup())
+            let y = heme.attend(mut g, a, b, c)
+            let target = g.input(weights.dup())
+            let product = g.mul(y, target)
+            let loss = g.sum(product)
+            g.backward(loss)
+            out.push(g.value(y).dup())
+            out.push(g.grad(a))
+            out.push(g.grad(b))
+            out.push(g.grad(c))
+        }
+        for i in 0..4u64 {
+            assert out[i].len() == out[i + 4].len()
+            for j in 0..out[i].len() { assert std.f32.abs(out[i].data[j] - out[i + 4].data[j]) < 0.0001 }
         }
     }
 }

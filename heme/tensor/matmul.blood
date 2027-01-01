@@ -186,7 +186,34 @@ fn gemm(a: [f32], a_base: u64, b: [f32], b_base: u64, m: u64, k: u64, n: u64, mu
 
 /// Matrix product of the last two dimensions, broadcasting the leading ones
 /// like `torch.matmul`. Both inputs need rank 2 or more.
+/// The shape of `a.matmul(b)`.
+fn matmul_shape(a: Tensor, b: Tensor) -> Vec<u64> {
+    let ra = a.shape.len()
+    let rb = b.shape.len()
+    assert ra >= 2 && rb >= 2 && b.shape[rb - 2] == a.shape[ra - 1]
+    let shape: Vec<u64> = []
+    if rb == 2 {
+        for i in 0..(ra - 1) { shape.push(a.shape[i]) }
+    } else {
+        let lead_a: Vec<u64> = []
+        let lead_b: Vec<u64> = []
+        for i in 0..(ra - 2) { lead_a.push(a.shape[i]) }
+        for i in 0..(rb - 2) { lead_b.push(b.shape[i]) }
+        for size in broadcast_shape(lead_a, lead_b) { shape.push(size) }
+        shape.push(a.shape[ra - 2])
+    }
+    shape.push(b.shape[rb - 1])
+    shape
+}
+
 pub fn Tensor.matmul(a: Tensor, b: Tensor) -> Tensor needs { std.tasks.Tasks } {
+    let out = Tensor.zeros(matmul_shape(a, b))
+    matmul_add(a, b, mut out)
+    out
+}
+
+/// `out += a.matmul(b)`, where `out` has [[matmul_shape]].
+fn matmul_add(a: Tensor, b: Tensor, mut out: Tensor) needs { std.tasks.Tasks } {
     let ra = a.shape.len()
     let rb = b.shape.len()
     assert ra >= 2 && rb >= 2
@@ -197,13 +224,9 @@ pub fn Tensor.matmul(a: Tensor, b: Tensor) -> Tensor needs { std.tasks.Tasks } {
 
     // A shared 2-D weight: fold the batch dimensions into the rows.
     if rb == 2 {
-        let shape: Vec<u64> = []
-        for i in 0..(ra - 1) { shape.push(a.shape[i]) }
-        shape.push(n)
-        let out = Tensor.zeros(shape)
         let rows = if k == 0 { 0 } else { a.data.len() / k }
         gemm(a.data, 0, b.data, 0, rows, k, n, mut out.data.items.slice_mut(0, out.data.len()))
-        return out
+        return
     }
 
     let lead_a: Vec<u64> = []
@@ -212,10 +235,6 @@ pub fn Tensor.matmul(a: Tensor, b: Tensor) -> Tensor needs { std.tasks.Tasks } {
     for i in 0..(rb - 2) { lead_b.push(b.shape[i]) }
     let lead = broadcast_shape(lead_a, lead_b)
     let count = numel(lead)
-    let shape = lead.clone()
-    shape.push(m)
-    shape.push(n)
-    let out = Tensor.zeros(shape)
     let count_a = numel(lead_a)
     let count_b = numel(lead_b)
     if count > 1 && count * m * k * n >= PARALLEL_MIN && m * n > 0 {
@@ -238,7 +257,6 @@ pub fn Tensor.matmul(a: Tensor, b: Tensor) -> Tensor needs { std.tasks.Tasks } {
                 mut out.data.items.slice_mut(batch * m * n, (batch + 1) * m * n))
         }
     }
-    out
 }
 
 /// Which matrix of an operand with leading shape `own` feeds output batch `batch`.

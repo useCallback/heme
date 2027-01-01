@@ -1,0 +1,71 @@
+namespace heme
+
+// Buffer reuse. A fresh allocation above about 1 MB costs several times a reused
+// one in page faults (on Windows especially), so a graph that is `reset` keeps
+// its large buffers and hands them to the next step.
+
+/// Smaller buffers are cheap to allocate and are not kept.
+const POOLED_MIN: u64 = 32768
+
+/// A buffer of `n` elements with unspecified contents. Write all of it.
+fn take_buffer(mut spare: Vec<Vec<f32>>, n: u64) -> Vec<f32> {
+    if n >= POOLED_MIN {
+        for i in 0..spare.len() {
+            if spare[i].len() == n { return std.mem.replace(mut spare[i], []) }
+        }
+    }
+    Vec.filled(n, 0.0)
+}
+
+/// A tensor of `shape` with unspecified contents. Write all of it.
+fn take_tensor(mut spare: Vec<Vec<f32>>, shape: [u64]) -> Tensor {
+    Tensor { shape: shape.to_vec(), data: take_buffer(mut spare, numel(shape)) }
+}
+
+fn take_zeros(mut spare: Vec<Vec<f32>>, shape: [u64]) -> Tensor needs { std.tasks.Tasks } {
+    let out = take_tensor(mut spare, shape)
+    fill_parallel(mut out.data.items.slice_mut(0, out.data.len()), 0.0)
+    out
+}
+
+/// `t`'s elements under `shape`, in a pooled buffer.
+fn take_copy(mut spare: Vec<Vec<f32>>, t: Tensor, shape: [u64]) -> Tensor needs { std.tasks.Tasks } {
+    assert numel(shape) == t.data.len()
+    let out = take_tensor(mut spare, shape)
+    copy_parallel(t.data.view_of(), mut out.data.items.slice_mut(0, out.data.len()))
+    out
+}
+
+/// [[Tensor.narrow]] into a pooled buffer.
+fn take_narrow(mut spare: Vec<Vec<f32>>, t: Tensor, axis: u64, start: u64, end: u64) -> Tensor
+    needs { std.tasks.Tasks } {
+    assert axis < t.shape.len() && start <= end && end <= t.shape[axis]
+    let (_outer, size, inner) = split_at(t.shape, axis)
+    let shape = t.shape.clone()
+    shape[axis] = end - start
+    let out = take_tensor(mut spare, shape.view_of())
+    if out.data.len() > 0 {
+        narrow_parallel(t.data.view_of(), size * inner, start * inner, (end - start) * inner,
+            mut out.data.items.slice_mut(0, out.data.len()))
+    }
+    out
+}
+
+/// Keeps `t`'s buffer for reuse if it is large enough to matter.
+fn keep_buffer(mut spare: Vec<Vec<f32>>, move t: Tensor) {
+    let Tensor { data, .. } = move t
+    if data.len() >= POOLED_MIN { spare.push(data) }
+}
+
+/// Forgets every node so the graph can record the next step, keeping the large
+/// buffers of this one. Buffers the last step did not use are dropped.
+pub fn Graph.reset(mut g: Graph) {
+    let spare: Vec<Vec<f32>> = []
+    for t in move std.mem.replace(mut g.values, []) { keep_buffer(mut spare, t) }
+    for gradient in move std.mem.replace(mut g.grads, []) {
+        if move gradient is .Some(t) { keep_buffer(mut spare, t) }
+    }
+    g.spare = spare
+    g.ops = []
+    g.needs_grad = []
+}

@@ -1,0 +1,156 @@
+namespace heme
+
+// Fused causal attention, in the spirit of FlashAttention: scores for one query
+// are formed, normalised and consumed in a small scratch row, so the
+// `[batch, heads, time, keys]` score tensors are never materialised.
+
+fn dot_range(a: [f32], a_at: u64, b: [f32], b_at: u64, n: u64) -> f32 {
+    let acc = std.simd.f32x8.splat(0.0)
+    let i: u64 = 0
+    while i + 8 <= n {
+        acc = std.simd.f32x8.fma(std.simd.f32x8.load_slice(a, a_at + i), std.simd.f32x8.load_slice(b, b_at + i), acc)
+        i += 8
+    }
+    let total = sum8(acc)
+    while i < n {
+        total += a[a_at + i] * b[b_at + i]
+        i += 1
+    }
+    total
+}
+
+/// `out[at..] += k * x[x_at..]` over `n` elements.
+fn axpy_range(k: f32, x: [f32], x_at: u64, mut out: [f32], at: u64, n: u64) {
+    let factor = std.simd.f32x8.splat(k)
+    let i: u64 = 0
+    while i + 8 <= n {
+        let v = std.simd.f32x8.fma(std.simd.f32x8.load_slice(x, x_at + i), factor, std.simd.f32x8.load_slice(out, at + i))
+        std.simd.f32x8.store_slice(v, mut out, at + i)
+        i += 8
+    }
+    while i < n {
+        out[at + i] += k * x[x_at + i]
+        i += 1
+    }
+}
+
+/// Softmax weights of query `q[q_at..]` over the first `seen` keys.
+fn attention_weights(q: [f32], q_at: u64, k: [f32], k_at: u64, seen: u64, head: u64, mut scores: [f32],
+    mut weights: [f32]) {
+    let scale = 1.0 / head.to_f32().sqrt()
+    for j in 0..seen { scores[j] = dot_range(q, q_at, k, k_at + j * head, head) * scale }
+    softmax_row(scores, mut weights, 0, seen)
+}
+
+/// The shape of an attention call: `q` is `[batch, heads, time, head]` and the
+/// keys and values hold `total >= time` positions.
+@derive(Copy)
+struct AttentionShape {
+    batch: u64
+    heads: u64
+    time: u64
+    head: u64
+    total: u64
+}
+
+fn attention_shape(q: Tensor, k: Tensor) -> AttentionShape {
+    AttentionShape { batch: q.shape[0], heads: q.shape[1], time: q.shape[2], head: q.shape[3], total: k.shape[2] }
+}
+
+/// `[batch, time, heads * head]` into `out`.
+fn attention_into(q: Tensor, k: Tensor, v: Tensor, mut out: Tensor) needs { std.tasks.Tasks } {
+    let s = attention_shape(q, k)
+    assert s.total >= s.time
+    let width = s.heads * s.head
+    let queries: [f32] = q.data.view_of()
+    let keys: [f32] = k.data.view_of()
+    let values: [f32] = v.data.view_of()
+    std.tasks.par_for_chunks_mut(mut out.data.items.slice_mut(0, out.data.len()), width, |row: u64, mut chunk: [f32]| -> () {
+        let batch = row / s.time
+        let t = row % s.time
+        let seen = s.total - s.time + t + 1
+        let scores: Vec<f32> = Vec.filled(s.total, 0.0)
+        let weights: Vec<f32> = Vec.filled(s.total, 0.0)
+        let raw: [f32] = scores.items.slice_mut(0, s.total)
+        let scratch: [f32] = weights.items.slice_mut(0, s.total)
+        for i in 0..width { chunk[i] = 0.0 }
+        for h in 0..s.heads {
+            let head_at = batch * s.heads + h
+            attention_weights(queries, (head_at * s.time + t) * s.head, keys, head_at * s.total * s.head, seen, s.head,
+                mut raw, mut scratch)
+            for j in 0..seen {
+                axpy_range(scratch[j], values, (head_at * s.total + j) * s.head, mut chunk, h * s.head, s.head)
+            }
+        }
+    })
+}
+
+/// Gradients of queries, keys and values given that of the output.
+fn attention_grads(q: Tensor, k: Tensor, v: Tensor, grad: Tensor, mut spare: Vec<Vec<f32>>) -> (Tensor, Tensor, Tensor)
+    needs { std.tasks.Tasks } {
+    let s = attention_shape(q, k)
+    let queries_len = s.time * s.head
+    let keys_len = s.total * s.head
+    // One block per head holds its three gradients, so heads run independently.
+    let block = queries_len + 2 * keys_len
+    let joined = take_buffer(mut spare, s.batch * s.heads * block)
+    {
+        let queries: [f32] = q.data.view_of()
+        let keys: [f32] = k.data.view_of()
+        let values: [f32] = v.data.view_of()
+        let upstream: [f32] = grad.data.view_of()
+        std.tasks.par_for_chunks_mut(mut joined.items.slice_mut(0, joined.len()), block, |head_at: u64, mut out: [f32]| -> () {
+            let batch = head_at / s.heads
+            let h = head_at % s.heads
+            for i in 0..block { out[i] = 0.0 }
+            let scores: Vec<f32> = Vec.filled(s.total, 0.0)
+            let weights: Vec<f32> = Vec.filled(s.total, 0.0)
+            let slopes: Vec<f32> = Vec.filled(s.total, 0.0)
+            let raw: [f32] = scores.items.slice_mut(0, s.total)
+            let w: [f32] = weights.items.slice_mut(0, s.total)
+            let ds: [f32] = slopes.items.slice_mut(0, s.total)
+            for t in 0..s.time {
+                let seen = s.total - s.time + t + 1
+                let q_at = (head_at * s.time + t) * s.head
+                let k_at = head_at * keys_len
+                let g_at = (batch * s.time + t) * s.heads * s.head + h * s.head
+                attention_weights(queries, q_at, keys, k_at, seen, s.head, mut raw, mut w)
+                let mean: f32 = 0.0
+                for j in 0..seen {
+                    ds[j] = dot_range(upstream, g_at, values, k_at + j * s.head, s.head)
+                    mean += w[j] * ds[j]
+                }
+                let scale = 1.0 / s.head.to_f32().sqrt()
+                for j in 0..seen {
+                    let slope = w[j] * (ds[j] - mean) * scale
+                    axpy_range(slope, keys, k_at + j * s.head, mut out, t * s.head, s.head)
+                    axpy_range(slope, queries, q_at, mut out, queries_len + j * s.head, s.head)
+                    axpy_range(w[j], upstream, g_at, mut out, queries_len + keys_len + j * s.head, s.head)
+                }
+            }
+        })
+    }
+    let dq = take_tensor(mut spare, q.shape)
+    let dk = take_tensor(mut spare, k.shape)
+    let dv = take_tensor(mut spare, v.shape)
+    {
+        let source: [f32] = joined.view_of()
+        if queries_len > 0 {
+            narrow_parallel(source, block, 0, queries_len, mut dq.data.items.slice_mut(0, dq.data.len()))
+            narrow_parallel(source, block, queries_len, keys_len, mut dk.data.items.slice_mut(0, dk.data.len()))
+            narrow_parallel(source, block, queries_len + keys_len, keys_len,
+                mut dv.data.items.slice_mut(0, dv.data.len()))
+        }
+    }
+    if joined.len() >= POOLED_MIN { spare.push(joined) }
+    (dq, dk, dv)
+}
+
+/// Causal attention as one node. Returns `[batch, time, heads * head]`.
+pub fn Graph.attention(mut g: Graph, q: Var, k: Var, v: Var) -> Var needs { std.tasks.Tasks } {
+    let s = attention_shape(g.values[q.id], g.values[k.id])
+    let out = take_tensor(mut g.spare, [s.batch, s.time, s.heads * s.head])
+    attention_into(g.values[q.id], g.values[k.id], g.values[v.id], mut out)
+    let needs = g.needs_grad[q.id] || g.needs_grad[k.id] || g.needs_grad[v.id]
+    g.push(out, .Attention(q.id, k.id, v.id), needs)
+}

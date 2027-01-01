@@ -108,15 +108,16 @@ How to run them: [docs/testing.md](docs/testing.md).
 
 ## Speed
 
-Heme's large matrix multiplies are close to PyTorch's; a training step takes
-about twice as long. On an AMD Ryzen 5 PRO 5650U, Windows, CPU only, two runs:
+Heme's large matrix multiplies and training steps are close to PyTorch's, and
+PyTorch is usually still somewhat ahead. On an AMD Ryzen 5 PRO 5650U, Windows,
+CPU only (training: five alternating runs, which vary widely on this laptop):
 
 | Workload | Heme | PyTorch |
 |---|---|---|
 | matmul 256 | 39-45 GFLOP/s | 55-101 GFLOP/s |
 | matmul 1024 | 112-138 GFLOP/s | 135-151 GFLOP/s |
 | matmul 2048 | 128-137 GFLOP/s | 150-153 GFLOP/s |
-| training step, 3.3M parameters, batch 8x128 | 695-741 ms | 322-393 ms |
+| training step, 3.3M parameters, batch 8x128 | 369-544 ms | 362-494 ms |
 
 Generation on the same machine, SmolLM2-135M:
 

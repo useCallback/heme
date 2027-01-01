@@ -31,6 +31,8 @@ pub struct Trainer {
     pub config: TrainConfig
     /// Updates done.
     pub step: u64
+    /// Kept between steps so that its buffers are reused.
+    graph: Graph
 }
 
 /// Splits a model into its architecture and its weights without copying them.
@@ -89,7 +91,7 @@ pub fn CausalLm.logits(m: CausalLm, mut g: Graph, vars: [Var], tokens: [u64], ro
 pub fn Trainer.full(move model: CausalLm, config: TrainConfig) -> Trainer {
     let (shell, weights) = model.take_params()
     let optimizer = Optimizer.new(config.optimizer, weights, config.lr, config.weight_decay)
-    Trainer { model: shell, frozen: Params.new(), weights, lora: .None, optimizer, config, step: 0 }
+    Trainer { model: shell, frozen: Params.new(), weights, lora: .None, optimizer, config, step: 0, graph: Graph.new() }
 }
 
 /// Trains new adapters on `model`, leaving its weights as they are.
@@ -98,7 +100,7 @@ pub fn Trainer.adapters(move model: CausalLm, move lora: LoraConfig, config: Tra
     let (shell, frozen) = model.take_params()
     let (injected, weights) = Lora.inject(shell, frozen, move lora, config.seed)?
     let optimizer = Optimizer.new(config.optimizer, weights, config.lr, config.weight_decay)
-    Trainer { model: shell, frozen, weights, lora: .Some(injected), optimizer, config, step: 0 }
+    Trainer { model: shell, frozen, weights, lora: .Some(injected), optimizer, config, step: 0, graph: Graph.new() }
 }
 
 /// Records the forward pass of `batch`. Returns the loss and the variables of
@@ -135,13 +137,15 @@ pub fn Trainer.train_step(mut t: Trainer, data: Dataset) -> f32 needs { std.task
     for k in 0..c.accumulate {
         let batch = data.batch_at(c.batch_size, c.seed, t.step * c.accumulate + k, 0)
         let count = batch.learned()
-        let g = Graph.new()
+        let g = std.mem.replace(mut t.graph, Graph.new())
+        g.reset()
         let (loss, trained) = t.forward(mut g, batch, true)
         g.backward(loss)
         let grads = g.grads_of(trained.view_of())
         gathered.add(grads.view_of(), count)
         total += g.value(loss).item().to_f64() * count.to_f64()
         seen += count
+        t.graph = g
     }
     let grads = gathered.take()
     if c.clip > 0.0 {

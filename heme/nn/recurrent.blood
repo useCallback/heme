@@ -42,7 +42,7 @@ struct Cell {
     bias_hidden: Var
 }
 
-fn prepare(mut g: Graph, vars: [Var], w: CellWeights) -> Cell {
+fn prepare(mut g: Graph, vars: [Var], w: CellWeights) -> Cell needs { std.tasks.Tasks } {
     Cell {
         from_input: g.permute(vars[w.weight_ih], [1, 0])
         from_hidden: g.permute(vars[w.weight_hh], [1, 0])
@@ -61,12 +61,12 @@ fn projections(mut g: Graph, c: Cell, x: Var, h: Var) -> (Var, Var) needs { std.
 }
 
 /// Gate `which` of `[batch, gates * hidden]`.
-fn gate(mut g: Graph, joined: Var, which: u64, hidden: u64) -> Var {
+fn gate(mut g: Graph, joined: Var, which: u64, hidden: u64) -> Var needs { std.tasks.Tasks } {
     g.narrow(joined, 1, which * hidden, (which + 1) * hidden)
 }
 
 /// Time step `t` of `[batch, time, width]` as `[batch, width]`.
-fn step_of(mut g: Graph, x: Var, t: u64) -> Var {
+fn step_of(mut g: Graph, x: Var, t: u64) -> Var needs { std.tasks.Tasks } {
     let batch = g.values[x.id].shape[0]
     let width = g.values[x.id].shape[2]
     let slice = g.narrow(x, 1, t, t + 1)
@@ -74,7 +74,7 @@ fn step_of(mut g: Graph, x: Var, t: u64) -> Var {
 }
 
 /// Stacks `[batch, hidden]` steps into `[batch, time, hidden]`.
-fn stack_steps(mut g: Graph, steps: [Var]) -> Var {
+fn stack_steps(mut g: Graph, steps: [Var]) -> Var needs { std.tasks.Tasks } {
     let batch = g.values[steps[0].id].shape[0]
     let hidden = g.values[steps[0].id].shape[1]
     let parts: Vec<Var> = []

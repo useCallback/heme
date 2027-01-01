@@ -121,6 +121,11 @@ fn parents(op: heme.Op) -> Vec<u64> {
     let out: Vec<u64> = []
     match op {
         .Leaf => {}
+        .Attention(q, k, v) => {
+            out.push(q)
+            out.push(k)
+            out.push(v)
+        }
         .Zip(_, a, b) | .MatMul(a, b) => {
             out.push(a)
             out.push(b)
@@ -307,6 +312,7 @@ pub fn export(g: heme.Graph, output: heme.Var, spec: ExportSpec) -> Vec<u8> fail
             .LayerNorm(eps, _, _, _) =>
                 e.node("LayerNormalization", from.view_of(), out,
                     [int_attribute("axis", -1), float_attribute("epsilon", eps)])
+            .Attention(_, _, _) => fail heme.FormatError { message: "export needs a graph with `fused` off" }
             .Nll(_, _) => fail heme.FormatError { message: "a loss cannot be exported; pass the logits" }
         }
     }
@@ -334,6 +340,7 @@ pub fn export(g: heme.Graph, output: heme.Var, spec: ExportSpec) -> Vec<u8> fail
 /// A GPT as ONNX with input `input_ids` `[batch, time]` and output logits `[batch * time, vocab]`.
 pub fn export_gpt(m: heme.Gpt, batch: u64, time: u64) -> Vec<u8> needs { std.tasks.Tasks } fails { heme.FormatError } {
     let g = heme.Graph.new()
+    g.fused = false
     let vars = m.params.freeze(mut g)
     let tokens: Vec<u64> = Vec.filled(batch * time, 0)
     // The first node the forward pass adds is the token lookup.

@@ -2,6 +2,9 @@
 
 ## Unreleased
 
+- Training is much faster: `Graph.reset` reuses the buffers of the last step,
+  attention is one fused operation, and transposes, slices and activations run
+  across threads. Several graph ops now need `std.tasks.Tasks`.
 - `heme serve`: OpenAI-compatible completions and chat completions with streaming, continuous
   batching and prefix reuse.
 - Building your own models: gradients for 1-D and 2-D convolution and pooling,

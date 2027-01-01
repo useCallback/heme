@@ -8,6 +8,7 @@ pub fn attend(mut g: Graph, q: Var, k: Var, v: Var) -> Var needs { std.tasks.Tas
     let heads = g.values[q.id].shape[1]
     let time = g.values[q.id].shape[2]
     let head = g.values[q.id].shape[3]
+    if g.fused { return g.attention(q, k, v) }
     let keys = g.permute(k, [0, 1, 3, 2])
     let scores = g.matmul(q, keys)
     let scaled = g.scale(scores, 1.0 / head.to_f32().sqrt())

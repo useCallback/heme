@@ -34,7 +34,7 @@ pub fn Graph.pool2d(mut g: Graph, x: Var, win: Window, how: Pooling) -> Var {
 }
 
 /// Max or average pooling of `[n, c, length]`.
-pub fn Graph.pool1d(mut g: Graph, x: Var, kernel: u64, stride: u64, padding: u64, how: Pooling) -> Var {
+pub fn Graph.pool1d(mut g: Graph, x: Var, kernel: u64, stride: u64, padding: u64, how: Pooling) -> Var needs { std.tasks.Tasks } {
     let shape = g.values[x.id].shape.clone()
     assert shape.len() == 3
     let flat = g.reshape(x, [shape[0], shape[1], 1, shape[2]])
@@ -54,7 +54,7 @@ pub fn Graph.batch_norm(mut g: Graph, x: Var, weight: Var, bias: Var, eps: f32) 
 
 /// Zeroes each element with probability `p` and scales the rest by
 /// `1 / (1 - p)`. For training only; leave it out when evaluating.
-pub fn Graph.dropout(mut g: Graph, x: Var, p: f32, mut rng: Rng) -> Var {
+pub fn Graph.dropout(mut g: Graph, x: Var, p: f32, mut rng: Rng) -> Var needs { std.tasks.Tasks } {
     assert p >= 0.0 && p <= 1.0
     if p == 0.0 { return x }
     let keep: f32 = if p < 1.0 { 1.0 / (1.0 - p) } else { 0.0 }
@@ -69,7 +69,7 @@ pub fn Graph.dropout(mut g: Graph, x: Var, p: f32, mut rng: Rng) -> Var {
 pub fn Graph.softplus(mut g: Graph, a: Var) -> Var { g.map(a, .Softplus) }
 
 /// `torch.nn.functional.mse_loss`: the mean squared difference.
-pub fn Graph.mse(mut g: Graph, predicted: Var, target: Var) -> Var {
+pub fn Graph.mse(mut g: Graph, predicted: Var, target: Var) -> Var needs { std.tasks.Tasks } {
     assert g.values[predicted.id].same_shape(g.values[target.id])
     let difference = g.sub(predicted, target)
     let squared = g.mul(difference, difference)
@@ -78,7 +78,7 @@ pub fn Graph.mse(mut g: Graph, predicted: Var, target: Var) -> Var {
 
 /// `torch.nn.functional.binary_cross_entropy_with_logits`, mean reduction.
 /// Targets are probabilities in `[0, 1]`.
-pub fn Graph.bce_with_logits(mut g: Graph, logits: Var, target: Var) -> Var {
+pub fn Graph.bce_with_logits(mut g: Graph, logits: Var, target: Var) -> Var needs { std.tasks.Tasks } {
     assert g.values[logits.id].same_shape(g.values[target.id])
     // softplus(x) - x * y equals -(y ln s(x) + (1 - y) ln(1 - s(x))).
     let soft = g.softplus(logits)
@@ -89,7 +89,7 @@ pub fn Graph.bce_with_logits(mut g: Graph, logits: Var, target: Var) -> Var {
 
 /// `torch.nn.functional.huber_loss`, mean reduction: quadratic within `delta`
 /// of the target, linear beyond.
-pub fn Graph.huber(mut g: Graph, predicted: Var, target: Var, delta: f32) -> Var {
+pub fn Graph.huber(mut g: Graph, predicted: Var, target: Var, delta: f32) -> Var needs { std.tasks.Tasks } {
     assert delta > 0.0 && g.values[predicted.id].same_shape(g.values[target.id])
     let difference = g.sub(predicted, target)
     let size = g.map(difference, .Abs)

@@ -4,7 +4,7 @@ namespace heme
 // layers.blood is the causal form the language models use.)
 
 /// `[batch, time, heads * head]` as `[batch, heads, time, head]`.
-pub fn Graph.split_heads(mut g: Graph, x: Var, heads: u64) -> Var {
+pub fn Graph.split_heads(mut g: Graph, x: Var, heads: u64) -> Var needs { std.tasks.Tasks } {
     let shape = g.values[x.id].shape.clone()
     assert shape.len() == 3 && heads > 0 && shape[2] % heads == 0
     let split = g.reshape(x, [shape[0], shape[1], heads, shape[2] / heads])

@@ -15,6 +15,7 @@ fn run() needs { std.tasks.Tasks, std.sys.Stdio, std.sys.Clock } fails { std.sys
     let batch: u64 = 8
     let time: u64 = 32
     let timer = std.time.Timer.start()
+    let g = heme.Graph.new()
     for step in 0..201u64 {
         let inputs: Vec<u64> = []
         let targets: Vec<u64> = []
@@ -25,7 +26,7 @@ fn run() needs { std.tasks.Tasks, std.sys.Stdio, std.sys.Clock } fails { std.sys
                 targets.push(data[start + t + 1])
             }
         }
-        let g = heme.Graph.new()
+        g.reset()
         let vars = model.params.bind(mut g)
         let logits = model.forward(mut g, vars.view_of(), inputs.view_of(), batch)
         let loss = g.cross_entropy(logits, targets.view_of())

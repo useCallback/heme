@@ -50,3 +50,118 @@ fn softmax_grad_rows(y: [f32], g: [f32], width: u64, mut out: [f32]) needs { std
         }
     })
 }
+
+/// [[Tensor.permute]] with the copy split across threads.
+fn permute_parallel(t: Tensor, order: [u64], mut spare: Vec<Vec<f32>>) -> Tensor needs { std.tasks.Tasks } {
+    let r = t.shape.len()
+    let n = t.data.len()
+    if n <= CHUNK || r < 2 { return t.permute(order) }
+    assert order.len() == r
+    let in_strides = strides(t.shape)
+    let shape: Vec<u64> = []
+    let step: Vec<u64> = []
+    for i in 0..r {
+        shape.push(t.shape[order[i]])
+        step.push(in_strides[order[i]])
+    }
+    let data = take_buffer(mut spare, n)
+    // Each output row is `width` elements read `stride` apart.
+    let width = shape[r - 1]
+    let stride = step[r - 1]
+    let per = if width < CHUNK { CHUNK / width * width } else { width }
+    let sizes: [u64] = shape.view_of()
+    let steps: [u64] = step.view_of()
+    let src: [f32] = t.data.view_of()
+    std.tasks.par_for_chunks_mut(mut data.items.slice_mut(0, n), per, |index: u64, mut chunk: [f32]| -> () {
+        let first = index * per / width
+        let at: Vec<u64> = Vec.filled(r, 0)
+        let offset: u64 = 0
+        let rest = first
+        let d = r - 1
+        while d > 0 {
+            d -= 1
+            at[d] = rest % sizes[d]
+            rest = rest / sizes[d]
+            offset += at[d] * steps[d]
+        }
+        for row in 0..(chunk.len() / width) {
+            let to = row * width
+            if stride == 1 {
+                let from: [f32] = src[offset..(offset + width)]
+                for j in 0..width { chunk[to + j] = from[j] }
+            } else {
+                for j in 0..width { chunk[to + j] = src[offset + j * stride] }
+            }
+            let d = r - 1
+            while d > 0 {
+                d -= 1
+                at[d] += 1
+                offset += steps[d]
+                if at[d] < sizes[d] { break }
+                offset -= steps[d] * sizes[d]
+                at[d] = 0
+            }
+        }
+    })
+    Tensor { shape, data }
+}
+
+/// [[Tensor.t]] split across threads.
+fn transpose_parallel(t: Tensor, mut spare: Vec<Vec<f32>>) -> Tensor needs { std.tasks.Tasks } {
+    let r = t.shape.len()
+    assert r >= 2
+    let order: Vec<u64> = []
+    for i in 0..r { order.push(i) }
+    order[r - 2] = r - 1
+    order[r - 1] = r - 2
+    permute_parallel(t, order.view_of(), mut spare)
+}
+
+fn fill_parallel(mut out: [f32], value: f32) needs { std.tasks.Tasks } {
+    std.tasks.par_for_chunks_mut(mut out, CHUNK, |_index: u64, mut chunk: [f32]| -> () {
+        for i in 0..chunk.len() { chunk[i] = value }
+    })
+}
+
+fn copy_parallel(x: [f32], mut out: [f32]) needs { std.tasks.Tasks } {
+    std.tasks.par_for_chunks_mut(mut out, CHUNK, |index: u64, mut chunk: [f32]| -> () {
+        let from: [f32] = x[(index * CHUNK)..(index * CHUNK + chunk.len())]
+        for i in 0..chunk.len() { chunk[i] = from[i] }
+    })
+}
+
+/// `out = a + b`, all the same length.
+fn add_parallel(a: [f32], b: [f32], mut out: [f32]) needs { std.tasks.Tasks } {
+    std.tasks.par_for_chunks_mut(mut out, CHUNK, |index: u64, mut chunk: [f32]| -> () {
+        let n = chunk.len()
+        add_slices(a, index * CHUNK, b, index * CHUNK, mut chunk, 0, n)
+    })
+}
+
+/// `acc += x`.
+fn add_to_parallel(mut acc: [f32], x: [f32]) needs { std.tasks.Tasks } {
+    std.tasks.par_for_chunks_mut(mut acc, CHUNK, |index: u64, mut chunk: [f32]| -> () {
+        let n = chunk.len()
+        add_into(mut chunk, 0, x, index * CHUNK, n)
+    })
+}
+
+fn scale_parallel(x: [f32], k: f32, mut out: [f32]) needs { std.tasks.Tasks } {
+    std.tasks.par_for_chunks_mut(mut out, CHUNK, |index: u64, mut chunk: [f32]| -> () {
+        scale_into(x[(index * CHUNK)..(index * CHUNK + chunk.len())], k, mut chunk)
+    })
+}
+
+/// Copies `taken` elements from `skip` onwards out of every `block` of `x`.
+fn narrow_parallel(x: [f32], block: u64, skip: u64, taken: u64, mut out: [f32]) needs { std.tasks.Tasks } {
+    let per = if taken < CHUNK { CHUNK / taken * taken } else { taken }
+    std.tasks.par_for_chunks_mut(mut out, per, |index: u64, mut chunk: [f32]| -> () {
+        let first = index * per / taken
+        for row in 0..(chunk.len() / taken) {
+            let at = (first + row) * block + skip
+            let from: [f32] = x[at..(at + taken)]
+            let to = row * taken
+            for i in 0..taken { chunk[to + i] = from[i] }
+        }
+    })
+}

@@ -27,6 +27,8 @@ pub enum Op {
     LayerNorm(f32, u64, u64, u64),
     RmsNorm(f32, u64, u64),
     CausalMask(u64),
+    /// Fused causal attention over queries, keys and values.
+    Attention(u64, u64, u64),
     /// Geometry, groups, input and weight.
     Conv2d(Window, u64, u64, u64),
     Pool2d(Window, Pooling, u64),
@@ -41,13 +43,18 @@ pub struct Graph {
     pub ops: Vec<Op>
     pub needs_grad: Vec<bool>
     pub grads: Vec<Option<Tensor>>
+    /// Use single nodes where they exist. Off when every elementary operation
+    /// has to be visible, as for ONNX export.
+    pub fused: bool
+    /// Buffers of the last step, ready for reuse after [[Graph.reset]].
+    spare: Vec<Vec<f32>>
 }
 
 /// Targets with this value are skipped by the loss (PyTorch's `ignore_index=-100`).
 pub const IGNORE_INDEX: u64 = 0xffffffffffffffff
 
 pub fn Graph.new() -> Graph {
-    Graph { values: [], ops: [], needs_grad: [], grads: [] }
+    Graph { values: [], ops: [], needs_grad: [], grads: [], fused: true, spare: [] }
 }
 
 fn Graph.push(mut g: Graph, move value: Tensor, move op: Op, needs: bool) -> Var {
@@ -65,6 +72,12 @@ pub fn Graph.input(mut g: Graph, move t: Tensor) -> Var { g.push(t, .Leaf, false
 /// A leaf that receives a gradient.
 pub fn Graph.param(mut g: Graph, move t: Tensor) -> Var { g.push(t, .Leaf, true) }
 
+/// [[Graph.param]] for a tensor the caller keeps: copied into a reused buffer.
+pub fn Graph.param_copy(mut g: Graph, t: Tensor) -> Var needs { std.tasks.Tasks } {
+    let copy = take_copy(mut g.spare, t, t.shape)
+    g.push(copy, .Leaf, true)
+}
+
 /// The value of `v`. The view lasts until the graph is next changed.
 pub fn Graph.value(g: Graph, v: Var) -> view Tensor { g.values[v.id] }
 
@@ -76,16 +89,23 @@ pub fn Graph.grad(g: Graph, v: Var) -> Tensor {
     }
 }
 
-pub fn Graph.zip(mut g: Graph, a: Var, b: Var, op: Binary) -> Var {
-    let out = g.values[a.id].zip(g.values[b.id], op)
+pub fn Graph.zip(mut g: Graph, a: Var, b: Var, op: Binary) -> Var needs { std.tasks.Tasks } {
+    let out = if op == .Add && shape_eq(g.values[a.id].shape, g.values[b.id].shape) {
+        let out = take_tensor(mut g.spare, g.values[a.id].shape)
+        add_parallel(g.values[a.id].data.view_of(), g.values[b.id].data.view_of(),
+            mut out.data.items.slice_mut(0, out.data.len()))
+        out
+    } else {
+        g.values[a.id].zip(g.values[b.id], op)
+    }
     let needs = g.needs_grad[a.id] || g.needs_grad[b.id]
     g.push(out, .Zip(op, a.id, b.id), needs)
 }
 
-pub fn Graph.add(mut g: Graph, a: Var, b: Var) -> Var { g.zip(a, b, .Add) }
-pub fn Graph.sub(mut g: Graph, a: Var, b: Var) -> Var { g.zip(a, b, .Sub) }
-pub fn Graph.mul(mut g: Graph, a: Var, b: Var) -> Var { g.zip(a, b, .Mul) }
-pub fn Graph.div(mut g: Graph, a: Var, b: Var) -> Var { g.zip(a, b, .Div) }
+pub fn Graph.add(mut g: Graph, a: Var, b: Var) -> Var needs { std.tasks.Tasks } { g.zip(a, b, .Add) }
+pub fn Graph.sub(mut g: Graph, a: Var, b: Var) -> Var needs { std.tasks.Tasks } { g.zip(a, b, .Sub) }
+pub fn Graph.mul(mut g: Graph, a: Var, b: Var) -> Var needs { std.tasks.Tasks } { g.zip(a, b, .Mul) }
+pub fn Graph.div(mut g: Graph, a: Var, b: Var) -> Var needs { std.tasks.Tasks } { g.zip(a, b, .Div) }
 
 pub fn Graph.map(mut g: Graph, a: Var, op: Unary) -> Var {
     let out = g.values[a.id].map(op)
@@ -102,38 +122,40 @@ pub fn Graph.exp(mut g: Graph, a: Var) -> Var { g.map(a, .Exp) }
 pub fn Graph.ln(mut g: Graph, a: Var) -> Var { g.map(a, .Ln) }
 
 pub fn Graph.gelu_tanh(mut g: Graph, a: Var) -> Var needs { std.tasks.Tasks } {
-    let out = Tensor.zeros(g.values[a.id].shape)
+    let out = take_tensor(mut g.spare, g.values[a.id].shape)
     gelu_tanh_parallel(g.values[a.id].data.view_of(), mut out.data.items.slice_mut(0, out.data.len()))
     let needs = g.needs_grad[a.id]
     g.push(out, .GeluTanh(a.id), needs)
 }
 
-pub fn Graph.scale(mut g: Graph, a: Var, k: f32) -> Var {
-    let out = g.values[a.id].scale(k)
+pub fn Graph.scale(mut g: Graph, a: Var, k: f32) -> Var needs { std.tasks.Tasks } {
+    let out = take_tensor(mut g.spare, g.values[a.id].shape)
+    scale_parallel(g.values[a.id].data.view_of(), k, mut out.data.items.slice_mut(0, out.data.len()))
     let needs = g.needs_grad[a.id]
     g.push(out, .Scale(k, a.id), needs)
 }
 
 pub fn Graph.matmul(mut g: Graph, a: Var, b: Var) -> Var needs { std.tasks.Tasks } {
-    let out = g.values[a.id].matmul(g.values[b.id])
+    let out = take_zeros(mut g.spare, matmul_shape(g.values[a.id], g.values[b.id]).view_of())
+    matmul_add(g.values[a.id], g.values[b.id], mut out)
     let needs = g.needs_grad[a.id] || g.needs_grad[b.id]
     g.push(out, .MatMul(a.id, b.id), needs)
 }
 
-pub fn Graph.permute(mut g: Graph, a: Var, order: [u64]) -> Var {
-    let out = g.values[a.id].permute(order)
+pub fn Graph.permute(mut g: Graph, a: Var, order: [u64]) -> Var needs { std.tasks.Tasks } {
+    let out = permute_parallel(g.values[a.id], order, mut g.spare)
     let needs = g.needs_grad[a.id]
     g.push(out, .Permute(order.to_vec(), a.id), needs)
 }
 
-pub fn Graph.reshape(mut g: Graph, a: Var, shape: [u64]) -> Var {
-    let out = g.values[a.id].reshape(shape)
+pub fn Graph.reshape(mut g: Graph, a: Var, shape: [u64]) -> Var needs { std.tasks.Tasks } {
+    let out = take_copy(mut g.spare, g.values[a.id], shape)
     let needs = g.needs_grad[a.id]
     g.push(out, .Reshape(a.id), needs)
 }
 
-pub fn Graph.narrow(mut g: Graph, a: Var, axis: u64, start: u64, end: u64) -> Var {
-    let out = g.values[a.id].narrow(axis, start, end)
+pub fn Graph.narrow(mut g: Graph, a: Var, axis: u64, start: u64, end: u64) -> Var needs { std.tasks.Tasks } {
+    let out = take_narrow(mut g.spare, g.values[a.id], axis, start, end)
     let needs = g.needs_grad[a.id]
     g.push(out, .Narrow(axis, start, a.id), needs)
 }
@@ -174,7 +196,7 @@ pub fn Graph.softmax(mut g: Graph, a: Var) -> Var needs { std.tasks.Tasks } {
     let shape = g.values[a.id].shape.clone()
     let width = shape[shape.len() - 1]
     assert width > 0
-    let out = Tensor.zeros(shape)
+    let out = take_tensor(mut g.spare, shape.view_of())
     softmax_rows(g.values[a.id].data.view_of(), width, mut out.data.items.slice_mut(0, out.data.len()))
     let needs = g.needs_grad[a.id]
     g.push(out, .Softmax(a.id), needs)
@@ -217,7 +239,7 @@ pub fn Graph.layer_norm(mut g: Graph, x: Var, weight: Var, bias: Var, eps: f32) 
     let shape = g.values[x.id].shape.clone()
     let width = shape[shape.len() - 1]
     assert g.values[weight.id].len() == width && g.values[bias.id].len() == width
-    let out = Tensor.zeros(shape)
+    let out = take_tensor(mut g.spare, shape.view_of())
     {
         let data: [f32] = g.values[x.id].data.view_of()
         let scales: [f32] = g.values[weight.id].data.view_of()
@@ -254,8 +276,8 @@ pub fn Graph.rms_norm(mut g: Graph, x: Var, weight: Var, eps: f32) -> Var {
 
 /// Causal mask over `[.., queries, keys]` scores, where the queries are the last
 /// positions of the keys (`keys > queries` when earlier keys were cached).
-pub fn Graph.causal_mask(mut g: Graph, scores: Var) -> Var {
-    let out = g.values[scores.id].dup()
+pub fn Graph.causal_mask(mut g: Graph, scores: Var) -> Var needs { std.tasks.Tasks } {
+    let out = take_copy(mut g.spare, g.values[scores.id], g.values[scores.id].shape)
     mask_future(mut out, -1000000000.0)
     let needs = g.needs_grad[scores.id]
     g.push(out, .CausalMask(scores.id), needs)

@@ -71,6 +71,7 @@ pub fn fit(input: str, dir: str, steps: u64)
     std.sys.Stdio.write_out("${data.len()} tokens, vocabulary ${model.config.vocab}, $parameters parameters\n")?
 
     let timer = std.time.Timer.start()
+    let g = heme.Graph.new()
     for step in 0..steps {
         let inputs: Vec<u64> = []
         let targets: Vec<u64> = []
@@ -81,7 +82,7 @@ pub fn fit(input: str, dir: str, steps: u64)
                 targets.push(data[start + t + 1])
             }
         }
-        let g = heme.Graph.new()
+        g.reset()
         let vars = model.params.bind(mut g)
         let logits = model.forward(mut g, vars.view_of(), inputs.view_of(), BATCH)
         let loss = g.cross_entropy(logits, targets.view_of())

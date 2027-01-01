@@ -69,7 +69,7 @@ pub fn Attention.forward(a: Attention, mut g: Graph, vars: [Var], x: Var, layer:
 }
 
 /// Third `which` of the joined projection as `[batch, heads, time, head]`.
-fn split_heads(mut g: Graph, joined: Var, which: u64, batch: u64, time: u64, heads: u64, head: u64) -> Var {
+fn split_heads(mut g: Graph, joined: Var, which: u64, batch: u64, time: u64, heads: u64, head: u64) -> Var needs { std.tasks.Tasks } {
     let width = heads * head
     let part = g.narrow(joined, 2, which * width, (which + 1) * width)
     let split = g.reshape(part, [batch, time, heads, head])

@@ -61,7 +61,7 @@ fn Case.output(mut c: Case, name: str, v: heme.Var) {
 }
 
 /// Loads the reference weights into `params` and records them in the graph.
-fn Case.bind(mut c: Case, mut params: heme.Params) -> Vec<heme.Var> fails { heme.FormatError } {
+fn Case.bind(mut c: Case, mut params: heme.Params) -> Vec<heme.Var> needs { std.tasks.Tasks } fails { heme.FormatError } {
     params.load_from(c.reference, "w.")?
     params.bind(mut c.g)
 }
@@ -191,7 +191,7 @@ fn mlp() -> u64 needs { std.tasks.Tasks, std.sys.Stdio, std.sys.Fs } fails { std
 }
 
 /// The final states of all layers as `[layers, batch, hidden]`, like PyTorch.
-fn stacked(mut g: heme.Graph, states: [heme.Var]) -> heme.Var {
+fn stacked(mut g: heme.Graph, states: [heme.Var]) -> heme.Var needs { std.tasks.Tasks } {
     let parts: Vec<heme.Var> = []
     for s in states {
         let shape = g.value(s).shape.clone()

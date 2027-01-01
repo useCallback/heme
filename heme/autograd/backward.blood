@@ -1,12 +1,13 @@
 namespace heme
 
 /// Adds `delta` to the gradient of node `id`, if that node wants one.
-fn accumulate(needs_grad: [bool], mut grads: [Option<Tensor>], id: u64, move delta: Tensor) {
+fn accumulate(needs_grad: [bool], mut grads: [Option<Tensor>], id: u64, move delta: Tensor) needs { std.tasks.Tasks } {
     if !needs_grad[id] { return }
     match std.mem.replace(mut grads[id], Option.None) {
         .Some(total) => {
             let sum = move total
-            sum.add_in_place(delta)
+            assert sum.data.len() == delta.data.len()
+            add_to_parallel(mut sum.data.items.slice_mut(0, sum.data.len()), delta.data.view_of())
             grads[id] = Option.Some(move sum)
         }
         .None => grads[id] = Option.Some(move delta)
@@ -16,11 +17,11 @@ fn accumulate(needs_grad: [bool], mut grads: [Option<Tensor>], id: u64, move del
 /// Adds the gradient of `narrow(node, axis, start, ..)` straight into that slice
 /// of the node's gradient, without building a full-sized tensor for each slice.
 fn accumulate_slice(needs_grad: [bool], values: [Tensor], mut grads: [Option<Tensor>], id: u64, axis: u64,
-    start: u64, grad: Tensor) {
+    start: u64, grad: Tensor, mut spare: Vec<Vec<f32>>) needs { std.tasks.Tasks } {
     if !needs_grad[id] { return }
     let full = match std.mem.replace(mut grads[id], Option.None) {
         .Some(total) => total
-        .None => Tensor.zeros(values[id].shape)
+        .None => take_zeros(mut spare, values[id].shape)
     }
     let (outer, size, inner) = split_at(values[id].shape, axis)
     let taken = grad.shape[axis]
@@ -95,7 +96,8 @@ pub fn Graph.backward(mut g: Graph, loss: Var) needs { std.tasks.Tasks } {
         if !g.needs_grad[i] { continue }
         match std.mem.replace(mut g.grads[i], Option.None) {
             .Some(grad) => {
-                propagate(g.values, g.ops[i], i, grad, g.needs_grad, mut g.grads.items.slice_mut(0, g.grads.len()))
+                propagate(g.values, g.ops[i], i, grad, g.needs_grad, mut g.grads.items.slice_mut(0, g.grads.len()),
+                    mut g.spare)
                 g.grads[i] = Option.Some(move grad)
             }
             .None => {}
@@ -104,12 +106,17 @@ pub fn Graph.backward(mut g: Graph, loss: Var) needs { std.tasks.Tasks } {
 }
 
 /// Sends the gradient of node `i` to its inputs.
-fn propagate(values: [Tensor], op: Op, i: u64, grad: Tensor, needs_grad: [bool], mut grads: [Option<Tensor>])
+fn propagate(values: [Tensor], op: Op, i: u64, grad: Tensor, needs_grad: [bool], mut grads: [Option<Tensor>],
+    mut spare: Vec<Vec<f32>>)
     needs { std.tasks.Tasks } {
     match op {
         .Leaf => {}
         .Zip(kind, a, b) => {
-            let (da, db) = zip_grads(kind, values[a], values[b], values[i], grad)
+            let (da, db) = if kind == .Add && shape_eq(values[a].shape, grad.shape) && shape_eq(values[b].shape, grad.shape) {
+                (take_copy(mut spare, grad, grad.shape), take_copy(mut spare, grad, grad.shape))
+            } else {
+                zip_grads(kind, values[a], values[b], values[i], grad)
+            }
             accumulate(needs_grad, mut grads, a, move da)
             accumulate(needs_grad, mut grads, b, move db)
         }
@@ -125,14 +132,24 @@ fn propagate(values: [Tensor], op: Op, i: u64, grad: Tensor, needs_grad: [bool],
             accumulate(needs_grad, mut grads, a, d)
         }
         .GeluTanh(a) => {
-            let d = grad.dup()
+            let d = take_copy(mut spare, grad, grad.shape)
             gelu_tanh_slope_parallel(values[a].data.view_of(), mut d.data.items.slice_mut(0, d.data.len()))
             accumulate(needs_grad, mut grads, a, d)
         }
-        .Scale(factor, a) => accumulate(needs_grad, mut grads, a, grad.scale(factor))
+        .Scale(factor, a) => {
+            let d = take_tensor(mut spare, grad.shape)
+            scale_parallel(grad.data.view_of(), factor, mut d.data.items.slice_mut(0, d.data.len()))
+            accumulate(needs_grad, mut grads, a, d)
+        }
         .MatMul(a, b) => {
             if needs_grad[a] {
-                let d = grad.matmul(values[b].t())
+                let d = {
+                    let flipped = transpose_parallel(values[b], mut spare)
+                    let out = take_zeros(mut spare, matmul_shape(grad, flipped).view_of())
+                    matmul_add(grad, flipped, mut out)
+                    keep_buffer(mut spare, flipped)
+                    out
+                }
                 accumulate(needs_grad, mut grads, a, d.sum_to(values[a].shape))
             }
             if needs_grad[b] {
@@ -141,11 +158,20 @@ fn propagate(values: [Tensor], op: Op, i: u64, grad: Tensor, needs_grad: [bool],
                     let k = values[a].shape[values[a].rank() - 1]
                     let n = grad.shape[grad.rank() - 1]
                     let rows = values[a].len() / k
-                    let flat_a = values[a].reshape([rows, k])
-                    let flat_g = grad.reshape([rows, n])
-                    accumulate(needs_grad, mut grads, b, flat_a.t().matmul(flat_g))
+                    let flat_a = take_copy(mut spare, values[a], [rows, k])
+                    let flat_g = take_copy(mut spare, grad, [rows, n])
+                    let flipped = transpose_parallel(flat_a, mut spare)
+                    let out = take_zeros(mut spare, [k, n])
+                    matmul_add(flipped, flat_g, mut out)
+                    keep_buffer(mut spare, flat_a)
+                    keep_buffer(mut spare, flat_g)
+                    keep_buffer(mut spare, flipped)
+                    accumulate(needs_grad, mut grads, b, out)
                 } else {
-                    let d = values[a].t().matmul(grad)
+                    let flipped = transpose_parallel(values[a], mut spare)
+                    let d = take_zeros(mut spare, matmul_shape(flipped, grad).view_of())
+                    matmul_add(flipped, grad, mut d)
+                    keep_buffer(mut spare, flipped)
                     accumulate(needs_grad, mut grads, b, d.sum_to(values[b].shape))
                 }
             }
@@ -153,10 +179,10 @@ fn propagate(values: [Tensor], op: Op, i: u64, grad: Tensor, needs_grad: [bool],
         .Permute(order, a) => {
             let inverse: Vec<u64> = Vec.filled(order.len(), 0)
             for k in 0..order.len() { inverse[order[k]] = k }
-            accumulate(needs_grad, mut grads, a, grad.permute(inverse))
+            accumulate(needs_grad, mut grads, a, permute_parallel(grad, inverse.view_of(), mut spare))
         }
-        .Reshape(a) => accumulate(needs_grad, mut grads, a, grad.reshape(values[a].shape))
-        .Narrow(axis, start, a) => accumulate_slice(needs_grad, values, mut grads, a, axis, start, grad),
+        .Reshape(a) => accumulate(needs_grad, mut grads, a, take_copy(mut spare, grad, values[a].shape))
+        .Narrow(axis, start, a) => accumulate_slice(needs_grad, values, mut grads, a, axis, start, grad, mut spare),
         .Concat(ids, axis) => {
             let at: u64 = 0
             for id in ids {
@@ -166,7 +192,7 @@ fn propagate(values: [Tensor], op: Op, i: u64, grad: Tensor, needs_grad: [bool],
             }
         }
         .Gather(ids, table) => {
-            let full = Tensor.zeros(values[table].shape)
+            let full = take_zeros(mut spare, values[table].shape)
             let width = if ids.len() == 0 { 0 } else { grad.len() / ids.len() }
             for row in 0..ids.len() {
                 for k in 0..width { full.data[ids[row] * width + k] += grad.data[row * width + k] }
@@ -180,7 +206,7 @@ fn propagate(values: [Tensor], op: Op, i: u64, grad: Tensor, needs_grad: [bool],
         }
         .Softmax(a) => {
             let width = values[i].shape[values[i].rank() - 1]
-            let d = Tensor.zeros(values[i].shape)
+            let d = take_tensor(mut spare, values[i].shape)
             softmax_grad_rows(values[i].data.view_of(), grad.data.view_of(), width,
                 mut d.data.items.slice_mut(0, d.data.len()))
             accumulate(needs_grad, mut grads, a, d)
@@ -211,8 +237,14 @@ fn propagate(values: [Tensor], op: Op, i: u64, grad: Tensor, needs_grad: [bool],
             }
             accumulate(needs_grad, mut grads, a, d)
         }
+        .Attention(q, k, v) => {
+            let (dq, dk, dv) = attention_grads(values[q], values[k], values[v], grad, mut spare)
+            accumulate(needs_grad, mut grads, q, dq)
+            accumulate(needs_grad, mut grads, k, dk)
+            accumulate(needs_grad, mut grads, v, dv)
+        }
         .CausalMask(a) => {
-            let d = grad.dup()
+            let d = take_copy(mut spare, grad, grad.shape)
             mask_future(mut d, 0.0)
             accumulate(needs_grad, mut grads, a, d)
         }
@@ -255,7 +287,7 @@ fn propagate(values: [Tensor], op: Op, i: u64, grad: Tensor, needs_grad: [bool],
         }
         .LayerNorm(eps, x, weight, bias) => {
             let width = values[weight].len()
-            let dx = Tensor.zeros(values[x].shape)
+            let dx = take_tensor(mut spare, values[x].shape)
             let dw = Tensor.zeros(values[weight].shape)
             let db = Tensor.zeros(values[bias].shape)
             {

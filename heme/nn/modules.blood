@@ -135,7 +135,7 @@ pub fn BatchNorm.new(mut p: Params, mut buffers: Params, name: str, channels: u6
 
 /// `x` is `[n, channels, ..]`. With `train`, normalizes by the batch and moves
 /// the running statistics towards it; otherwise normalizes by them.
-pub fn BatchNorm.forward(b: BatchNorm, mut g: Graph, vars: [Var], x: Var, mut buffers: Params, train: bool) -> Var {
+pub fn BatchNorm.forward(b: BatchNorm, mut g: Graph, vars: [Var], x: Var, mut buffers: Params, train: bool) -> Var needs { std.tasks.Tasks } {
     let shape = g.values[x.id].shape.clone()
     let channels = shape[1]
     if train {

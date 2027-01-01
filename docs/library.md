@@ -3,8 +3,12 @@
 Add the package:
 
 ```sh
-blood pkg add github:useCallback/heme@v0.1.0 --path heme --caps Scheduler,Fs
+blood pkg add github:useCallback/heme --branch main --path heme --caps Scheduler,Fs
 ```
+
+`@v0.1.0` in place of `--branch main` gives the first release, which lacks much of
+this page. The snippets below are fragments: they assume the `needs` and `fails`
+of the function around them.
 
 Blood gives a fetched package no host access unless you grant it: `Scheduler` is
 for threads, `Fs` for loading and saving files. Leave one out if you do not use
@@ -22,8 +26,8 @@ Signatures say what a function needs and how it can fail:
 - `needs { std.sys.Fs }`: it touches files.
 - `fails { heme.FormatError }`: handle with `catch`, or pass on with `?`.
 
-`mut` and `move` are written at call sites: `model.params.load_from(w, "")?`,
-`optimizer.step(mut params, grads)`. Values are not copied silently; use `.dup()`.
+`mut` and `move` are written at call sites:
+`optimizer.step(mut params, grads.view_of())`. Values are not copied silently; use `.dup()`.
 
 ## Tensors
 
@@ -37,7 +41,8 @@ Signatures say what a function needs and how it can fail:
 
 ## Autograd
 
-A `Graph` records operations; `Var` names a node. Build a new graph every step.
+A `Graph` records operations; `Var` names a node. In a training loop keep one
+graph and call `g.reset()` at the start of each step.
 
 ```blood
 let g = heme.Graph.new()
@@ -52,46 +57,14 @@ Operations: `add sub mul div zip`, `map relu gelu gelu_tanh tanh sigmoid silu
 exp ln`, `scale`, `matmul`, `reshape permute narrow concat gather`, `sum mean`,
 `softmax log_softmax nll cross_entropy`, `layer_norm rms_norm causal_mask`,
 `conv1d conv2d pool1d pool2d`, `batch_norm dropout softplus`, and the losses
-`mse bce_with_logits huber` (mean reduction, as PyTorch computes them).
+`mse bce_with_logits huber` (mean reduction, as PyTorch computes them). Many of them use threads and need
+`std.tasks.Tasks`.
 
 ## Building models
 
-Layers keep indices into a `Params`, so a model is a struct of layers plus one
-`forward` function. Names and layouts are PyTorch's, so a saved `state_dict`
-loads with `params.load_from(weights, "")?`.
+See [Build a custom model](custom-model.md).
 
-| Layer | Like | Input |
-|---|---|---|
-| `DenseLayer` | `nn.Linear` (`Linear` is GPT-2's transposed form) | `[.., in]` |
-| `Mlp` | linear layers with an activation between | `[.., in]` |
-| `Conv1d`, `Conv2d` | `nn.Conv1d`, `nn.Conv2d` with groups | `[n, c, l]`, `[n, c, h, w]` |
-| `BatchNorm` | `nn.BatchNorm1d` / `2d` | `[n, channels, ..]` |
-| `Rnn`, `Gru`, `Lstm` | stacked, `batch_first`, one direction | `[batch, time, in]` |
-| `TransformerEncoder` | `nn.TransformerEncoder`, pre- or post-norm, `padding_mask` | `[batch, time, width]` |
-
-```blood
-let params = heme.Params.new()
-let rng = heme.Rng.new(1)
-let lstm = heme.Lstm.new(mut params, "lstm", 4, 32, 2, mut rng)
-let head = heme.DenseLayer.new(mut params, "head", 32, 3, heme.fan_in_std(32), mut rng)
-// each step:
-let vars = params.bind(mut g)
-let states = lstm.forward(mut g, vars.view_of(), x)
-let logits = head.forward(mut g, vars.view_of(), states.hidden[1])
-let loss = g.cross_entropy(logits, targets.view_of())
-```
-
-Two things are explicit:
-
-- **Training or evaluating.** `BatchNorm.forward` takes `train` and a second
-  `Params` of buffers for its running statistics; no optimizer should see those,
-  and they are saved separately. `g.dropout(x, p, mut rng)` is for training:
-  do not call it when evaluating. The bundled models apply no dropout.
-- **Initialisation** is a zero-mean normal and zero biases, not PyTorch's default.
-
-`examples/train_models.blood` trains a CNN and an LSTM from scratch.
-
-### BERT, ViT and a CNN
+## BERT, ViT and a CNN
 
 ```blood
 let bert = heme.load_bert("path/to/bert")?     // config.json + safetensors
@@ -107,8 +80,9 @@ let logits = cnn.forward(mut g, vars.view_of(), images, true)
 
 `vars` comes from the model's `params`. `Bert.new` and `Vit.new` make random
 models to train. Weights are saved with `heme.save_safetensors(path, model.params)`
-(no `config.json` is written). There is no WordPiece tokenizer yet, so BERT takes
-token ids.
+(no `config.json` is written). `forward` takes token ids; `Tokenizer` reads BERT's
+WordPiece `tokenizer.json`. `[]` for `types` and `keep` means one segment and no
+padding.
 
 ## Parameters and optimizers
 
@@ -127,8 +101,16 @@ let _norm = heme.clip_grad_norm(mut gradients, 1.0)
 optimizer.step(mut params, gradients.view_of())
 ```
 
-Also `Sgd`, `cosine_lr`, and the layers `Linear`, `LayerNorm`, `Attention`,
-`Block`, `attend`.
+Also `Sgd`, `cosine_lr`, and `Muon`, which follows `torch.optim.Muon`: weight
+matrices get orthogonalised momentum; vectors and embedding tables (`wte`, `wpe`,
+`embed` in the name) get AdamW.
+
+```blood
+let opt = heme.Muon.new(model.params, 0.002)
+opt.step(mut model.params, grads.view_of())
+```
+
+Fine-tuning and LoRA have their own [page](training.md#library).
 
 ## Language models
 
@@ -138,7 +120,7 @@ let tokenizer = heme.Tokenizer.load("path/to/model/tokenizer.json")?
 let prompt = tokenizer.encode("Hello")
 let rng = heme.Rng.new(1)
 let out = model.generate(prompt.view_of(), 50, .{ temperature: 0.8, top_k: 40 }, mut rng)
-let text = tokenizer.decode(out.view_of())
+let text = tokenizer.decode_text(out.view_of())   // decode keeps special tokens
 heme.save_model("copy", model)?
 ```
 
@@ -157,6 +139,15 @@ match model {
 
 `Gpt.new` and `Llama.new` make randomly initialised models.
 
+For chat, render the conversation with the model's template and encode it with
+`encode_raw` ([which templates](formats.md#chat-templates)):
+
+```blood
+let template = heme.ChatTemplate.from_config(config_text)?   // tokenizer_config.json
+let messages: Vec<heme.ChatMessage> = [heme.ChatMessage { role: "user", content: "Hi" }]
+let ids = tokenizer.encode_raw(template.render(messages.view_of(), true)?)
+```
+
 ## Fast generation
 
 `Engine` compiles a model for inference. It takes the weights, so memory is not
@@ -173,6 +164,9 @@ let _ = engine.generate(mut session, 100, .{ temperature: 0.8, top_p: 0.9 }, sto
 // Many prompts in shared forward passes (continuous batching):
 let done = engine.generate_batch(prompts.view_of(), 100, 8, .{}, stop.view_of(), mut rng)
 ```
+
+`engine.generate_speculative`, with the same arguments as `generate`, guesses
+tokens from earlier repeats in the text and checks several per pass.
 
 A `Session` keeps its keys and values: push more tokens and only those are
 computed. `fork` branches it, `truncate` rewinds it to reuse a prefix.
@@ -193,7 +187,7 @@ df.to_datetime("when")?                       // text to timestamps
 let daily = df.resample("when", .Day { n: 1 }, ["units"], [.Sum])?
 let smooth = df.rolling("price", 7, .Mean, 7)?
 let wide = df.pivot_table("city", "kind", "units", .Sum)?
-let all = heme.frame.concat([df, more])?
+let all = heme.frame.concat([df.head(df.rows()), more])?   // concat takes its frames
 df.fillna("price", 0.0)?
 let complete = df.dropna([])?
 let summary = df.describe_all()?
@@ -225,14 +219,3 @@ let out = model.run([heme.onnx.Value.from_floats(input)])?
 The separate `heme_gpu` package (Windows) offers `OpenCl.open()?.matmul(a, b)?`
 and the same for `Cuda`. A package using it needs `allow_ffi: true` on the
 dependency. See [`gpu-check/`](../gpu-check).
-
-## Muon
-
-`Muon.new(params, lr)` is a drop-in for `AdamW` that often reaches a given loss
-in fewer steps. Weight matrices get orthogonalised momentum; vectors and
-embedding tables (`wte`, `wpe`, `embed` in the name) get AdamW.
-
-```blood
-let opt = heme.Muon.new(model.params, 0.002)
-opt.step(mut model.params, grads.view_of())
-```

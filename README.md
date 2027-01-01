@@ -13,65 +13,70 @@ tokenizers, a DataFrame and linear algebra. No Python needed at run time.
 
 ## Install
 
-You need [Blood 0.0.28](https://github.com/anomalyco/blood) and Clang
-([details](docs/getting-started.md)).
+You need [Blood 0.0.28](https://github.com/anomalyco/blood) and Clang, on x86-64
+with AVX2, Linux or Windows ([details](docs/getting-started.md)).
 
 ```sh
 git clone https://github.com/useCallback/heme
 cd heme
 ./scripts/install.sh          # Windows PowerShell: .\scripts\install.ps1
-heme help
 ```
 
-To use the library in your own Blood package:
+This installs `heme` to `~/.local/bin` (`%LOCALAPPDATA%\heme\bin` on Windows);
+put that directory on your `PATH`.
+
+## Quick start
+
+Everything here runs from one text file, with no downloads. A few hundred
+kilobytes of text gives the most interesting result.
 
 ```sh
-blood pkg add github:useCallback/heme@v0.1.0 --path heme --caps Scheduler,Fs
-```
-
-Blood gives a fetched package no host access unless you grant it: `Scheduler` is
-for threads, `Fs` for loading and saving files. Leave one out if you do not use
-that part.
-
-## Use
-
-Train a small model on any text file, then continue a prompt:
-
-```sh
-heme train notes.txt my-model 500     # run it again to train further
+heme train notes.txt my-model 500          # run it again to train further
 heme generate my-model "Once upon" 100
+
+# LoRA fine-tuning; data.jsonl holds {"prompt": "...", "completion": "..."} lines
+heme finetune my-model data.jsonl my-adapter --lora 8 --merge
+heme generate my-adapter/merged "Once upon" 100
+
+heme serve my-model 8080                   # OpenAI-compatible API on 127.0.0.1
+curl http://127.0.0.1:8080/v1/completions -d '{"prompt": "Once upon", "max_tokens": 32}'
 ```
 
-`generate` also runs GPT-2, LLaMA, Mistral and Qwen2 model directories from
-Hugging Face. Byte-level BPE, WordPiece, Unigram and Metaspace tokenizers are
-read ([which ones are verified](docs/formats.md)).
+`generate`, `finetune` and `serve` also take GPT-2, LLaMA, Mistral and Qwen2
+model directories from Hugging Face, within
+[these limits](docs/formats.md#model-directories).
+See [fine-tuning](docs/training.md), [serving](docs/serving.md) and
+[all commands](docs/cli.md).
+
+## Use as a library
+
+In your own Blood package (`blood new my-app`):
 
 ```sh
-heme serve path/to/model 8080 --int8          # OpenAI-compatible API
-heme finetune path/to/model data.txt out --lora 8
+blood pkg add github:useCallback/heme --branch main --path heme --caps Scheduler,Fs
 ```
 
-```sh
-heme info model.safetensors
-heme convert pytorch_model.bin model.safetensors
-heme export my-model model.onnx
-```
+The tag `v0.1.0` is the first release and lacks much of what is described here
+(see the [changelog](CHANGELOG.md)), hence `--branch main`. Blood gives a fetched
+package no host access unless you grant it: `Scheduler` is for threads, `Fs` for
+loading and saving files.
 
-From Blood ([full example](examples/autograd.blood)):
+One training step ([runnable example](examples/autograd.blood)):
 
 ```blood
-let g = heme.Graph.new()
+g.reset()                              // reuse the last step's buffers
 let vars = params.bind(mut g)
 let inputs = g.input(x.dup())
 let targets = g.input(y.dup())
-let scaled = g.matmul(inputs, vars[w])
-let predicted = g.add(scaled, vars[b])
-let difference = g.sub(predicted, targets)
-let squared = g.mul(difference, difference)
-let loss = g.mean(squared)
+let predicted = g.matmul(inputs, vars[w])
+let loss = g.mse(predicted, targets)
 g.backward(loss)
-optimizer.step(mut params, g.grads_of(vars.view_of()).view_of())
+let grads = g.grads_of(vars.view_of())
+optimizer.step(mut params, grads.view_of())
 ```
+
+Next: [build your own model](docs/custom-model.md) or browse the
+[library guide](docs/library.md).
 
 ## What is there
 
@@ -84,7 +89,7 @@ optimizer.step(mut params, g.grads_of(vars.view_of()).view_of())
 | Training | AdamW, Muon, SGD, RMSprop, Adagrad; schedules, checkpoints, fine-tuning, LoRA (PEFT format), data loader |
 | Files | safetensors (sharded too), npy/npz, PyTorch `.pt`, GGUF (with llama.cpp K-quantized LLaMA and Qwen2 models), ONNX |
 | Tokenizer | byte-level BPE (also training), WordPiece, Unigram, Metaspace; common chat templates |
-| Generation | KV cache, int8 weights, continuous batching, prefix reuse, top-k / top-p / min-p, completion and chat server |
+| Generation | KV cache, int8 weights, continuous batching, prefix reuse, speculative decoding, top-k / top-p / min-p, completion and chat server |
 | Reinforcement learning | REINFORCE, DQN, PPO; cart-pole and grid world |
 | Data | CSV DataFrame: filter, sort, group-by, merge, pivot, concat, missing values, datetimes, resample, rolling windows |
 | Maths | solve, inverse, Cholesky, SVD, QR, eigenvalues, pseudo-inverse, least squares, statistics, FFT |
@@ -132,20 +137,15 @@ Heme has not been compared with llama.cpp or vLLM.
 
 ## Documentation
 
-- [Getting started](docs/getting-started.md)
-- [Command line](docs/cli.md)
-- [Library guide](docs/library.md)
-- [Model and file formats](docs/formats.md)
-- [Architecture](docs/architecture.md)
-- [Testing](docs/testing.md)
-- [Roadmap and limitations](docs/roadmap.md)
-- [Contributing](CONTRIBUTING.md)
+Start at the [documentation index](docs/README.md). Contributions:
+[CONTRIBUTING.md](CONTRIBUTING.md); security: [SECURITY.md](SECURITY.md).
 
 ## For coding agents
 
 [`AGENTS.md`](AGENTS.md) covers working in this repository. Two skills ship in
 [`skills/`](skills): `heme` (using the library) and `heme-dev` (changing it).
-Copy them where your agent looks, for example `cp -r skills/* .claude/skills/`.
+Copy them where your agent looks, for example
+`mkdir -p .claude/skills && cp -r skills/* .claude/skills/`.
 [`llms.txt`](llms.txt) indexes the docs.
 
 ## License

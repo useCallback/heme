@@ -8,6 +8,7 @@
 | `heme generate <model dir> <prompt> [tokens]` | Continue a prompt (default 100 tokens; temperature 0.8, top-k 40). Options below. |
 | `heme info <file or model dir>` | List tensor names, shapes and the parameter count. |
 | `heme convert <file or model dir> <out>` | Rewrite weights in the format of `<out>`'s extension. |
+| `heme serve <model dir> [port] [--int8]` | OpenAI-compatible server on 127.0.0.1 ([serving.md](serving.md)). |
 | `heme export <model dir> <out.onnx>` | Export a GPT-2 model: `input_ids [1, context]` to logits. |
 | `heme version`, `heme help` | |
 
@@ -31,7 +32,8 @@ Exit status: 0 success, 1 failure, 2 wrong usage.
 | `--temperature T` | 0 picks the most likely token every time. |
 | `--top-k N`, `--top-p P`, `--min-p P` | Limit which tokens can be drawn. |
 | `--repeat-penalty R` | Above 1.0, discourages repeats. |
-| `--seed N` | Same seed, same text. |
+| `--seed N` | Same seed, same text (default 11). |
+| `--speculate` | Speculative decoding by prompt lookup, see below. |
 
 Generation stops at the model's end-of-sequence token or its context length.
 
@@ -41,20 +43,7 @@ repeats itself, and costs a little when it does not.
 
 ## Server
 
-```sh
-heme serve path/to/model 8080 --int8
-curl http://127.0.0.1:8080/v1/completions \
-  -d '{"prompt": "Once upon a time", "max_tokens": 64, "temperature": 0.8}'
-```
-
-`/v1/completions` and `/v1/chat/completions` (with `stream`), `/v1/models` and `/health` follow the OpenAI
-shape. Up to 8 requests share each forward pass and the rest wait; a prompt
-reuses the cache of the longest matching earlier one. Sampling fields:
-`temperature`, `top_k`, `top_p`, `min_p`, `repetition_penalty`, `seed`.
-
-It listens on 127.0.0.1 only and has no authentication or TLS. Put a reverse
-proxy in front of it before exposing it. Chat needs a model whose template Heme
-recognises ([which ones](formats.md#chat-templates)).
+`heme serve <model dir> [port] [--int8]`: see [serving.md](serving.md).
 
 ## Converting
 

@@ -43,6 +43,8 @@ heme train some-text.txt my-model 300
 heme generate my-model "The " 60
 ```
 
+Then try [fine-tuning](training.md) and [serving](serving.md).
+
 `train` needs at least 66 tokens of text; a few hundred kilobytes gives more
 interesting results. The model is small (4 layers, width 128, context 64), so
 expect text with the flavour of your input rather than sense.
@@ -61,6 +63,8 @@ tokenizer = PreTrainedTokenizerFast(tokenizer_file="my-model/tokenizer.json")
 blood run heme_examples.autograd.main    # fit a line with autograd and SGD
 blood run heme_examples.dataframe.main   # CSV, group-by, sort, to tensor
 blood run heme_examples.char_gpt.main    # train a character-level GPT
+blood run heme_examples.models.main        # a CNN and an LSTM
+blood run heme_examples.rl.main          # PPO on the cart-pole
 ```
 
 ## Troubleshooting

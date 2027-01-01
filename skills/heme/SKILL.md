@@ -1,29 +1,38 @@
 ---
 name: heme
-description: Use the Heme machine learning library or `heme` command (Blood language). Use when training or running a language model in Blood, converting model files (safetensors, .pt, GGUF, npz, ONNX), tokenizing, or doing tensor, autograd, DataFrame or linear algebra work with Heme.
+description: Use the Heme machine learning library or `heme` command (Blood language). Use when training, fine-tuning (LoRA), running or serving a language model with Heme, building a neural network in Blood, converting model files (safetensors, .pt, GGUF, npz, ONNX), or doing tokenizer, tensor, autograd, reinforcement learning, DataFrame or linear algebra work with Heme.
 ---
 
 # Using Heme
 
+Paths below are in the Heme repository (https://github.com/useCallback/heme).
+Check `docs/roadmap.md` before promising a feature.
+
 ## Command
 
 ```sh
-heme train text.txt model-dir 500     # resumes if model-dir holds a model
-heme generate model-dir "prompt" 100  # GPT-2, LLaMA, Mistral, Qwen2
+heme train text.txt model-dir 500        # resumes if model-dir holds a model
+heme finetune model-dir data.jsonl out --lora 8 --merge   # without --lora: all weights
+heme merge model-dir adapter-dir out     # adapter into its base model
+heme generate model-dir "prompt" 100     # --int8 --speculate --temperature 0
+heme serve model-dir 8080 --int8         # OpenAI-style API on 127.0.0.1, no auth
 heme info <file|dir>
-heme convert <file|dir> out.safetensors   # or .pt .gguf .npz
-heme export model-dir out.onnx            # GPT-2 only
+heme convert <file|dir> out.safetensors  # or .pt .gguf .npz
+heme export model-dir out.onnx           # GPT-2 only
 ```
+
+Models are Hugging Face directories: GPT-2, LLaMA, Mistral, Qwen2. `generate` and
+`serve` do not load LoRA adapters: merge first. Install with
+`scripts/install.sh` or `scripts\install.ps1`.
 
 ## Library
 
 ```sh
-blood pkg add github:useCallback/heme@v0.1.0 --path heme --caps Scheduler,Fs
+blood pkg add github:useCallback/heme --branch main --path heme --caps Scheduler,Fs
 ```
 
-Blood gives a fetched package no host access unless you grant it: `Scheduler` is
-for threads, `Fs` for loading and saving files. Leave one out if you do not use
-that part.
+`--caps` grants the fetched package threads (`Scheduler`) and files (`Fs`). The
+`v0.1.0` tag predates most features listed here.
 
 Fit a model (complete program):
 
@@ -34,8 +43,9 @@ fn run() needs { std.tasks.Tasks, std.sys.Stdio } fails { std.sys.IoError } {
     let params = heme.Params.new()
     let w = params.add("w", heme.Tensor.zeros([1, 1]))
     let optimizer = heme.Sgd.new(params, 0.05, 0.9)
+    let g = heme.Graph.new()
     for _step in 0..200u64 {
-        let g = heme.Graph.new()
+        g.reset()
         let vars = params.bind(mut g)
         let x = g.input(heme.Tensor.from_vec([2, 1], [1.0f32, 2.0].to_vec()))
         let y = g.input(heme.Tensor.from_vec([2, 1], [2.0f32, 4.0].to_vec()))
@@ -56,15 +66,27 @@ pub fn main() needs { std.sys.Stdio } fails { std.sys.IoError } {
 }
 ```
 
-Full surface: `docs/library.md` in the repository, or `blood show heme.<name>`.
+Blood is not Rust. Run `blood guide` and `blood guide traps` before writing it,
+and `blood check` after.
+
+- `mut` / `move` are written at call sites too; `.dup()` copies a tensor.
+- No `as`, no imports: `.to_f32()`, `.to_u64()`, full paths for `std`.
+- Handle failures with `?` or `catch`, and list them in `fails { .. }`.
+- Most graph ops and layers need `std.tasks.Tasks`: declare it in `needs` and
+  provide `std.tasks.PoolTasks` in `main`.
+- In a loop, keep one `Graph` and call `g.reset()` per step.
+- Some calls take ownership (`heme.frame.concat`, `Trainer.adapters`,
+  `Engine.new`).
+- `test`, `region` and `recur` are keywords.
+
+Where to look: `docs/custom-model.md` (layers, training), `docs/training.md`
+(LoRA, RL), `docs/serving.md`, `docs/library.md`; or `blood show heme.<name>`.
 
 ## Limits to tell the user about
 
-- CPU training only; GPU does matrix multiply only; CUDA is untested.
+- CPU training only; GPU does matrix multiply only; CUDA has never run.
 - Slower than PyTorch.
-- f32 only; a model needs about 4 bytes per parameter, more while generating.
-- Tokenizers: see docs/formats.md for the families and chat templates verified;
-  others are refused.
+- f32 in memory (int8 only for generation).
+- Tokenizers and chat templates: only those in `docs/formats.md`; others are
+  refused.
 - LLaMA rotary scaling (Llama 3.1+) and sliding windows are refused.
-
-Check `docs/roadmap.md` before promising a feature.

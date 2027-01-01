@@ -1,5 +1,22 @@
 # Training
 
+## LoRA in four steps
+
+1. Get a model directory: a Hugging Face GPT-2, LLaMA, Mistral or Qwen2 one, or
+   one made by `heme train`.
+2. Write `data.jsonl`, one example per line:
+
+   ```json
+   {"prompt": "Q: What is Heme?\nA:", "completion": " A library."}
+   ```
+
+3. Train the adapter:
+   `heme finetune my-model data.jsonl my-adapter --lora 8 --steps 200`
+4. `generate` and `serve` do not load adapters, so merge first:
+   `heme merge my-model my-adapter my-merged` (or pass `--merge` in step 3).
+
+Leave out `--lora` to train every weight.
+
 ## Command
 
 ```sh
@@ -9,7 +26,7 @@ heme merge <model dir> <adapter dir> <out dir>          # adapter into the model
 ```
 
 The model directory is a Hugging Face one (GPT-2, LLaMA, Mistral, Qwen2) with a
-`tokenizer.json` that Heme can read (byte-level BPE).
+`tokenizer.json` that [Heme can read](formats.md#tokenizers).
 
 Data ending in `.jsonl` holds one example per line, either `{"text": "..."}` or
 `{"prompt": "...", "completion": "..."}`; only the completion is learned, and the
@@ -59,6 +76,22 @@ A full fine-tuning checkpoint is three times the size of the weights.
 `Trainer.full` and `Trainer.adapters` take a loaded model and a `TrainConfig`;
 `train_step` takes a `Dataset`; `into_model` returns the result with any adapters
 merged. The pieces work on their own:
+
+```blood
+let model = heme.load_model("model")?
+let tokenizer = heme.Tokenizer.load("model/tokenizer.json")?
+let text = std.sys.decode_utf8_lossy(std.sys.Fs.read("data.jsonl")?)
+let data = heme.Dataset.from_jsonl(text, tokenizer, 128, .None)?   // .Some(eos) to append it
+let targets = heme.default_lora_targets(model)
+let trainer = heme.Trainer.adapters(move model, heme.LoraConfig { rank: 8, alpha: 8.0, targets },
+    heme.TrainConfig { steps: 100, lr: 0.001 })?
+while trainer.step < 100 {
+    let loss = trainer.train_step(data)
+}
+if trainer.lora is .Some(lora) { lora.save(trainer.weights, "adapter", "model")? }
+heme.save_model("merged", trainer.into_model())?   // writes config.json and weights, not the tokenizer
+```
+
 
 | | |
 |---|---|

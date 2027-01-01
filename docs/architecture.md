@@ -19,7 +19,7 @@ autograd/  Graph (the tape) and backward
 nn/        Params, layers: attention, encoder, convolution, recurrent
 models/    GPT-2, LLaMA, BERT, ViT, CNN, KV cache, generation, checkpoints
 infer/     the inference engine: fused attention, int8, batching, sampling
-optim/     AdamW, SGD, clipping, schedules
+optim/     AdamW, Muon, SGD, clipping, schedules
 train/     fine-tuning, LoRA, checkpoints, batches, more optimizers
 rl/        environments, REINFORCE, DQN, PPO
 io/        safetensors, npy, pickle/zip, GGUF, protobuf
@@ -34,6 +34,8 @@ tests/     tests
 
 - **The tape is an arena.** `Graph` keeps values, ops and gradients in vectors;
   `Var` is an index. No reference counting, and backward is one reverse loop.
+- **Buffers are reused.** `Graph.reset` keeps the last step's allocations, and
+  attention is one fused operation.
 - **One dtype.** f32 everywhere keeps every kernel single. Loaders convert.
 - **Hugging Face names and layouts.** Parameters are named as in Transformers, so
   checkpoints load without a mapping table. GPT-2 linear weights are `[in, out]`

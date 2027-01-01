@@ -1,12 +1,28 @@
 [build-system]
-requires = ["setuptools>=61"]
+requires = ["setuptools>=77"]
 build-backend = "setuptools.build_meta"
 
 [project]
 name = "heme"
 version = "0.1.0"
 description = "Python binding for the Heme machine learning library (ctypes)"
-requires-python = ">=3.8"
+readme = "README.md"
+license = "MIT"
+authors = [{ name = "Heme contributors" }]
+requires-python = ">=3.9"
+classifiers = [
+    "Development Status :: 3 - Alpha",
+    "Programming Language :: Python :: 3",
+    "Topic :: Scientific/Engineering :: Artificial Intelligence",
+]
+
+[project.urls]
+Repository = "https://github.com/useCallback/heme"
+Documentation = "https://github.com/useCallback/heme/blob/main/docs/bindings.md"
+Issues = "https://github.com/useCallback/heme/issues"
 
 [tool.setuptools]
 packages = ["heme"]
+
+[tool.setuptools.package-data]
+heme = ["*.so", "*.dll", "*.dylib"]

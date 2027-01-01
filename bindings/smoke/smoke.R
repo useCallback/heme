@@ -1,0 +1,10 @@
+# Smoke test of an installed package: Rscript smoke.R <model dir>.
+library(heme)
+stopifnot(!nzchar(Sys.getenv("HEME_LIB")), nzchar(heme:::.bundled_library()))
+m <- heme_model(commandArgs(trailingOnly = TRUE)[1])
+ids <- heme_encode(m, "the model")
+stopifnot(heme_decode(m, ids) == "the model")
+stopifnot(length(heme_logits(m, ids)) == heme_model_info(m)[["vocab"]])
+stopifnot(nzchar(heme_generate(m, "The ", 8)))
+heme_close(m)
+cat("ok\n")

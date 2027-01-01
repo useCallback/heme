@@ -1,0 +1,13 @@
+# Filled by package.sh
+/python/heme/*.so
+/python/heme/*.dll
+/python/heme/*.dylib
+/python/LICENSE
+/python/dist/
+/python/*.egg-info/
+/node/prebuilds/
+/node/LICENSE
+/csharp/Heme/runtimes/
+/r/heme/inst/
+**/bin/
+**/obj/

@@ -7,7 +7,22 @@
   else "libheme_c.so"
 }
 
-heme_load_library <- function(path = Sys.getenv("HEME_LIB", .library_name())) {
+# The library shipped in a release tarball, or "" in a source checkout.
+.bundled_library <- function() {
+  os <- if (.Platform$OS.type == "windows") "windows" else tolower(Sys.info()[["sysname"]])
+  cpu <- R.version$arch
+  if (cpu == "aarch64" && os == "darwin") cpu <- "arm64"
+  system.file("lib", paste0(os, "-", cpu), .library_name(), package = "heme")
+}
+
+.default_library <- function() {
+  path <- Sys.getenv("HEME_LIB")
+  if (nzchar(path)) return(path)
+  path <- .bundled_library()
+  if (nzchar(path)) path else .library_name()
+}
+
+heme_load_library <- function(path = .default_library()) {
   invisible(.Call(C_load, path.expand(path)))
 }
 

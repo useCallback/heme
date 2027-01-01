@@ -10,11 +10,77 @@
 | C# | `bindings/csharp` | tested in Linux CI with .NET 8 |
 | R | `bindings/r/heme` | tested in Linux CI |
 
-Nothing here has run on macOS.
+The table is about the bindings' full tests. The release packages are also
+installed and smoke-tested on Linux x86-64 and arm64, Windows x86-64 and macOS
+arm64.
 
-## In Python
+## Install a released package
 
-After building the library (below):
+No Blood needed. Releases after 0.1.0 attach these packages, each with the
+native library inside. Replace `X.Y.Z` with a version from the
+[releases page](https://github.com/useCallback/heme/releases).
+
+```sh
+BASE=https://github.com/useCallback/heme/releases/download/vX.Y.Z
+```
+
+**Python** 3.9 or later. Pick the wheel for your system:
+
+```sh
+pip install $BASE/heme-X.Y.Z-py3-none-manylinux_2_28_x86_64.whl    # Linux x86-64
+pip install $BASE/heme-X.Y.Z-py3-none-manylinux_2_28_aarch64.whl   # Linux arm64
+pip install $BASE/heme-X.Y.Z-py3-none-win_amd64.whl                # Windows x86-64
+```
+
+```sh
+pip install $BASE/heme-X.Y.Z-py3-none-macosx_12_0_arm64.whl       # macOS, Apple silicon
+```
+
+**Node.js** 18 or later. One tarball serves all platforms:
+
+```sh
+npm install $BASE/heme-X.Y.Z.tgz
+```
+
+npm also fetches `koffi` from the npm registry. Browsers are not supported: this
+is a native library, and the C ABI does not build for WebAssembly
+([below](#webassembly-and-browsers)).
+
+**.NET** 8 (the package targets `netstandard2.0`). NuGet cannot install from a
+URL, so download the file into a folder and use that as a source:
+
+```sh
+curl -L --create-dirs -o packages/Heme.X.Y.Z.nupkg $BASE/Heme.X.Y.Z.nupkg
+dotnet add package Heme --version X.Y.Z --source "$PWD/packages"
+```
+
+.NET Framework has not been tried with the package.
+
+**R** 4.0 or later, with a C compiler (Rtools on Windows): the tarball is a
+source package that compiles a small glue file and carries the libraries.
+
+```r
+install.packages("jsonlite")
+install.packages("https://github.com/useCallback/heme/releases/download/vX.Y.Z/heme_X.Y.Z.tar.gz",
+                 repos = NULL, type = "source")
+```
+
+`SHA256SUMS.txt` in the release has the checksum of every file.
+
+### Requirements
+
+| Platform | Needs |
+|---|---|
+| Linux x86-64 | glibc 2.28 or later; a CPU with AVX2 (`x86-64-v3`) |
+| Linux arm64 | glibc 2.28 or later |
+| Windows x86-64 | a CPU with AVX2; the Microsoft Visual C++ runtime (`VCRUNTIME140.dll`) |
+| macOS arm64 | Apple silicon, macOS 12 or later (built on 15, not tried on older) |
+
+There are no packages for Intel Macs, Windows on ARM or musl Linux (Alpine).
+On an x86-64 CPU without AVX2 the process dies with an illegal instruction; build
+from source with `BLOOD_CPU=generic` instead. The libraries are CPU only.
+
+### In Python
 
 ```python
 import heme
@@ -23,9 +89,7 @@ with heme.Model("path/to/model") as m:
     print(m.generate("The ", max_tokens=20, temperature=0.8, top_k=40))
 ```
 
-Set `PYTHONPATH` to `bindings/python` or `pip install ./bindings/python`. Outside
-a repository checkout, set `HEME_LIB` to the built library. Failures raise
-`heme.HemeError`.
+Failures raise `heme.HemeError`. `HEME_LIB` overrides the packaged library.
 
 ## Build
 
@@ -38,6 +102,10 @@ blood build heme_capi --emit cdylib -o build/heme_c.dll       # Windows
 Look for `ok: built`: a failed build leaves the old library. After changing an
 export, add `--emit-header capi/heme.h` and commit the header.
 
+From a checkout, Python and Node find `build/` by themselves (`pip install -e
+bindings/python`, or set `PYTHONPATH` to `bindings/python`); elsewhere set
+`HEME_LIB`.
+
 Test with a tiny model:
 
 ```sh
@@ -46,6 +114,57 @@ build/heme train README.md build/tiny 20
 python bindings/python/tests/test_heme.py build/tiny
 (cd bindings/node && npm install && HEME_MODEL=../../build/tiny npm test)
 ```
+
+## Releasing the packages
+
+`.github/workflows/release.yml` builds the library on each platform (Linux inside
+`manylinux_2_28`), packs it with `bindings/package.sh`, then installs every
+package on a clean runner or container with `bindings/smoke/run.sh`. A `vX.Y.Z`
+tag (no suffix) sets the package versions and publishes the GitHub
+release only if all of that passes. A dry run builds and tests without
+publishing:
+
+```sh
+gh workflow run release.yml --ref <branch>
+```
+
+### Publishing to registries
+
+Off by default. The names `heme` (PyPI, npm) and `Heme` (NuGet) were unclaimed
+on 2027-01-01; that reserves nothing. Each registry is turned on separately, and
+runs only for a tag, after the GitHub release.
+
+Set these under the repository's Settings. Variables and secrets are under
+*Secrets and variables → Actions*; environments are under *Environments*. The
+jobs use environments named `pypi`, `npm` and `nuget`: create them first, and add
+required reviewers to them to approve each publish by hand.
+
+**PyPI** (trusted publishing, no secret):
+
+1. On pypi.org, *Your account → Publishing → Add a new pending publisher*:
+   project `heme`, owner `useCallback`, repository `heme`, workflow
+   `release.yml`, environment `pypi`.
+2. Add the repository variable `PUBLISH_PYPI` = `true`.
+
+**npm:**
+
+1. On npmjs.com create a granular access token that may publish packages (for the
+   first release it cannot be limited to `heme`, which does not exist yet), and
+   that bypasses two-factor authentication.
+2. Add it as the secret `NPM_TOKEN` in the `npm` environment.
+3. Add the repository variable `PUBLISH_NPM` = `true`.
+
+Check npm's current token lifetime limits: the token will need renewing. Once the
+package exists, npm's trusted publishing can replace it.
+
+**NuGet:**
+
+1. On nuget.org create an API key with the *Push* scope and glob `Heme`.
+2. Add it as the secret `NUGET_API_KEY` in the `nuget` environment.
+3. Add the repository variable `PUBLISH_NUGET` = `true`.
+
+A published version cannot be replaced on any of the three. R is not published
+to CRAN.
 
 ## What is exposed
 

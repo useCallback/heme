@@ -33,6 +33,20 @@ pub fn PolicyNet.forward(m: PolicyNet, mut g: Graph, vars: [Var], x: Var) -> Var
     y
 }
 
+/// Copies another network's weights into this one.
+pub fn PolicyNet.copy_from(mut m: PolicyNet, source: PolicyNet) {
+    for i in 0..source.params.tensors.len() { m.params.tensors[i] = source.params.tensors[i].dup() }
+}
+
+/// Moves the weights a fraction `tau` of the way to another network's.
+pub fn PolicyNet.follow(mut m: PolicyNet, source: PolicyNet, tau: f32) {
+    for i in 0..source.params.tensors.len() {
+        for k in 0..source.params.tensors[i].len() {
+            m.params.tensors[i].data[k] += tau * (source.params.tensors[i].data[k] - m.params.tensors[i].data[k])
+        }
+    }
+}
+
 /// The outputs for rows of `width` observations, without gradients.
 pub fn PolicyNet.predict(m: PolicyNet, states: [f32], width: u64) -> Tensor needs { std.tasks.Tasks } {
     let g = Graph.new()
@@ -78,4 +92,54 @@ pub fn greedy_episode<E: Environment>(net: PolicyNet, mut env: E, mut rng: Rng) 
         if terminated || truncated { break }
     }
     total
+}
+
+/// `weight * sum(p ln p)` over all rows of log probabilities: adding it to a
+/// loss rewards entropy.
+pub fn negative_entropy(mut g: Graph, log_probs: Var, weight: f32) -> Var needs { std.tasks.Tasks } {
+    let probabilities = g.exp(log_probs)
+    let products = g.mul(probabilities, log_probs)
+    let summed = g.sum(products)
+    g.scale(summed, weight)
+}
+
+/// One step on `-mean(weight * log pi(action))` with an entropy bonus.
+pub fn policy_gradient_step(mut policy: PolicyNet, mut optimizer: Optimizer, states: [f32], actions: [u64],
+    move weights: Vec<f32>, entropy_weight: f32) needs { std.tasks.Tasks } {
+    let rows = actions.len()
+    let g = Graph.new()
+    let vars = policy.params.bind(mut g)
+    let x = g.input(Tensor.from_vec([rows, states.len() / rows], states.to_vec()))
+    let logits = policy.forward(mut g, vars.view_of(), x)
+    let log_probs = g.log_softmax(logits)
+    let picked = chosen(mut g, log_probs, actions)
+    let weight = g.input(column(move weights))
+    let weighted = g.mul(picked, weight)
+    let mean = g.mean(weighted)
+    let gain = g.scale(mean, -1.0)
+    let spread = negative_entropy(mut g, log_probs, entropy_weight / rows.to_f32())
+    let loss = g.add(gain, spread)
+    apply_gradients(mut g, loss, vars.view_of(), mut policy.params, mut optimizer, 0.5)
+}
+
+/// One step on the mean squared error between the network's single output and `goals`.
+pub fn fit_values(mut net: PolicyNet, mut optimizer: Optimizer, states: [f32], move goals: Vec<f32>)
+    needs { std.tasks.Tasks } {
+    let rows = goals.len()
+    let g = Graph.new()
+    let vars = net.params.bind(mut g)
+    let x = g.input(Tensor.from_vec([rows, states.len() / rows], states.to_vec()))
+    let out = net.forward(mut g, vars.view_of(), x)
+    let goal = g.input(column(move goals))
+    let loss = g.mse(out, goal)
+    apply_gradients(mut g, loss, vars.view_of(), mut net.params, mut optimizer, 0.5)
+}
+
+/// Backpropagates `loss`, clips the gradients of `vars` to `max_norm` and steps.
+pub fn apply_gradients(mut g: Graph, loss: Var, vars: [Var], mut params: Params, mut optimizer: Optimizer,
+    max_norm: f32) needs { std.tasks.Tasks } {
+    g.backward(loss)
+    let grads = g.grads_of(vars)
+    let _ = clip_grad_norm(mut grads, max_norm)
+    optimizer.step(mut params, grads.view_of())
 }

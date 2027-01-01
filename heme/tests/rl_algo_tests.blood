@@ -1,0 +1,129 @@
+namespace heme
+
+test "n-step returns cover up to n rewards and stop at the end" {
+    let buffer = ReplayBuffer.new(8, 1)
+    let held = NStep.new(3, 0.5)
+    for i in 0..4u64 {
+        let last = i == 3
+        let t = Transition { state: [i.to_f32() + 1.0], reward: 1.0, terminated: last, truncated: false }
+        held.push(mut buffer, [i.to_f32()], 0, t)
+    }
+    // Step 0 saw rewards 0..2 and lands in state 3; the rest end with the episode.
+    assert buffer.len() == 4
+    assert buffer.rewards[0] == 1.75 && buffer.spans[0] == 3 && buffer.next_states[0] == 3.0 && !buffer.terminated[0]
+    assert buffer.rewards[1] == 1.75 && buffer.spans[1] == 3 && buffer.terminated[1]
+    assert buffer.rewards[3] == 1.0 && buffer.spans[3] == 1 && held.states.len() == 0
+}
+
+test "the sum tree draws in proportion to its values" {
+    let tree = SumTree.new(5)
+    let values: [f64; 5] = [1.0, 0.0, 3.0, 2.0, 4.0]
+    for i in 0..5u64 { tree.set(i, values[i]) }
+    tree.set(0, 2.0)
+    assert tree.total() == 11.0
+    let sums: [f64; 5] = [2.0, 2.0, 5.0, 7.0, 11.0]
+    for step in 0..110u64 {
+        let mass = step.to_f64() * 0.1
+        let expected: u64 = 0
+        while mass >= sums[expected] { expected += 1 }
+        assert tree.find(mass) == expected
+    }
+}
+
+test "double DQN chooses with one network and values with the other" {
+    let online: [f32; 2] = [1.0, 5.0]
+    let target: [f32; 2] = [9.0, 2.0]
+    let plain = q_targets([1.0], [2], [false], online, target, 2, 0.5, false)
+    let double = q_targets([1.0], [2], [false], online, target, 2, 0.5, true)
+    assert plain[0] == 3.25 && double[0] == 1.5
+    assert q_targets([1.0], [1], [true], online, target, 2, 0.5, true)[0] == 1.0
+}
+
+test "V-trace with the actor's own policy gives lambda-one returns" {
+    let rewards: [f32; 4] = [1.0, 0.0, 2.0, 1.0]
+    let values: [f32; 4] = [0.5, 1.0, -1.0, 0.25]
+    let next: [f32; 4] = [1.0, -1.0, 3.0, 2.0]
+    let terminated: [bool; 4] = [false, false, false, true]
+    let ended: [bool; 4] = [false, false, true, true]
+    let same = vtrace(rewards, values, next, [0.0, 0.0, 0.0, 0.0], terminated, ended, 0.9, 1.0, 1.0)
+    let gae = advantages(rewards, values, next, terminated, ended, 0.9, 1.0)
+    for i in 0..4u64 { assert (same.targets[i] - values[i] - gae[i]).abs() < 0.00001 }
+    // By hand: step 2 bootstraps 3, step 1 is 0 + 0.9 * 4.7, step 0 is 1 + 0.9 * 4.23.
+    assert (same.targets[2] - 4.7).abs() < 0.00001 && (same.targets[0] - 4.807).abs() < 0.00001
+    // A ratio of 2 is clipped to 1; a ratio of 0.5 halves the correction.
+    let more = vtrace([1.0], [0.0], [0.0], [0.6931472], [true], [true], 0.9, 1.0, 1.0)
+    let less = vtrace([1.0], [0.0], [0.0], [-0.6931472], [true], [true], 0.9, 1.0, 1.0)
+    assert more.targets[0] == 1.0 && (less.targets[0] - 0.5).abs() < 0.00001
+}
+
+test "the squashed Gaussian density matches the change of variables" {
+    let (action, log_prob) = squashed_gaussian(0.3, -0.5, 0.8)
+    let std_dev: f64 = std.f64.exp(-0.5)
+    let u = 0.3 + std_dev * 0.8
+    let tanh = (std.f64.exp(2.0 * u) - 1.0) / (std.f64.exp(2.0 * u) + 1.0)
+    let normal = -0.5 * 0.8 * 0.8 - std.f64.ln(std_dev) - 0.5 * std.f64.ln(2.0 * 3.141592653589793)
+    let expected = normal - std.f64.ln(1.0 - tanh * tanh)
+    assert (action.to_f64() - tanh).abs() < 0.000001 && (log_prob.to_f64() - expected).abs() < 0.00001
+    // The tape's version, used for the gradient, agrees and sums over actions.
+    provide { std.tasks.PoolTasks } {
+        let g = Graph.new()
+        let at = g.input(Tensor.from_vec([1, 2], [u.to_f32(), -1.2]))
+        let spread = g.input(Tensor.from_vec([1, 2], [-0.5, 0.2]))
+        let taped = squashed_log_prob(mut g, at, spread, [0.8, -1.2 / std.f32.exp(0.2)])
+        let (_, other) = squashed_gaussian(0.0, 0.2, -1.2 / std.f32.exp(0.2))
+        assert (g.values[taped.id].data[0] - (log_prob + other)).abs() < 0.0001
+    }
+    let (edge, far) = squashed_gaussian(30.0, 0.0, 0.0)
+    assert edge == 1.0 && far > 50.0 && far < 70.0
+}
+
+fn dqn_grid(n_step: u64, prioritized: bool, episodes: u64) -> f32 needs { std.tasks.Tasks } {
+    let env = GridWorld.new(4, 4, [5, 6, 13])
+    let agent = Dqn.new(16, 4, 1)
+    agent.double = true
+    agent.n_step = n_step
+    if prioritized { agent.prioritize() }
+    for _i in 0..episodes { let _ = agent.episode(mut env) }
+    greedy_episode(agent.online, mut env, mut Rng.new(2))
+}
+
+test "double and n-step DQN learn the grid" {
+    provide { std.tasks.PoolTasks } {
+        assert dqn_grid(1, false, 60) > 0.9
+        assert dqn_grid(3, false, 60) > 0.9
+    }
+}
+
+test "prioritized replay learns the grid" {
+    provide { std.tasks.PoolTasks } {
+        assert dqn_grid(3, true, 80) > 0.9
+    }
+}
+
+test "A2C on vectorized cart-poles improves" {
+    provide { std.tasks.PoolTasks } {
+        let envs: Vec<CartPole> = []
+        for _i in 0..8u64 { envs.push(CartPole.new()) }
+        let vec = VecEnv.new(move envs, 5)
+        let agent = A2c.new(4, 2, 1)
+        let first: f32 = 0.0
+        let best: f32 = 0.0
+        let sum: f32 = 0.0
+        let n: u64 = 0
+        for i in 0..350u64 {
+            let r = agent.update(mut vec)
+            for x in r.finished {
+                sum += x
+                n += 1
+            }
+            if i % 50 == 49 {
+                let mean = sum / n.to_f32()
+                if i == 49 { first = mean }
+                if mean > best { best = mean }
+                sum = 0.0
+                n = 0
+            }
+        }
+        assert first < 150.0 && best > 200.0
+    }
+}

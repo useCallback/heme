@@ -1,0 +1,78 @@
+namespace heme
+
+// Advantage actor-critic (the synchronous A3C of Mnih et al. 2016) on
+// vectorized environments.
+
+pub struct A2c {
+    pub policy: PolicyNet
+    pub critic: PolicyNet
+    pub policy_optimizer: Optimizer
+    pub critic_optimizer: Optimizer
+    pub gamma: f32
+    pub lambda: f32
+    pub entropy_weight: f32
+    /// Steps of every environment per update.
+    pub horizon: u64
+    pub rng: Rng
+}
+
+pub fn A2c.new(observations: u64, actions: u64, seed: u64) -> A2c {
+    let rng = Rng.new(seed)
+    let policy = PolicyNet.new([observations, 64, 64, actions], 0.01, mut rng)
+    let critic = PolicyNet.new([observations, 64, 64, 1], 1.0, mut rng)
+    let policy_optimizer = Optimizer.new(.AdamW, policy.params, 0.007, 0.0)
+    let critic_optimizer = Optimizer.new(.AdamW, critic.params, 0.02, 0.0)
+    A2c {
+        policy, critic, policy_optimizer, critic_optimizer, gamma: 0.99, lambda: 0.95, entropy_weight: 0.01,
+        horizon: 16, rng,
+    }
+}
+
+/// Steps every environment `horizon` times with actions drawn from `policy`.
+/// The result holds one environment's steps after another's.
+pub fn collect_vectorized<E: Environment + std.Portable>(policy: PolicyNet, mut envs: VecEnv<E>, horizon: u64,
+    mut rng: Rng) -> Rollout needs { std.tasks.Tasks } {
+    let parts: Vec<Rollout> = []
+    for _i in 0..envs.len() { parts.push(Rollout.new()) }
+    for _step in 0..horizon {
+        let states = envs.observations()
+        let width = states.len() / envs.len()
+        let logits = policy.predict(states.view_of(), width)
+        let log_probs = logits.log_softmax()
+        let columns = logits.shape[1]
+        let actions: Vec<u64> = []
+        for i in 0..envs.len() {
+            actions.push(draw_action(logits.data[(i * columns)..((i + 1) * columns)], mut rng))
+        }
+        envs.step(actions.view_of())
+        for i in 0..envs.len() {
+            parts[i].push(states[(i * width)..((i + 1) * width)], actions[i], log_probs.data[i * columns + actions[i]],
+                envs.slots[i].last)
+            if envs.slots[i].finished is .Some(total) { parts[i].finished.push(total) }
+        }
+    }
+    let out = Rollout.new()
+    for i in 0..parts.len() { out.append(parts[i]) }
+    out
+}
+
+/// Collects `horizon` steps of every environment and makes one update. Returns
+/// the rollout, whose `finished` holds the rewards of the episodes that ended.
+pub fn A2c.update<E: Environment + std.Portable>(mut a: A2c, mut envs: VecEnv<E>) -> Rollout needs { std.tasks.Tasks } {
+    let batch = collect_vectorized(a.policy, mut envs, a.horizon, mut a.rng)
+    a.learn(batch)
+    batch
+}
+
+pub fn A2c.learn(mut a: A2c, batch: Rollout) needs { std.tasks.Tasks } {
+    let values = a.critic.predict(batch.states.view_of(), batch.width)
+    let next_values = a.critic.predict(batch.next_states.view_of(), batch.width)
+    let advantage = advantages(batch.rewards.view_of(), values.data.view_of(), next_values.data.view_of(),
+        batch.terminated.view_of(), batch.ended.view_of(), a.gamma, a.lambda)
+    let targets: Vec<f32> = []
+    for i in 0..advantage.len() { targets.push(advantage[i] + values.data[i]) }
+    standardize(mut advantage)
+    policy_gradient_step(mut a.policy, mut a.policy_optimizer, batch.states.view_of(), batch.actions.view_of(),
+        move advantage, a.entropy_weight)
+    fit_values(mut a.critic, mut a.critic_optimizer, batch.states.view_of(), move targets)
+}

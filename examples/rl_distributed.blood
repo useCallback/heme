@@ -1,0 +1,104 @@
+namespace heme_examples.rl_distributed
+
+// A learner and its actors as separate processes, on one machine or several.
+//
+//     blood build heme_examples.rl_distributed.main -o build/rl_distributed
+//     build/rl_distributed learner 127.0.0.1:7777 2     # waits for 2 actors
+//     build/rl_distributed actor 127.0.0.1:7777 1       # in another terminal
+//     build/rl_distributed actor 127.0.0.1:7777 2       # and another
+//
+// The number after an actor's address is its seed. Without arguments, one
+// process plays every part on threads. The connection is not authenticated or
+// encrypted: use it on localhost or a network you trust.
+
+const ROUNDS: u64 = 300
+const STEPS: u64 = 128
+const TIMEOUT_MS: u64 = 60000
+
+pub fn main() -> u8 needs { std.sys.Stdio, std.sys.Env, std.sys.Net } {
+    provide { std.tasks.PoolTasks } {
+        try {
+            run()?
+        } catch {
+            std.sys.IoError { .. } => {
+                std.sys.Stdio.eprintln("rl_distributed: input, output or network error")
+                1
+            }
+            std.Malformed { .. } => {
+                std.sys.Stdio.eprintln("rl_distributed: bad address or number")
+                1
+            }
+            heme.FormatError { message } => {
+                std.sys.Stdio.eprintln("rl_distributed: $message")
+                1
+            }
+            std.tasks.Timeout { .. } => {
+                std.sys.Stdio.eprintln("rl_distributed: the learner stopped answering")
+                1
+            }
+        }
+    }
+}
+
+fn run() -> u8 needs { std.tasks.Tasks, std.sys.Stdio, std.sys.Env, std.sys.Net }
+    fails { std.sys.IoError, std.Malformed, heme.FormatError, std.tasks.Timeout } {
+    let args = std.os.args()
+    if args.len() == 0 {
+        threads()?
+        return 0
+    }
+    if args.len() != 3 {
+        std.sys.Stdio.eprintln("usage: rl_distributed [learner ADDRESS ACTORS | actor ADDRESS SEED]")
+        return 2
+    }
+    let address = std.sys.SocketAddr.parse(args[1])?
+    let number = std.num.parse_u64(args[2]) catch {
+        std.Overflow { .. } => { fail std.Malformed { at: 0 } }
+        std.Malformed { at } => { fail std.Malformed { at } }
+    }
+    if args[0] == "actor" {
+        let actor = heme.Actor.new(heme.CartPole.new(), STEPS, number)
+        let batches = heme.run_actor(mut actor, address, TIMEOUT_MS)?
+        std.sys.Stdio.write_out("sent $batches batches\n")?
+        return 0
+    }
+    if number == 0 || number > 1024 {
+        std.sys.Stdio.eprintln("rl_distributed: between 1 and 1024 actors")
+        return 2
+    }
+    let listener = std.sys.Net.listen(address, .{})?
+    defer std.sys.Net.close_quiet(move listener)
+    let learner = heme.Impala.new(4, 2, 1)
+    let report = heme.run_learner(mut learner, listener, number, ROUNDS, TIMEOUT_MS)?
+    let rounds = report.rounds
+    let dropped = report.dropped
+    std.sys.Stdio.write_out("$rounds rounds, $dropped actors dropped\n")?
+    summarize(report.finished.view_of())?
+    0
+}
+
+/// The same training with four actors on threads of one process.
+fn threads() needs { std.tasks.Tasks, std.sys.Stdio } fails { std.sys.IoError } {
+    let actors: Vec<heme.Actor<heme.CartPole>> = []
+    for i in 0..4u64 { actors.push(heme.Actor.new(heme.CartPole.new(), STEPS, 100 + i)) }
+    let learner = heme.Impala.new(4, 2, 1)
+    let finished: Vec<f32> = []
+    for _round in 0..ROUNDS {
+        let batch = learner.round(mut actors, true)
+        for x in batch.finished { finished.push(x) }
+    }
+    summarize(finished.view_of())?
+}
+
+/// The mean reward of the first and the last 50 episodes.
+fn summarize(finished: [f32]) needs { std.sys.Stdio } fails { std.sys.IoError } {
+    let n = finished.len()
+    if n < 50 { return }
+    let first: f32 = 0.0
+    let last: f32 = 0.0
+    for i in 0..50u64 {
+        first += finished[i] / 50.0
+        last += finished[n - 50 + i] / 50.0
+    }
+    std.sys.Stdio.write_out("$n episodes: mean of the first 50 was $first, of the last 50 $last\n")?
+}

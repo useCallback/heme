@@ -1,0 +1,186 @@
+namespace heme
+
+// Learning from an expert: behaviour cloning, DAgger (Ross et al. 2011) and
+// GAIL (Ho and Ermon 2016).
+
+/// Makes `updates` minibatch steps teaching `policy` the actions of `data`:
+/// cross entropy for discrete actions (the outputs are logits), else the squared
+/// error of `bound * tanh(output)`. Returns the last loss.
+pub fn behaviour_clone(mut policy: PolicyNet, mut optimizer: Optimizer, data: Trajectories, batch: u64,
+    updates: u64, bound: f32, mut rng: Rng) -> f32 needs { std.tasks.Tasks } {
+    assert data.len() > 0 && batch > 0
+    let last: f32 = 0.0
+    for _update in 0..updates {
+        let states: Vec<f32> = []
+        let indices: Vec<u64> = []
+        let vectors: Vec<f32> = []
+        for _i in 0..batch {
+            let at = rng.below(data.len())
+            for x in data.state(at) { states.push(x) }
+            if data.action_width == 0 {
+                indices.push(data.action(at))
+            } else {
+                for k in 0..data.action_width { vectors.push(data.actions[at * data.action_width + k]) }
+            }
+        }
+        let g = Graph.new()
+        let vars = policy.params.bind(mut g)
+        let x = g.input(Tensor.from_vec([batch, data.width], states))
+        let out = policy.forward(mut g, vars.view_of(), x)
+        let loss = out
+        if data.action_width == 0 {
+            loss = g.cross_entropy(out, indices.view_of())
+        } else {
+            let squashed = g.tanh(out)
+            let scaled = g.scale(squashed, bound)
+            let target = g.input(Tensor.from_vec([batch, data.action_width], vectors))
+            loss = g.mse(scaled, target)
+        }
+        last = g.values[loss.id].item()
+        apply_gradients(mut g, loss, vars.view_of(), mut policy.params, mut optimizer, 5.0)
+    }
+    last
+}
+
+/// The action a network of logits likes best.
+pub fn best_action(policy: PolicyNet, state: [f32]) -> u64 needs { std.tasks.Tasks } {
+    let out = policy.predict(state, state.len())
+    largest(out.data.view_of())
+}
+
+/// Dataset aggregation: the learner plays, the expert says what it should have
+/// done at every state visited, and the policy is refitted to all of it.
+pub struct Dagger {
+    pub policy: PolicyNet
+    pub optimizer: Optimizer
+    pub data: Trajectories
+    /// Chance that the expert's action is the one played; multiplied by
+    /// `decay` after each round.
+    pub expert_share: f32
+    pub decay: f32
+    pub batch: u64
+    /// Gradient steps per round.
+    pub updates: u64
+    pub rng: Rng
+}
+
+pub fn Dagger.new(observations: u64, actions: u64, seed: u64) -> Dagger {
+    let rng = Rng.new(seed)
+    let policy = PolicyNet.new([observations, 64, actions], 0.01, mut rng)
+    let optimizer = Optimizer.new(.AdamW, policy.params, 0.01, 0.0)
+    Dagger {
+        policy, optimizer, data: Trajectories.new(observations, 0), expert_share: 1.0, decay: 0.5, batch: 64,
+        updates: 100, rng,
+    }
+}
+
+/// Plays `episodes` episodes, aggregates the expert's labels, refits, and
+/// returns the mean reward of the episodes as played.
+pub fn Dagger.round<E: Environment>(mut d: Dagger, mut env: E, episodes: u64, expert: [f32] -> u64) -> f32
+    needs { std.tasks.Tasks } {
+    assert episodes > 0
+    let total: f32 = 0.0
+    for _episode in 0..episodes {
+        let state = env.reset(mut d.rng)
+        while true {
+            let label = expert(state.view_of())
+            let action = if d.rng.uniform() < d.expert_share { label }
+                else { best_action(d.policy, state.view_of()) }
+            let t = env.step(action)
+            total += t.reward
+            d.data.push(state.view_of(), label, t)
+            let Transition { state: next, terminated, truncated, .. } = move t
+            state = next
+            if terminated || truncated { break }
+        }
+    }
+    d.expert_share *= d.decay
+    let _ = behaviour_clone(mut d.policy, mut d.optimizer, d.data, d.batch, d.updates, 1.0, mut d.rng)
+    total / episodes.to_f32()
+}
+
+/// `[state, one-hot action]` rows.
+pub fn state_actions(states: [f32], width: u64, actions: [u64], count: u64) -> Vec<f32> {
+    let out: Vec<f32> = []
+    for i in 0..actions.len() {
+        for x in states[(i * width)..((i + 1) * width)] { out.push(x) }
+        for a in 0..count { out.push(if a == actions[i] { 1.0 } else { 0.0 }) }
+    }
+    out
+}
+
+/// Generative adversarial imitation: a discriminator learns to tell the
+/// expert's state-action pairs from the policy's, and its opinion is the reward
+/// a PPO learner maximizes. The environment's own reward is never seen.
+pub struct Gail {
+    /// Outputs the logit of "this pair is the expert's".
+    pub discriminator: PolicyNet
+    pub optimizer: Optimizer
+    pub expert: Trajectories
+    pub actions: u64
+    pub batch: u64
+    /// Discriminator steps per round.
+    pub updates: u64
+    pub rng: Rng
+}
+
+pub fn Gail.new(move expert: Trajectories, actions: u64, seed: u64) -> Gail {
+    assert expert.action_width == 0 && expert.len() > 0
+    let rng = Rng.new(seed)
+    let discriminator = PolicyNet.new([expert.width + actions, 64, 1], 0.1, mut rng)
+    let optimizer = Optimizer.new(.AdamW, discriminator.params, 0.003, 0.001)
+    Gail { discriminator, optimizer, expert, actions, batch: 64, updates: 8, rng }
+}
+
+/// Trains the discriminator against the rollout's steps and returns the last
+/// binary cross entropy.
+pub fn Gail.discriminate(mut g: Gail, rollout: Rollout) -> f32 needs { std.tasks.Tasks } {
+    let width = rollout.width
+    assert width == g.expert.width && rollout.len() > 0
+    let last: f32 = 0.0
+    for _update in 0..g.updates {
+        let states: Vec<f32> = []
+        let actions: Vec<u64> = []
+        let labels: Vec<f32> = []
+        for _i in 0..g.batch {
+            let at = g.rng.below(g.expert.len())
+            for x in g.expert.state(at) { states.push(x) }
+            actions.push(g.expert.action(at))
+            labels.push(1.0)
+            let own = g.rng.below(rollout.len())
+            for x in rollout.states[(own * width)..((own + 1) * width)] { states.push(x) }
+            actions.push(rollout.actions[own])
+            labels.push(0.0)
+        }
+        let rows = state_actions(states.view_of(), width, actions.view_of(), g.actions)
+        let graph = Graph.new()
+        let vars = g.discriminator.params.bind(mut graph)
+        let x = graph.input(Tensor.from_vec([labels.len(), width + g.actions], rows))
+        let logits = g.discriminator.forward(mut graph, vars.view_of(), x)
+        let target = graph.input(column(move labels))
+        let loss = graph.bce_with_logits(logits, target)
+        last = graph.values[loss.id].item()
+        apply_gradients(mut graph, loss, vars.view_of(), mut g.discriminator.params, mut g.optimizer, 5.0)
+    }
+    last
+}
+
+/// Replaces the rollout's rewards with `ln D - ln(1 - D)`, which is the logit
+/// (as in AIRL; it favours neither long nor short episodes by its sign alone).
+pub fn Gail.relabel(g: Gail, mut rollout: Rollout) needs { std.tasks.Tasks } {
+    let rows = state_actions(rollout.states.view_of(), rollout.width, rollout.actions.view_of(), g.actions)
+    let logits = g.discriminator.predict(rows.view_of(), rollout.width + g.actions)
+    for i in 0..rollout.len() { rollout.rewards[i] = logits.data[i] }
+}
+
+/// One round: the learner collects, the discriminator trains, the learner
+/// learns from the discriminator's rewards. Returns the mean true reward of the
+/// finished episodes, for monitoring only.
+pub fn Gail.update<E: Environment>(mut g: Gail, mut learner: Ppo, mut env: E) -> f32 needs { std.tasks.Tasks } {
+    let rollout = learner.collect(mut env)
+    let mean = rollout.mean_finished(learner.running)
+    let _ = g.discriminate(rollout)
+    g.relabel(mut rollout)
+    learner.learn(rollout)
+    mean
+}

@@ -1,0 +1,147 @@
+namespace heme
+
+// Actors that only play and a learner that only learns, corrected for the
+// actors' stale policies with V-trace (IMPALA, Espeholt et al. 2018).
+
+/// V-trace value targets and policy-gradient advantages. `log_ratios` holds
+/// `ln pi(a|s) - ln mu(a|s)`, the learner's over the actor's; the other
+/// arguments are as for [[advantages]].
+pub struct Vtrace {
+    pub targets: Vec<f32>
+    pub advantages: Vec<f32>
+}
+
+pub fn vtrace(rewards: [f32], values: [f32], next_values: [f32], log_ratios: [f32], terminated: [bool],
+    ended: [bool], gamma: f32, rho_max: f32, c_max: f32) -> Vtrace {
+    let n = rewards.len()
+    let targets: Vec<f32> = Vec.filled(n, 0.0)
+    let gains: Vec<f32> = Vec.filled(n, 0.0)
+    let carry: f32 = 0.0
+    let i = n
+    while i > 0 {
+        i -= 1
+        let ratio = std.f32.exp(log_ratios[i])
+        let rho = if ratio < rho_max { ratio } else { rho_max }
+        let c = if ratio < c_max { ratio } else { c_max }
+        let bootstrap: f32 = if terminated[i] { 0.0 } else { next_values[i] }
+        let delta = rho * (rewards[i] + gamma * bootstrap - values[i])
+        let correction = if ended[i] { delta } else { delta + gamma * c * carry }
+        targets[i] = values[i] + correction
+        let following = if ended[i] || i + 1 == n { bootstrap } else { targets[i + 1] }
+        gains[i] = rho * (rewards[i] + gamma * following - values[i])
+        carry = correction
+    }
+    Vtrace { targets, advantages: gains }
+}
+
+/// One actor: an environment, its own copy of the policy and the steps it has
+/// collected.
+pub struct Actor<E> {
+    pub env: E
+    pub policy: PolicyNet
+    pub rng: Rng
+    pub state: Vec<f32>
+    pub running: f32
+    /// Steps per batch.
+    pub horizon: u64
+    /// The seed modulo 2^24; a learner over TCP orders batches by it.
+    pub id: u64
+    pub batch: Rollout
+}
+
+pub fn Actor.new<E: Environment>(move env: E, horizon: u64, seed: u64) -> Actor<E> {
+    assert horizon > 0
+    let rng = Rng.new(seed)
+    let policy = PolicyNet.new([env.observation_size(), 64, 64, env.action_count()], 0.01, mut rng)
+    let state = env.reset(mut rng)
+    Actor { env, policy, rng, state, running: 0.0, horizon, id: seed % 0x1000000, batch: Rollout.new() }
+}
+
+/// Fills `batch` with the next `horizon` steps.
+pub fn Actor.collect<E: Environment>(mut a: Actor<E>) needs { std.tasks.Tasks } {
+    let out = Rollout.new()
+    out.actor = a.id
+    for _step in 0..a.horizon {
+        let logits = a.policy.predict(a.state.view_of(), a.state.len())
+        let action = draw_action(logits.data.view_of(), mut a.rng)
+        let log_probs = logits.log_softmax()
+        let t = a.env.step(action)
+        a.running += t.reward
+        out.push(a.state.view_of(), action, log_probs.data[action], t)
+        let Transition { state: next, terminated, truncated, .. } = move t
+        if terminated || truncated {
+            out.finished.push(a.running)
+            a.running = 0.0
+            a.state = a.env.reset(mut a.rng)
+        } else {
+            a.state = next
+        }
+    }
+    a.batch = out
+}
+
+/// Every actor collects a batch, one task each. The result does not depend on
+/// how many threads there are.
+pub fn collect_parallel<E: Environment + std.Portable>(mut actors: Vec<Actor<E>>) needs { std.tasks.Tasks } {
+    let n = actors.len()
+    std.tasks.par_for_chunks_mut(mut actors.items.slice_mut(0, n), 1, |_index: u64, mut chunk: [Actor<E>]| -> () {
+        chunk[0].collect()
+    })
+}
+
+pub struct Impala {
+    pub policy: PolicyNet
+    pub critic: PolicyNet
+    pub policy_optimizer: Optimizer
+    pub critic_optimizer: Optimizer
+    pub gamma: f32
+    pub rho_max: f32
+    pub c_max: f32
+    pub entropy_weight: f32
+}
+
+pub fn Impala.new(observations: u64, actions: u64, seed: u64) -> Impala {
+    let rng = Rng.new(seed)
+    let policy = PolicyNet.new([observations, 64, 64, actions], 0.01, mut rng)
+    let critic = PolicyNet.new([observations, 64, 64, 1], 1.0, mut rng)
+    let policy_optimizer = Optimizer.new(.AdamW, policy.params, 0.005, 0.0)
+    let critic_optimizer = Optimizer.new(.AdamW, critic.params, 0.015, 0.0)
+    Impala {
+        policy, critic, policy_optimizer, critic_optimizer, gamma: 0.99, rho_max: 1.0, c_max: 1.0,
+        entropy_weight: 0.01,
+    }
+}
+
+/// One update from steps that an older policy may have chosen.
+pub fn Impala.learn(mut m: Impala, batch: Rollout) needs { std.tasks.Tasks } {
+    assert batch.len() > 0
+    let values = m.critic.predict(batch.states.view_of(), batch.width)
+    let next_values = m.critic.predict(batch.next_states.view_of(), batch.width)
+    let logits = m.policy.predict(batch.states.view_of(), batch.width)
+    let log_probs = logits.log_softmax()
+    let columns = logits.shape[1]
+    let ratios: Vec<f32> = []
+    for i in 0..batch.len() { ratios.push(log_probs.data[i * columns + batch.actions[i]] - batch.log_probs[i]) }
+    let corrected = vtrace(batch.rewards.view_of(), values.data.view_of(), next_values.data.view_of(),
+        ratios.view_of(), batch.terminated.view_of(), batch.ended.view_of(), m.gamma, m.rho_max, m.c_max)
+    let gains = corrected.advantages.clone()
+    standardize(mut gains)
+    policy_gradient_step(mut m.policy, mut m.policy_optimizer, batch.states.view_of(), batch.actions.view_of(),
+        move gains, m.entropy_weight)
+    fit_values(mut m.critic, mut m.critic_optimizer, batch.states.view_of(), corrected.targets.clone())
+}
+
+/// One synchronous round on threads: refresh the actors if `refresh`, collect,
+/// and learn once from all batches. Returns them joined.
+pub fn Impala.round<E: Environment + std.Portable>(mut m: Impala, mut actors: Vec<Actor<E>>, refresh: bool)
+    -> Rollout needs { std.tasks.Tasks } {
+    assert actors.len() > 0
+    if refresh {
+        for i in 0..actors.len() { actors[i].policy.copy_from(m.policy) }
+    }
+    collect_parallel(mut actors)
+    let joined = Rollout.new()
+    for i in 0..actors.len() { joined.append(actors[i].batch) }
+    m.learn(joined)
+    joined
+}

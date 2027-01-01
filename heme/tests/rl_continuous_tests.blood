@@ -1,0 +1,33 @@
+namespace heme
+
+fn mean_swing_up(agent: Sac) -> f32 needs { std.tasks.Tasks } {
+    let env = Pendulum.new()
+    let rng = Rng.new(99)
+    let total: f32 = 0.0
+    for _i in 0..5u64 { total += agent.evaluate(mut env, mut rng) }
+    total / 5.0
+}
+
+// A policy that does nothing scores about -1200; holding the pendulum up after
+// swinging it scores about -150.
+
+test "SAC swings up the pendulum" {
+    provide { std.tasks.PoolTasks } {
+        let env = Pendulum.new()
+        let agent = Sac.new(3, 1, 1)
+        agent.reward_scale = 0.1
+        assert mean_swing_up(agent) < -900.0
+        for _i in 0..12u64 { let _ = agent.episode(mut env) }
+        assert mean_swing_up(agent) > -300.0
+    }
+}
+
+test "TD3 swings up the pendulum" {
+    provide { std.tasks.PoolTasks } {
+        let env = Pendulum.new()
+        let agent = Sac.td3(3, 1, 1)
+        agent.reward_scale = 0.1
+        for _i in 0..20u64 { let _ = agent.episode(mut env) }
+        assert mean_swing_up(agent) > -300.0
+    }
+}

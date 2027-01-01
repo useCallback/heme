@@ -1,0 +1,111 @@
+namespace heme
+
+// Environments whose actions are vectors of real numbers.
+
+/// An episodic environment with a vector observation and a vector action, each
+/// component of which lies in `[-action_bound, action_bound]`.
+pub trait ContinuousEnvironment {
+    fn observation_size(env: Self) -> u64
+    fn action_size(env: Self) -> u64
+    fn action_bound(env: Self) -> f32
+    fn reset(mut env: Self, mut rng: Rng) -> Vec<f32>
+    fn step(mut env: Self, action: [f32]) -> Transition
+}
+
+/// Gymnasium's `Pendulum-v1`: swing a pendulum up and hold it there with a
+/// limited torque in `[-2, 2]`. The observation is `[cos, sin, velocity]`; the
+/// reward is `-(angle^2 + 0.1 velocity^2 + 0.001 torque^2)`, at most 0. Every
+/// episode lasts 200 steps.
+@derive(Copy)
+pub struct Pendulum {
+    /// 0 is upright.
+    pub angle: f64
+    pub velocity: f64
+    pub time: u64
+}
+
+pub fn Pendulum.new() -> Pendulum { Pendulum { angle: 0.0, velocity: 0.0, time: 0 } }
+
+fn Pendulum.observe(p: Pendulum) -> Vec<f32> {
+    [std.f64.cos(p.angle).to_f32(), std.f64.sin(p.angle).to_f32(), p.velocity.to_f32()]
+}
+
+/// The same angle in `[-pi, pi)`.
+fn wrap_angle(x: f64) -> f64 {
+    let turn: f64 = 6.283185307179586
+    let shifted = x + 3.141592653589793
+    let rest = shifted - turn * std.f64.floor(shifted / turn)
+    rest - 3.141592653589793
+}
+
+impl ContinuousEnvironment for Pendulum {
+    fn observation_size(env: Pendulum) -> u64 { 3 }
+    fn action_size(env: Pendulum) -> u64 { 1 }
+    fn action_bound(env: Pendulum) -> f32 { 2.0 }
+
+    fn reset(mut env: Pendulum, mut rng: Rng) -> Vec<f32> {
+        env.angle = (2.0 * rng.uniform().to_f64() - 1.0) * 3.141592653589793
+        env.velocity = 2.0 * rng.uniform().to_f64() - 1.0
+        env.time = 0
+        env.observe()
+    }
+
+    fn step(mut env: Pendulum, action: [f32]) -> Transition {
+        assert action.len() == 1
+        let torque = within(action[0].to_f64(), -2.0, 2.0)
+        let angle = wrap_angle(env.angle)
+        let cost = angle * angle + 0.1 * env.velocity * env.velocity + 0.001 * torque * torque
+        // g = 10, mass 1 kg, length 1 m, 50 ms steps.
+        let velocity = env.velocity + (15.0 * std.f64.sin(env.angle) + 3.0 * torque) * 0.05
+        env.velocity = within(velocity, -8.0, 8.0)
+        env.angle += env.velocity * 0.05
+        env.time += 1
+        Transition { state: env.observe(), reward: (0.0 - cost).to_f32(), terminated: false, truncated: env.time >= 200 }
+    }
+}
+
+/// Gymnasium's `MountainCarContinuous-v0`: the force is in `[-1, 1]`, reaching
+/// the flag pays 100, and each step costs `0.1 * action^2` (the action as given,
+/// before clipping). Episodes are cut off after 999 steps.
+@derive(Copy)
+pub struct MountainCarContinuous {
+    pub position: f64
+    pub velocity: f64
+    pub time: u64
+}
+
+pub fn MountainCarContinuous.new() -> MountainCarContinuous {
+    MountainCarContinuous { position: -0.5, velocity: 0.0, time: 0 }
+}
+
+impl ContinuousEnvironment for MountainCarContinuous {
+    fn observation_size(env: MountainCarContinuous) -> u64 { 2 }
+    fn action_size(env: MountainCarContinuous) -> u64 { 1 }
+    fn action_bound(env: MountainCarContinuous) -> f32 { 1.0 }
+
+    fn reset(mut env: MountainCarContinuous, mut rng: Rng) -> Vec<f32> {
+        env.position = -0.6 + 0.2 * rng.uniform().to_f64()
+        env.velocity = 0.0
+        env.time = 0
+        [env.position.to_f32(), 0.0]
+    }
+
+    fn step(mut env: MountainCarContinuous, action: [f32]) -> Transition {
+        assert action.len() == 1
+        let given = action[0].to_f64()
+        let force = within(given, -1.0, 1.0)
+        env.velocity += force * 0.0015 - 0.0025 * std.f64.cos(3.0 * env.position)
+        env.velocity = within(env.velocity, -0.07, 0.07)
+        env.position = within(env.position + env.velocity, -1.2, 0.6)
+        if env.position <= -1.2 && env.velocity < 0.0 { env.velocity = 0.0 }
+        env.time += 1
+        let arrived = env.position >= 0.45 && env.velocity >= 0.0
+        let bonus: f64 = if arrived { 100.0 } else { 0.0 }
+        Transition {
+            state: [env.position.to_f32(), env.velocity.to_f32()]
+            reward: (bonus - 0.1 * given * given).to_f32()
+            terminated: arrived
+            truncated: !arrived && env.time >= 999
+        }
+    }
+}

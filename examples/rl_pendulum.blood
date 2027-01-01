@@ -1,0 +1,32 @@
+namespace heme_examples.rl_pendulum
+
+// Soft actor-critic learns to swing a pendulum up and hold it there.
+//
+//     blood run heme_examples.rl_pendulum.main
+//
+// A policy that does nothing scores about -1200 an episode; a good one about
+// -150 (it depends on where the pendulum starts).
+
+pub fn main() -> u8 needs { std.sys.Stdio } {
+    provide { std.tasks.PoolTasks } { train() }
+}
+
+fn train() -> u8 needs { std.tasks.Tasks, std.sys.Stdio } {
+    try {
+        let env = heme.Pendulum.new()
+        let agent = heme.Sac.new(3, 1, 1)
+        agent.reward_scale = 0.1
+        for episode in 0..20u64 {
+            let reward = agent.episode(mut env)
+            std.sys.Stdio.write_out("episode $episode reward $reward\n")?
+        }
+        let total: f32 = 0.0
+        let rng = heme.Rng.new(99)
+        for _i in 0..10u64 { total += agent.evaluate(mut env, mut rng) }
+        let mean = total / 10.0
+        std.sys.Stdio.write_out("mean of 10 episodes without exploration: $mean\n")?
+    } catch {
+        std.sys.IoError { .. } => return 1
+    }
+    0
+}

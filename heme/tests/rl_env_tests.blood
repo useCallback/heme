@@ -1,0 +1,129 @@
+namespace heme
+
+fn near_exact(a: f64, b: f64) -> bool { (a - b).abs() < 0.0000001 }
+
+// Reference trajectories from Gymnasium 1.4.0, starting at a fixed state.
+
+test "pendulum follows Gymnasium's Pendulum-v1" {
+    let env = Pendulum { angle: 2.5, velocity: 0.3, time: 0 }
+    let torques: [f32; 5] = [2.0, -1.0, 0.5, 3.0, -3.0]
+    let total: f64 = 0.0
+    let last: f32 = 0.0
+    for i in 0..40u64 {
+        let t = env.step([torques[i % 5]])
+        total += t.reward.to_f64()
+        last = t.reward
+    }
+    assert near_exact(env.angle, 3.1360519065759624) && near_exact(env.velocity, 2.5621729458331877)
+    assert (total + 303.9913589517595).abs() < 0.001 && (last + 9.814716).abs() < 0.0001
+}
+
+test "mountain cars follow Gymnasium" {
+    let car = MountainCar { position: -0.5, velocity: 0.0, time: 0 }
+    for i in 0..60u64 {
+        let t = car.step(if i < 30 { 2 } else { 0 })
+        assert !t.terminated
+    }
+    assert near_exact(car.position, -0.9439786620122841) && near_exact(car.velocity, -0.024543353106415672)
+    let free = MountainCarContinuous { position: -0.5, velocity: 0.0, time: 0 }
+    let total: f64 = 0.0
+    for i in 0..60u64 {
+        let force: f32 = if i < 30 { 1.0 } else { -1.5 }
+        total += free.step([force]).reward.to_f64()
+    }
+    // Gymnasium keeps this environment's state in f32.
+    assert (free.position + 1.1297527551651).abs() < 0.00001
+    assert (free.velocity + 0.04391985759139061).abs() < 0.000001
+    assert (total + 9.75).abs() < 0.00001
+}
+
+test "cart-pole follows Gymnasium's CartPole-v1" {
+    let env = CartPole { x: 0.01, speed: -0.02, angle: 0.03, spin: 0.04, time: 0 }
+    for action in [1u64, 0, 0, 1, 1, 0, 1, 0, 0, 1] {
+        let _ = env.step(action)
+    }
+    assert (env.x - 0.009510969).abs() < 0.00001 && (env.speed + 0.024452746).abs() < 0.00001
+    assert (env.angle - 0.04077935).abs() < 0.00001 && (env.spin - 0.13831578).abs() < 0.00001
+}
+
+test "a car that only ever waits is cut off after 200 steps" {
+    let car = MountainCar.new()
+    let _ = car.reset(mut Rng.new(3))
+    assert car.position >= -0.6 && car.position <= -0.4
+    for i in 0..200u64 {
+        let t = car.step(1)
+        assert !t.terminated && t.truncated == (i == 199)
+    }
+}
+
+test "bandit strategies find the best arm" {
+    // sqrt(2 ln 16 / 4) = 1.177410
+    assert (ucb1_score(0.5, 4, 16) - 1.677410).abs() < 0.00001
+    for strategy in [BanditStrategy.EpsilonGreedy(0.1), BanditStrategy.Ucb1] {
+        let bandit = Bandit.new([0.2, 0.5, 0.8, 0.4], 1)
+        let agent = BanditAgent.new(4, strategy, 2)
+        for _i in 0..2000u64 {
+            let arm = agent.choose()
+            let reward = bandit.pull(arm)
+            agent.learn(arm, reward)
+        }
+        assert agent.counts[2] > 1200 && (agent.means[2] - 0.8).abs() < 0.05
+    }
+}
+
+test "vectorized copies match the same environments stepped alone" {
+    provide { std.tasks.PoolTasks } {
+        let envs: Vec<CartPole> = []
+        for _i in 0..5u64 { envs.push(CartPole.new()) }
+        let many = VecEnv.new(move envs, 10)
+        let alone = CartPole.new()
+        let rng = Rng.new(13)
+        let _ = alone.reset(mut rng)
+        let episodes: u64 = 0
+        for step in 0..60u64 {
+            let action = step / 20 % 2
+            many.step(Vec.filled(5, action).view_of())
+            let t = alone.step(action)
+            assert many.slots[3].last.reward == t.reward && many.slots[3].last.state[2] == t.state[2]
+            if t.terminated {
+                episodes += 1
+                assert many.slots[3].finished is .Some(_)
+                let first = alone.reset(mut rng)
+                assert many.slots[3].state[0] == first[0]
+            }
+        }
+        assert episodes > 0
+    }
+}
+
+fn height(state: [f32]) -> f32 { state[0] * 10.0 }
+
+test "potential shaping only adds the change in potential" {
+    let env = Shaped.new(MountainCar.new(), height, 1.0)
+    let rng = Rng.new(0)
+    let start = env.reset(mut rng)
+    let total: f32 = 0.0
+    let last: f32 = 0.0
+    for _i in 0..50u64 {
+        let t = env.step(2)
+        total += t.reward
+        last = t.state[0]
+    }
+    // With gamma 1 the added terms telescope to the change in potential.
+    assert (total - (-50.0 + 10.0 * (last - start[0]))).abs() < 0.001
+}
+
+test "time limits, and running statistics that match the batch formulas" {
+    let env = TimeLimit.new(CartPole.new(), 3)
+    let _ = env.reset(mut Rng.new(0))
+    let _ = env.step(0)
+    let _ = env.step(1)
+    assert env.step(0).truncated
+    let stats = RunningStats.new(1)
+    for x in [2.0f32, 4.0, 4.0, 4.0, 5.0, 5.0, 7.0, 9.0] { stats.add([x]) }
+    assert near_exact(stats.mean[0], 5.0) && near_exact(stats.variance(0), 4.0)
+    assert (stats.normalize([9.0])[0] - 2.0).abs() < 0.00001
+    let scaled = NormalizedObservation.new(CartPole.new())
+    let first = scaled.reset(mut Rng.new(1))
+    assert first[0] == 0.0 && scaled.step(1).state.len() == 4
+}

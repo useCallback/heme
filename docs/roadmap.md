@@ -67,7 +67,7 @@ read how every part of it works.
 
 ## Where the gaps are
 
-Heme is young (0.1.0 plus unreleased changes). It does not replace PyTorch,
+Heme is young (0.2.0). It does not replace PyTorch,
 llama.cpp or vLLM.
 
 ### Compared with PyTorch

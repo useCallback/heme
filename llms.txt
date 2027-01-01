@@ -1,6 +1,6 @@
 # Heme
 
-> Machine learning library and `heme` command written in the Blood language (not Rust): tensors, autograd, layers, GPT-2 / LLaMA-family / BERT / ViT models, training, LoRA fine-tuning, reinforcement learning, OpenAI-compatible serving, model file formats, ONNX, tokenizers, DataFrame, linear algebra. Early (0.1.0 plus unreleased changes on main). CPU training only (f32); GPU support is an experimental matrix multiply and CUDA has never run. Faster than PyTorch on one benchmarked CPU training step, behind on others.
+> Machine learning library and `heme` command written in the Blood language (not Rust): tensors, autograd, layers, GPT-2 / LLaMA-family / BERT / ViT models, training, LoRA fine-tuning, reinforcement learning, OpenAI-compatible serving, model file formats, ONNX, tokenizers, DataFrame, linear algebra. Early (0.2.0). CPU training only (f32); GPU support is an experimental matrix multiply and CUDA has never run. Faster than PyTorch on one benchmarked CPU training step, behind on others.
 
 ## Docs
 - [Website](https://usecallback.github.io/heme/): these pages, and llms-full.txt

@@ -15,8 +15,7 @@ Add the package:
 blood pkg add github:useCallback/heme --branch main --path heme --caps Scheduler,Fs
 ```
 
-`@v0.1.0` in place of `--branch main` gives the first release, which lacks much of
-this page. The snippets below are fragments: they assume the `needs` and `fails`
+`@v0.2.0` in place of `--branch main` pins this release. The snippets below are fragments: they assume the `needs` and `fails`
 of the function around them.
 
 Blood gives a fetched package no host access unless you grant it: `Scheduler` is

@@ -32,8 +32,7 @@ Models are Hugging Face directories: GPT-2, LLaMA, Mistral, Qwen2. `generate` an
 blood pkg add github:useCallback/heme --branch main --path heme --caps Scheduler,Fs
 ```
 
-`--caps` grants the fetched package threads (`Scheduler`) and files (`Fs`). The
-`v0.1.0` tag predates most features listed here.
+`--caps` grants the fetched package threads (`Scheduler`) and files (`Fs`). `@v0.2.0` in place of `--branch main` pins a release.
 
 Fit a model (complete program):
 

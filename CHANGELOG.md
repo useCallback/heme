@@ -2,6 +2,10 @@
 
 ## Unreleased
 
+## 0.2.0 (2027-01-01)
+
+- Releases attach Linux and Windows binaries, Python wheels, an npm tarball, a
+  NuGet package and an R source package with the native library.
 - Reinforcement learning: Pendulum, MountainCar, bandits, vectorized environments
   and wrappers; A2C, SAC, TD3 and double, n-step and prioritized DQN; behaviour
   cloning, DAgger, GAIL, CQL and rewards learned from preferences; V-trace

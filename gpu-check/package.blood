@@ -1,6 +1,6 @@
 Package {
     name: "heme_gpu_check"
-    version: "0.1.0"
+    version: "0.2.0"
     entry: "heme_gpu_check.main"
     deps: [Dep { name: "heme" }, Dep { name: "heme_gpu", allow_ffi: true }]
     ffi: Ffi { symbols: ["LoadLibraryA", "GetProcAddress", "@indirect"] }

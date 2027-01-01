@@ -3,7 +3,7 @@
     <TargetFramework>netstandard2.0</TargetFramework>
     <LangVersion>latest</LangVersion>
     <Version>0.1.0</Version>
-    <Description>.NET binding for the Heme machine learning library. Native libraries need an x86-64 CPU with AVX2, or arm64.</Description>
+    <Description>.NET binding for the Heme machine learning library. Native libraries need x86-64 with AVX2, or arm64.</Description>
     <PackageId>Heme</PackageId>
     <Authors>Heme contributors</Authors>
     <PackageLicenseExpression>MIT</PackageLicenseExpression>

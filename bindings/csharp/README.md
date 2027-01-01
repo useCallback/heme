@@ -9,7 +9,7 @@ for how to add it and for CPU and system requirements.
 `Heme.Tests` is a console smoke test.
 
 Tested with .NET 8 on Linux in the `bindings` CI workflow, and with .NET
-Framework 4 on Windows. macOS is untested.
+Framework 4 on Windows. The release package is also smoke-tested on macOS.
 
 Without the package, build the library (see
 [docs/bindings.md](https://github.com/useCallback/heme/blob/main/docs/bindings.md)) and put it beside your program, or on `PATH` /

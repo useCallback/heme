@@ -1,6 +1,7 @@
 # Heme for R
 
-Tested in the `bindings` CI workflow on Linux. Not yet tried on Windows or macOS.
+Tested in the `bindings` CI workflow on Linux. The release tarball is also
+installed and smoke-tested on Windows and macOS.
 
 The release tarball `heme_X.Y.Z.tar.gz` carries the libraries: see
 [installing](../../docs/bindings.md#install-a-released-package). From a

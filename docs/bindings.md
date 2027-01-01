@@ -10,7 +10,9 @@
 | C# | `bindings/csharp` | tested in Linux CI with .NET 8 |
 | R | `bindings/r/heme` | tested in Linux CI |
 
-Nothing here has run on macOS.
+The table is about the bindings' full tests. The release packages are also
+installed and smoke-tested on Linux x86-64 and arm64, Windows x86-64 and macOS
+arm64.
 
 ## Install a released package
 
@@ -30,8 +32,9 @@ pip install $BASE/heme-X.Y.Z-py3-none-manylinux_2_28_aarch64.whl   # Linux arm64
 pip install $BASE/heme-X.Y.Z-py3-none-win_amd64.whl                # Windows x86-64
 ```
 
-The macOS wheel's name carries the oldest macOS it runs on
-(`macosx_N_0_arm64`): copy it from the releases page.
+```sh
+pip install $BASE/heme-X.Y.Z-py3-none-macosx_12_0_arm64.whl       # macOS, Apple silicon
+```
 
 **Node.js** 18 or later. One tarball serves all platforms:
 
@@ -71,7 +74,7 @@ install.packages("https://github.com/useCallback/heme/releases/download/vX.Y.Z/h
 | Linux x86-64 | glibc 2.28 or later; a CPU with AVX2 (`x86-64-v3`) |
 | Linux arm64 | glibc 2.28 or later |
 | Windows x86-64 | a CPU with AVX2; the Microsoft Visual C++ runtime (`VCRUNTIME140.dll`) |
-| macOS arm64 | Apple silicon, at least the macOS named in the wheel |
+| macOS arm64 | Apple silicon, macOS 12 or later (built on 15, not tried on older) |
 
 There are no packages for Intel Macs, Windows on ARM or musl Linux (Alpine).
 On an x86-64 CPU without AVX2 the process dies with an illegal instruction; build

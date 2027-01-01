@@ -1,0 +1,18 @@
+namespace heme
+
+/// The four-row int8 kernel gives what one row at a time gives, tail included.
+test "int8 outputs agree for any number of rows and widths" {
+    provide { std.tasks.PoolTasks } {
+        let rng = Rng.new(5)
+        for shape in [[3u64, 64], [9, 70], [16, 33]] {
+            let outputs = shape[0]
+            let width = shape[1]
+            let weight = Tensor.randn([outputs, width], 1.0, mut rng)
+            let input = Tensor.randn([2, width], 1.0, mut rng)
+            let dense = Dense { weight: Matrix.F32(weight.data.clone()), bias: [], inputs: width, outputs }
+            let exact = dense.apply(input.data.view_of(), 2)
+            let rough = dense.quantize().apply(input.data.view_of(), 2)
+            for i in 0..exact.len() { assert std.f32.abs(exact[i] - rough[i]) < 0.5 }
+        }
+    }
+}

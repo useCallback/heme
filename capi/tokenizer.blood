@@ -1,0 +1,78 @@
+namespace heme_capi
+
+// Standalone tokenizers, from a Hugging Face `tokenizer.json`.
+
+fn read_tokenizer(path: str) -> heme.Tokenizer needs { std.sys.Fs } fails { ApiError } {
+    let found = try { heme.Tokenizer.load(path)? } catch {
+        heme.FormatError { message } => { fail ApiError { message } }
+        std.sys.IoError { .. } => { fail ApiError { message: "cannot read $path" } }
+    }
+    found
+}
+
+fn open_tokenizer(path: [u8]) -> u64 needs { std.sys.Fs } fails { ApiError } {
+    store(read_tokenizer(text(path, "path")?)?)?
+}
+
+/// `path` names a `tokenizer.json` file. Returns a handle, or 0.
+@export("heme_tokenizer_load")
+pub fn heme_tokenizer_load(path: [u8], mut err: [u8]) -> u64 {
+    provide { std.sys.Host } {
+        open_tokenizer(path) catch {
+            ApiError { message } => {
+                set_error(mut err, message)
+                0
+            }
+        }
+    }
+}
+
+fn encode_with(t: heme.Tokenizer, source: str, add_special: u32) -> u64 fails { ApiError } {
+    give_ids(if add_special != 0 { t.encode(source) } else { t.encode_raw(source) })?
+}
+
+fn tokenizer_encode(handle: u64, source: [u8], add_special: u32) -> u64 fails { ApiError } {
+    let words = text(source, "text")?
+    let .Some(t) = std.hot.try_box_take<heme.Tokenizer>(handle) else { fail wrong_handle("tokenizer") }
+    let out = try encode_with(t, words, add_special)
+    let _ = std.hot.try_box_put<heme.Tokenizer>(handle, move t)
+    out?
+}
+
+/// Returns an ids buffer. `add_special` adds what the post-processor adds.
+@export("heme_tokenizer_encode")
+pub fn heme_tokenizer_encode(tokenizer: u64, source: [u8], add_special: u32, mut err: [u8]) -> u64 {
+    tokenizer_encode(tokenizer, source, add_special) catch {
+        ApiError { message } => {
+            set_error(mut err, message)
+            0
+        }
+    }
+}
+
+fn decode_with(t: heme.Tokenizer, ids: [u64], skip_special: u32) -> u64 fails { ApiError } {
+    give_bytes(if skip_special != 0 { t.decode_text(ids) } else { t.decode(ids) })?
+}
+
+fn tokenizer_decode(handle: u64, ids: [u64], skip_special: u32) -> u64 fails { ApiError } {
+    let .Some(t) = std.hot.try_box_take<heme.Tokenizer>(handle) else { fail wrong_handle("tokenizer") }
+    let out = try decode_with(t, ids, skip_special)
+    let _ = std.hot.try_box_put<heme.Tokenizer>(handle, move t)
+    out?
+}
+
+/// Returns a bytes buffer of UTF-8 text. Unknown ids are left out.
+@export("heme_tokenizer_decode")
+pub fn heme_tokenizer_decode(tokenizer: u64, ids: [u64], skip_special: u32, mut err: [u8]) -> u64 {
+    tokenizer_decode(tokenizer, ids, skip_special) catch {
+        ApiError { message } => {
+            set_error(mut err, message)
+            0
+        }
+    }
+}
+
+@export("heme_tokenizer_free")
+pub fn heme_tokenizer_free(tokenizer: u64) -> i32 {
+    if std.hot.try_box_drop<heme.Tokenizer>(tokenizer) { 1 } else { 0 }
+}

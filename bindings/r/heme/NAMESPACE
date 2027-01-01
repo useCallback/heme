@@ -1,0 +1,4 @@
+useDynLib(heme, .registration = TRUE)
+export(heme_load_library, heme_model, heme_model_info, heme_tokenizer, heme_encode, heme_decode,
+       heme_chat_prompt, heme_logits, heme_generate, heme_session, heme_session_generate,
+       heme_embedder, heme_embed, heme_read_tensors, heme_write_tensors, heme_finetune, heme_close)

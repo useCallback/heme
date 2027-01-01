@@ -225,3 +225,14 @@ let out = model.run([heme.onnx.Value.from_floats(input)])?
 The separate `heme_gpu` package (Windows) offers `OpenCl.open()?.matmul(a, b)?`
 and the same for `Cuda`. A package using it needs `allow_ffi: true` on the
 dependency. See [`gpu-check/`](../gpu-check).
+
+## Muon
+
+`Muon.new(params, lr)` is a drop-in for `AdamW` that often reaches a given loss
+in fewer steps. Weight matrices get orthogonalised momentum; vectors and
+embedding tables (`wte`, `wpe`, `embed` in the name) get AdamW.
+
+```blood
+let opt = heme.Muon.new(model.params, 0.002)
+opt.step(mut model.params, grads.view_of())
+```

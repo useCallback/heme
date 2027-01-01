@@ -81,7 +81,7 @@ optimizer.step(mut params, g.grads_of(vars.view_of()).view_of())
 | Autograd | arithmetic, activations, matmul, shape ops, softmax, layer, batch and RMS norm, convolution, pooling, dropout, losses |
 | Layers | MLP, convolution, batch norm, RNN / GRU / LSTM, transformer encoder |
 | Models | BERT, ViT, a small CNN; GPT-2 and LLaMA / Mistral / Qwen2 |
-| Training | AdamW, SGD, RMSprop, Adagrad; schedules, checkpoints, fine-tuning, LoRA (PEFT format), data loader |
+| Training | AdamW, Muon, SGD, RMSprop, Adagrad; schedules, checkpoints, fine-tuning, LoRA (PEFT format), data loader |
 | Files | safetensors (sharded too), npy/npz, PyTorch `.pt`, GGUF (with llama.cpp K-quantized LLaMA and Qwen2 models), ONNX |
 | Tokenizer | byte-level BPE (also training), WordPiece, Unigram, Metaspace; common chat templates |
 | Generation | KV cache, int8 weights, continuous batching, prefix reuse, top-k / top-p / min-p, completion and chat server |

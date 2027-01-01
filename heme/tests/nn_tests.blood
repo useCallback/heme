@@ -315,3 +315,25 @@ test "fused attention matches the unfused operations, with cached keys too" {
         }
     }
 }
+
+test "Muon follows torch.optim.Muon" {
+    provide { std.tasks.PoolTasks } {
+        let params = heme.Params.new()
+        let start: Vec<f32> = []
+        for i in 0..12u64 { start.push((i.to_f32() - 5.0) / 10.0) }
+        let w = params.add("w", heme.Tensor.from_vec([3, 4], move start))
+        let opt = heme.Muon.new(params, 0.1)
+        for step in 0..3u64 {
+            let g: Vec<f32> = []
+            for i in 0..3u64 {
+                for j in 0..4u64 { g.push((((i * 7 + j * 3 + step) % 11).to_f32() - 5.0) / 10.0) }
+            }
+            let grads: Vec<heme.Tensor> = [heme.Tensor.from_vec([3, 4], move g)]
+            opt.step(mut params, grads.view_of())
+        }
+        // torch works in bfloat16 inside Newton-Schulz, hence the tolerance.
+        let want: [f32; 12] = [-0.27072, -0.32118, -0.3743, -0.29203, -0.21085, 0.0338, 0.1789, 0.18555, 0.35289,
+            0.32776, 0.371, 0.74537]
+        for i in 0..12u64 { assert std.f32.abs(params.tensors[w].data[i] - want[i]) < 0.005 }
+    }
+}

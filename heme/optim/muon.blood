@@ -1,0 +1,77 @@
+namespace heme
+
+// Muon (Jordan et al., 2024): momentum, then orthogonalise each weight matrix's
+// update with a few Newton-Schulz steps. It often reaches a loss in fewer steps
+// than AdamW. Matches `torch.optim.Muon` with Nesterov momentum.
+
+/// Muon for weight matrices, AdamW for vectors and embedding tables.
+pub struct Muon {
+    pub lr: f32
+    pub momentum: f32
+    pub weight_decay: f32
+    pub velocity: Vec<Tensor>
+    /// Steps the parameters that Muon does not cover.
+    pub rest: AdamW
+}
+
+pub fn Muon.new(params: Params, lr: f32) -> Muon {
+    let velocity: Vec<Tensor> = []
+    for i in 0..params.tensors.len() { velocity.push(Tensor.zeros(params.tensors[i].shape)) }
+    Muon { lr, momentum: 0.95, weight_decay: 0.1, velocity, rest: AdamW.new(params, lr) }
+}
+
+/// Whether Muon, rather than AdamW, updates this parameter.
+fn orthogonalised(params: Params, i: u64) -> bool {
+    let name = params.names[i].clone()
+    params.tensors[i].shape.len() == 2 && !name.contains("wte") && !name.contains("wpe") && !name.contains("embed")
+}
+
+/// `x` pushed towards the nearest matrix with all singular values 1.
+fn newton_schulz(x: Tensor) -> Tensor needs { std.tasks.Tasks } {
+    let tall = x.shape[0] > x.shape[1]
+    let y = if tall { x.t() } else { x.dup() }
+    let squares: f64 = 0.0
+    for i in 0..y.data.len() { squares += y.data[i].to_f64() * y.data[i].to_f64() }
+    y = y.scale(1.0 / std.f32.max(squares.sqrt().to_f32(), 0.0000001))
+    for _step in 0..5u64 {
+        let gram = y.matmul(y.t())
+        let update = gram.matmul(gram).scale(2.0315)
+        update.add_in_place(gram.scale(-4.775))
+        let next = update.matmul(y)
+        next.add_in_place(y.scale(3.4445))
+        y = next
+    }
+    if tall { y.t() } else { y }
+}
+
+pub fn Muon.step(mut o: Muon, mut params: Params, grads: [Tensor]) needs { std.tasks.Tasks } {
+    assert grads.len() == params.tensors.len()
+    o.rest.lr = o.lr
+    o.rest.steps += 1
+    let t = o.rest.steps.to_f64()
+    let correct1 = (1.0 - std.f64.pow(o.rest.beta1.to_f64(), t)).to_f32()
+    let correct2 = (1.0 - std.f64.pow(o.rest.beta2.to_f64(), t)).to_f32()
+    let adam = AdamStep {
+        beta1: o.rest.beta1, beta2: o.rest.beta2, eps: o.rest.eps,
+        decay: 1.0 - o.lr * o.rest.weight_decay, step: o.lr / correct1, correct2,
+    }
+    for i in 0..params.tensors.len() {
+        let n = params.tensors[i].data.len()
+        assert grads[i].data.len() == n
+        if !orthogonalised(params, i) {
+            adam_slices(adam, grads[i].data.view_of(), mut o.rest.m[i].data.items.slice_mut(0, n),
+                mut o.rest.v[i].data.items.slice_mut(0, n), mut params.tensors[i].data.items.slice_mut(0, n))
+            continue
+        }
+        let update = grads[i].dup()
+        for k in 0..n {
+            let g = grads[i].data[k]
+            let v = o.momentum * o.velocity[i].data[k] + (1.0 - o.momentum) * g
+            o.velocity[i].data[k] = v
+            update.data[k] = g + o.momentum * (v - g)
+        }
+        let direction = newton_schulz(update)
+        let keep = 1.0 - o.lr * o.weight_decay
+        for k in 0..n { params.tensors[i].data[k] = params.tensors[i].data[k] * keep - o.lr * direction.data[k] }
+    }
+}

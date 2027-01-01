@@ -2,6 +2,7 @@
 
 ## Unreleased
 
+- `Muon` optimizer, following `torch.optim.Muon`.
 - Models load several times faster (no throwaway random initialisation).
 - Speculative decoding by prompt lookup (`heme generate --speculate`,
   `Engine.generate_speculative`).

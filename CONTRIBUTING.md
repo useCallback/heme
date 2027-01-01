@@ -1,12 +1,31 @@
 # Contributing
 
-Bug reports, fixes and features are welcome.
+Bug reports, fixes and features are welcome, from a typo to a GPU backend.
+
+## Find something to do
+
+The [roadmap](docs/roadmap.md#the-plan) lists items with an ID, a size and where
+to start. **S** items need no discussion. For **M** and **L**, open an issue with
+the ID first so that two people do not build the same thing. A report from an
+NVIDIA, AVX-512 or unusual machine is a contribution too.
 
 ## Setup
 
 Install Blood 0.0.28 and Clang 16+ as in
 [docs/getting-started.md](docs/getting-started.md). Python is only needed for the
 comparisons with other libraries.
+
+## Your first change
+
+```sh
+git clone https://github.com/useCallback/heme && cd heme
+blood check                 # seconds: types and ownership
+blood test                  # the library tests
+```
+
+[docs/architecture.md](docs/architecture.md) maps the code;
+[`skills/heme-dev/SKILL.md`](skills/heme-dev/SKILL.md) has step-by-step recipes
+for a new op, architecture, format or server feature.
 
 ## Before a pull request
 
@@ -36,5 +55,14 @@ Keep a pull request to one change, with a test for a bug fix.
 
 ## Docs
 
-Update `README.md`, `docs/` and `skills/` with the behaviour. Claims about
-compatibility or speed need something that reproduces them.
+Update `README.md`, `docs/`, `skills/` and `CHANGELOG.md` with the behaviour.
+Claims about compatibility or speed need something that reproduces them. Code
+samples must compile.
+
+The [website](https://usecallback.github.io/heme/) is generated from the README
+and the Markdown here, so renaming a README section can break it: see
+[`website/scripts/sync.mjs`](website/scripts/sync.mjs). To build it:
+
+```sh
+cd website && npm ci && npm run build    # also checks links and anchors
+```

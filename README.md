@@ -11,7 +11,7 @@
 [![Platforms](https://img.shields.io/badge/platforms-Linux%20%7C%20Windows-555.svg)](docs/getting-started.md)
 [![PRs welcome](https://img.shields.io/badge/PRs-welcome-2ea44f.svg)](CONTRIBUTING.md)
 
-**[Quick start](#-quick-start)** · **[Features](#-everything-in-one-library)** · **[Speed](#-speed)** · **[Docs](docs/README.md)** · **[Roadmap](docs/roadmap.md)** · **[Contribute](CONTRIBUTING.md)**
+**[Website](https://usecallback.github.io/heme/)** · **[Quick start](#-quick-start)** · **[Features](#-everything-in-one-library)** · **[Speed](#-speed)** · **[Docs](docs/README.md)** · **[Roadmap](docs/roadmap.md)** · **[Contribute](CONTRIBUTING.md)**
 
 </div>
 
@@ -181,12 +181,21 @@ pickles are never executed and corrupt files are reported as errors.
 Machine learning should not need a stack of languages. Heme aims to be a
 framework where the kernel, the autograd, the model and the server are all code
 you can read, change and ship as one binary, and that is fast because of it.
-Next on the way: transpose-free gradients, f16 and 4-bit weights, GPU training,
-distributed training and more architectures. The [roadmap](docs/roadmap.md)
-says plainly what is missing today.
+
+Where we want to take it, none of which works yet:
+
+- **Small machines, real models:** memory-mapped f16 and 4-bit weights.
+- **GPUs:** training and serving through the same API.
+- **One reinforcement learning pipeline:** environments, imitation, self-play and
+  preference tuning of language models. Today it is partial.
+- **Many machines:** data-parallel training, remote rollouts, a serving tier.
+
+The [roadmap](docs/roadmap.md) sets what exists, what is missing and the
+contributor-sized steps in between.
 
 > **Project status:** young and moving fast. Heme covers a focused part of what
-> PyTorch, NumPy and pandas do, and APIs may change. Pin a commit for production.
+> PyTorch, NumPy and pandas do, trains on the CPU only, and its APIs may change.
+> Pin a commit for production.
 
 ## 🤖 Built for AI agents too
 

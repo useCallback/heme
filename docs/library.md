@@ -1,5 +1,14 @@
 # Library guide
 
+The public API by area. For a complete program, start with
+[Build a custom model](custom-model.md); to browse a symbol, run
+`blood show heme.<name>` in a project that depends on Heme.
+
+[Blood](#blood-in-three-lines) · [Tensors](#tensors) ·
+[Autograd](#autograd) · [Models](#bert-vit-and-a-cnn) ·
+[Optimizers](#parameters-and-optimizers) · [Language models](#language-models) ·
+[Generation](#fast-generation) · [Data](#data) · [ONNX](#onnx) · [GPU](#gpu)
+
 Add the package:
 
 ```sh
@@ -39,6 +48,15 @@ Signatures say what a function needs and how it can fail:
 - Reduce: `sum`, `mean`, `sum_axis`, `mean_axis`, `argmax`, `softmax`, `log_softmax`
 - Linear algebra: `matmul`, `conv2d`, `pool2d`, `unfold`, `fold`
 
+```blood
+let rng = heme.Rng.new(1)
+let a = heme.Tensor.randn([2, 3], 1.0, mut rng)
+let b = heme.Tensor.ones([3, 4])
+let c = a.matmul(b)                        // [2, 4]; needs std.tasks.Tasks
+let shifted = c.add(heme.Tensor.scalar(1.0))
+let probabilities = shifted.softmax()      // along the last axis
+```
+
 ## Autograd
 
 A `Graph` records operations; `Var` names a node. In a training loop keep one
@@ -46,7 +64,7 @@ graph and call `g.reset()` at the start of each step.
 
 ```blood
 let g = heme.Graph.new()
-let x = g.param(tensor)          // gets a gradient; `g.input` does not
+let x = g.param(heme.Tensor.ones([2, 3]))    // gets a gradient; `g.input` does not
 let y = g.tanh(x)
 let loss = g.sum(y)
 g.backward(loss)
@@ -127,7 +145,7 @@ heme.save_model("copy", model)?
 For training, match on the model and call `forward` with a graph:
 
 ```blood
-match model {
+let logits = match model {
     .Gpt2(gpt) => { let vars = gpt.params.bind(mut g); gpt.forward(mut g, vars.view_of(), ids, batch) }
     .Llama(llama) => {
         let vars = llama.params.bind(mut g)
@@ -204,6 +222,15 @@ converted to UTC).
 Statistics on tensors: `min`, `max`, `prod`, `var`, `std`, `median`,
 `reduce_axis`, `argmin`, `argsort`, `unique`, `histogram`, `cumsum`, `cumprod`,
 `diff`, `clip`, and `heme.cov`, `heme.corrcoef`.
+
+Linear algebra takes the same tensors and fails with `heme.linalg.LinalgError`:
+
+```blood
+let a = heme.Tensor.from_vec([2, 2], [4.0f32, 1.0, 1.0, 3.0].to_vec())
+let b = heme.Tensor.from_vec([2, 1], [1.0f32, 2.0].to_vec())
+let x = heme.linalg.solve(a, b)?
+let (values, vectors) = heme.linalg.eigh(a)?
+```
 
 ## ONNX
 

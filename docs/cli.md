@@ -1,5 +1,20 @@
 # Command line
 
+One executable does everything here; [build it](getting-started.md#build-heme)
+once. `<model dir>` is a Hugging Face directory (`config.json`, safetensors
+weights, `tokenizer.json`).
+
+```sh
+heme train notes.txt my-model 500                  # a small model from scratch
+heme generate my-model "Once" 50 --temperature 0   # the likeliest tokens
+heme finetune my-model data.jsonl out --lora 8     # adapt it
+heme merge my-model out merged                     # adapter into the model
+heme info merged                                   # tensors and parameter count
+heme convert merged weights.gguf                   # another weight format
+heme export merged model.onnx                      # GPT-2 only
+heme serve merged 8080 --int8                      # OpenAI-compatible server
+```
+
 | Command | Does |
 |---|---|
 | `heme train <text file> <model dir> [steps]` | Train on a text file (default 500 steps). Resumes if the directory holds a model. |
@@ -43,7 +58,8 @@ repeats itself, and costs a little when it does not.
 
 ## Server
 
-`heme serve <model dir> [port] [--int8]`: see [serving.md](serving.md).
+`heme serve <model dir> [port] [--int8]`: see [serving.md](serving.md). `--int8`
+must come last.
 
 ## Converting
 

@@ -78,6 +78,18 @@ pub fn main() needs { std.sys.Stdio, std.sys.Fs } fails { std.sys.IoError, heme.
 }
 ```
 
+## How it fits together
+
+1. `new` adds every weight to one `Params` and keeps the layers, which are only
+   indices into it.
+2. Each step, `params.bind` puts the weights into the graph as `vars`.
+3. `forward` builds the computation from `vars` and the input.
+4. `backward` fills the gradients, `grads_of` collects them in `Params` order,
+   and the optimizer updates `params` in place.
+
+A shape mistake shows up when the op runs, so try one forward pass on a tiny
+batch first.
+
 ## Layers
 
 Names and layouts are PyTorch's, so a `state_dict` saved as safetensors or `.pt`
@@ -98,7 +110,8 @@ Also `LayerNorm`, `Attention`, `Block` and `attend`. A layer holds indices into
 [library guide](library.md#autograd).
 
 [`examples/train_models.blood`](../examples/train_models.blood) trains a CNN and
-an LSTM.
+an LSTM. [`examples/custom_model.blood`](../examples/custom_model.blood) builds
+a residual network from layers.
 
 ## Things to get right
 

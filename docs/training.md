@@ -1,5 +1,17 @@
 # Training
 
+Train a language model from scratch, fine-tune a whole one, or train small LoRA
+adapters on top of it. Everything runs on the CPU in f32, so pick models and data
+to match: the smaller GPT-2 and LLaMA-family models are the practical range.
+
+| To | Use |
+|---|---|
+| Make a small model from a text file | [`heme train`](cli.md#training-details) |
+| Change how an existing model behaves, cheaply | `heme finetune --lora` |
+| Update every weight | `heme finetune` |
+| Train a model of your own design | [custom models](custom-model.md) |
+| Train an agent | [reinforcement learning](#reinforcement-learning) |
+
 ## LoRA in four steps
 
 1. Get a model directory: a Hugging Face GPT-2, LLaMA, Mistral or Qwen2 one, or
@@ -102,6 +114,10 @@ heme.save_model("merged", trainer.into_model())?   // writes config.json and wei
 
 ## Reinforcement learning
 
+This part is young: discrete actions, vector observations, one environment at a
+time, on the CPU. The [roadmap](roadmap.md#phase-4-the-full-reinforcement-learning-pipeline)
+sets out the full pipeline it should become.
+
 | | |
 |---|---|
 | `Environment` | the trait to implement for your own task |
@@ -110,6 +126,21 @@ heme.save_model("merged", trainer.into_model())?   // writes config.json and wei
 | `Dqn.episode` | Q-learning with a replay buffer and target network |
 | `Ppo.update` | clipped PPO with a critic and GAE |
 | `greedy_episode` | play without exploring |
+
+A task implements four methods: `observation_size`, `action_count`,
+`reset(rng)` and `step(action)`, which returns a `Transition` with the next
+state, the reward, and whether the episode was `terminated` (over for good) or
+`truncated` (cut off). This trains PPO on the cart-pole:
+
+```blood
+let env = heme.CartPole.new()
+let agent = heme.Ppo.new(4, 2, 1)          // observations, actions, seed
+for update in 0..30u64 {
+    let reward = agent.update(mut env)     // mean episode reward
+    std.sys.Stdio.write_out("update $update mean reward $reward\n")?
+}
+let best = heme.greedy_episode(agent.policy, mut env, mut heme.Rng.new(9))
+```
 
 ```sh
 blood run heme_examples.rl.main
@@ -129,6 +160,7 @@ for all weights.
 ## Not supported
 
 - DoRA, adapter biases, per-module ranks, adapters on the embedding or output
-  layer, and adapter dropout (training runs without dropout).
+  layer, and adapter dropout (training runs without dropout). Rank-stabilised
+  LoRA (`use_rslora`) is supported when loading and in `LoraConfig`.
 - `heme generate` does not load adapters: merge first.
 - Mixed precision and GPU training: everything trains in f32 on the CPU.

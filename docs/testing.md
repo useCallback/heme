@@ -1,5 +1,19 @@
 # Testing
 
+Two layers: tests in Blood that run anywhere, and comparisons that hold Heme to
+the libraries it mirrors. Before a pull request, `scripts/check.sh`
+(`scripts\check.ps1`) runs check, lint, tests and the examples.
+
+| You changed | Also run |
+|---|---|
+| a model or the engine | `parity`, `layers`, real model |
+| layers or autograd ops | `layers`, `onnx` |
+| a file format | `compat`, `gguf` |
+| ONNX | `onnx` |
+| the tokenizer | `tokenizers` |
+| DataFrame or maths | `data` |
+| training or LoRA | `lora` |
+
 ## Without Python
 
 ```sh
@@ -8,7 +22,8 @@ blood lint
 blood test      # gradients, optimizers, KV cache, formats, corrupt files, data
 ```
 
-CI runs these on Linux and Windows.
+CI runs check and test on Linux and Windows, lint on Linux, and most of the
+comparisons below on Linux (not `tokenizers` or the real-model check).
 
 ## Against the reference libraries
 
